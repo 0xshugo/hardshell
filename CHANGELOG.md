@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-11-29
 
 First tagged release. It covers everything on `main` from the initial import
 (2026-10-22) through PR #56 (2026-11-29). Items without a PR number landed
@@ -157,4 +157,4 @@ before the PR-based workflow, mostly in the initial import.
 - Ops docs: VPS guardian runtime, weekly ops, monitoring, and nginx-gap
   notes.
 
-[0.1.0]: https://github.com/0xshugo/hardshell/commits/main
+[0.1.0]: https://github.com/0xshugo/hardshell/releases/tag/v0.1.0
