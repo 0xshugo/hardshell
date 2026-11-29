@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# apply-monitoring: install the host-health collector and HardShell/host alert rules.
+# apply-monitoring: install the host-health collector and HardShell/host/resource alert rules.
 #
 # The owner runs this from the production tree (/home/shugo/hardshell). Default is a
 # dry run that changes nothing and prints every command it would run.
@@ -32,8 +32,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RULES_DIR="$SCRIPT_DIR/rules"
-RULE_FILES=("hardshell-alerts.yml" "host-alerts.yml")
-TEST_FILES=("hardshell-alerts.test.yml" "host-alerts.test.yml")
+RULE_FILES=("hardshell-alerts.yml" "host-alerts.yml" "resource-alerts.yml")
+TEST_FILES=("hardshell-alerts.test.yml" "host-alerts.test.yml" "resource-alerts.test.yml")
 
 ALERTS_FILE="/home/shugo/services/aoi-system/monitoring/prometheus-alerts.yml"
 PROM_CONTAINER="task-prometheus"
@@ -174,7 +174,9 @@ Manual merge of the alert rules (recommended over --merge if you want to keep co
          $RULES_DIR/hardshell-alerts.yml
        - append the \`- name: host_health_alerts\` group from
          $RULES_DIR/host-alerts.yml at the end of \`groups:\`
-       - keep app_alerts, container_alerts and resource_alerts unchanged
+       - replace the whole \`- name: resource_alerts\` group with the group in
+         $RULES_DIR/resource-alerts.yml (HighMemoryUsage uses the working set)
+       - keep app_alerts and container_alerts unchanged
   3. Validate:  docker run --rm --network none --user 0:0 -v $ALERTS_FILE:/check/alerts.yml:ro \\
                   --entrypoint promtool $image check rules /check/alerts.yml
   4. Reload:    docker kill -s HUP $PROM_CONTAINER
@@ -218,8 +220,8 @@ IMAGE="$(promtool_image)"
 if ((DO_VALIDATE)) || [[ "$MODE" == "apply" ]]; then
   validate_repo_rules "$IMAGE"
 else
-  say "[dry-run] docker run --rm --network none --user 0:0 -v $RULES_DIR:/rules:ro --entrypoint promtool $IMAGE check rules /rules/${RULE_FILES[0]} /rules/${RULE_FILES[1]}"
-  say "[dry-run] docker run --rm --network none --user 0:0 -v $RULES_DIR:/rules:ro --entrypoint promtool $IMAGE test rules /rules/tests/${TEST_FILES[0]} /rules/tests/${TEST_FILES[1]}"
+  say "[dry-run] docker run --rm --network none --user 0:0 -v $RULES_DIR:/rules:ro --entrypoint promtool $IMAGE check rules ${RULE_FILES[*]/#//rules/}"
+  say "[dry-run] docker run --rm --network none --user 0:0 -v $RULES_DIR:/rules:ro --entrypoint promtool $IMAGE test rules ${TEST_FILES[*]/#//rules/tests/}"
   say "(run with --validate to execute them)"
 fi
 
@@ -234,7 +236,7 @@ else
   trap 'rm -rf "$WORK"' EXIT
   CANDIDATE="$WORK/prometheus-alerts.yml"
   "$PY" "$SCRIPT_DIR/merge-alert-groups.py" "$ALERTS_FILE" "$CANDIDATE" \
-    "$RULES_DIR/${RULE_FILES[0]}" "$RULES_DIR/${RULE_FILES[1]}" | sed 's/^/  /'
+    "${RULE_FILES[@]/#/$RULES_DIR/}" | sed 's/^/  /'
   chmod 0644 "$CANDIDATE"
   if cmp -s "$CANDIDATE" "$ALERTS_FILE"; then
     say "alert file already up to date; nothing to merge"
