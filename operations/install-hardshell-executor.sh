@@ -167,7 +167,10 @@ if [[ -n "$WHEEL" ]]; then
   step "3. root-owned venv $VENV from the pinned wheel"
   run install -d -m 0755 -o root -g root "$VENV_ROOT"
   run python3 -m venv "$VENV"
-  run "$VENV/bin/pip" install --no-cache-dir --upgrade "$WHEEL"
+  # --force-reinstall: a rebuilt wheel with an unchanged version (e.g. 0.1.0) is
+  # otherwise skipped by pip. --no-deps: only the pinned wheel is installed; the
+  # sha256 check above is the integrity guard.
+  run "$VENV/bin/pip" install --no-cache-dir --no-deps --force-reinstall "$WHEEL"
   run chown -R root:root "$VENV_ROOT"
   run chmod -R go-w "$VENV_ROOT"
 else

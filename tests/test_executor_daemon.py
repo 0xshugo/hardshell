@@ -1101,6 +1101,28 @@ def test_install_dry_run_changes_nothing_and_never_starts():
         assert executable == [], forbidden
 
 
+def test_install_dry_run_reinstalls_the_pinned_wheel(tmp_path):
+    # pip skips a wheel whose version is unchanged unless it is forced, so the
+    # install step must force the reinstall and skip dependency resolution.
+    wheel = tmp_path / "hardshell-0.1.0-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    digest = hashlib.sha256(b"wheel").hexdigest()
+    res = subprocess.run(
+        ["bash", str(INSTALL), "--dry-run", "--wheel", str(wheel), "--wheel-sha256", digest],
+        env={"PATH": os.environ["PATH"]},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    pip_line = (
+        "[dry-run] /opt/hardshell-executor/venv/bin/pip install --no-cache-dir "
+        f"--no-deps --force-reinstall {wheel}"
+    )
+    assert pip_line in res.stdout
+    assert "--upgrade" not in res.stdout
+
+
 def test_install_rejects_wheel_without_digest(tmp_path):
     wheel = tmp_path / "hardshell-0.1.0-py3-none-any.whl"
     wheel.write_bytes(b"wheel")
