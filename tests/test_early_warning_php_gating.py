@@ -56,6 +56,8 @@ def docker(monkeypatch):
     broken_inspect: set[str] = set()
 
     def check_output(cmd, **_kw):
+        if cmd[:3] == ["docker", "image", "history"]:
+            return ""
         if cmd[:2] == ["docker", "ps"]:
             return "".join(f"{n}\t{REF[n]}\t\n" for n in calls["names"])
         if cmd[:3] == ["docker", "image", "inspect"]:

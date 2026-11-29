@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-_CASE_STATUSES = ("actionable", "potentially_affected", "needs_evidence")
+_CASE_STATUSES = ("actionable", "potentially_affected", "needs_evidence", "not_affected")
 
 
 def _parse_timestamp(value: Any, fallback: float) -> float:

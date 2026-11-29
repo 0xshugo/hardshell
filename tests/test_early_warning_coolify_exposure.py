@@ -36,6 +36,10 @@ def fake_docker(monkeypatch, *, ps_rows, ports, networks, labels):
     refs = dict(ps_rows)
 
     def check_output(cmd, **_kw):
+        if cmd[:3] == ["docker", "image", "inspect"] and "{{json .Config.Env}}" in cmd:
+            return "null\n"
+        if cmd[:3] == ["docker", "image", "history"]:
+            return ""
         if cmd[:2] == ["docker", "ps"]:
             return "".join(f"{n}\t{r}\t\n" for n, r in ps_rows)
         if cmd[:3] == ["docker", "image", "inspect"] and "{{json .Config}}" in cmd:

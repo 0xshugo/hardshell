@@ -513,6 +513,41 @@ def _watch_php_policy(config_path):
         return None, {"reason": "early_warning_config_invalid"}
 
 
+def _latest_image_scan(reports_dir: Path):
+    """trivy-image evidence of the newest ``reports/weekly-YYYY-MM-DD.json`` (or None)."""
+    from hardshell.early_warning import image_scan_evidence
+
+    try:
+        candidates = sorted(reports_dir.glob("weekly-????-??-??.json"))
+        if not candidates:
+            return None
+        latest = candidates[-1]
+        if latest.stat().st_size > 256 * 1024 * 1024:
+            return None
+        return image_scan_evidence(json.loads(latest.read_text()), source=latest.name)
+    except (OSError, ValueError):
+        return None
+
+
+def _advisory_first_seen(path: Path, advisories, now):
+    """Persisted first-seen stamps of nginx advisories (distro-DB lag guard)."""
+    from hardshell.early_warning import update_advisory_first_seen
+
+    try:
+        ledger = json.loads(path.read_text())
+    except (OSError, ValueError):
+        ledger = {}
+    ledger = update_advisory_first_seen(ledger, advisories, now)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(ledger, indent=1, sort_keys=True))
+        temp.replace(path)
+    except OSError:
+        pass
+    return ledger
+
+
 async def _run_watch(inventory_path, output, ai, config_path=None):
     import os
     import time
@@ -566,7 +601,19 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
             inventory = await asyncio.to_thread(collect_inventory, php_policy=php_policy)
             if config_gap:
                 inventory["gaps"] = [*inventory.get("gaps", []), config_gap]
-        result = build_report(intel, inventory)
+        now = datetime.now(UTC)
+        first_seen = (
+            _advisory_first_seen(state / "nginx-advisory-first-seen.json", advisories, now)
+            if any(a.get("product") == "nginx" for a in advisories)
+            else None
+        )
+        result = build_report(
+            intel,
+            inventory,
+            now,
+            image_scan=_latest_image_scan(_guardian_root() / "reports"),
+            advisory_first_seen=first_seen,
+        )
     except Exception:
         result = {
             "schema_version": 1,

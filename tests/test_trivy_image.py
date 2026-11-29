@@ -163,6 +163,8 @@ async def test_fixture_report_becomes_findings_with_image_context(monkeypatch):
     assert ev["images_scanned"] == 3
     assert ev["containers_total"] == 4
     assert ev["coverage"] == "complete"
+    assert len(ev["scanned_image_ids"]) == 3
+    assert APP_ID in ev["scanned_image_ids"]
 
 
 @pytest.mark.asyncio
