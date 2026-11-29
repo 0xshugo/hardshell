@@ -1,0 +1,19 @@
+{
+  "schema_version": "hardshell.broker/v1",
+  "spool_dir": "/var/spool/hardshell-broker",
+  "log_path": "/var/log/hardshell-broker/broker.jsonl",
+  "executor_socket": "/run/hardshell-executor/executor.sock",
+  "stop_files": [
+    "/etc/aoifuture/hardshell-ops.STOP",
+    "/etc/hardshell-broker/STOP"
+  ],
+  "mode": "dry_run",
+  "allowed_owner_users": ["hardshell-drop"],
+  "allowed_owner_uids": [],
+  "owner_uid_max": 999,
+  "max_file_bytes": 12288,
+  "max_files_per_run": 10,
+  "min_forward_interval_seconds": 5.0,
+  "executor_timeout_seconds": 45.0,
+  "pushgateway_url": "http://127.0.0.1:9091"
+}
