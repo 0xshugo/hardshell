@@ -11,8 +11,15 @@ permissions:
   contents: read
 
 jobs:
-  lint-and-test:
+  test:
+    name: test (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.15"]
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -20,16 +27,31 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Set up Python
-        run: uv python install 3.12
+        run: uv python install ${{ matrix.python-version }}
 
       - name: Install dependencies
         run: uv sync --locked --all-extras
 
+      # lint / format は Python バージョンに依存しないので 3.12 でのみ実行
       - name: Lint
+        if: matrix.python-version == '3.12'
         run: uv run --locked ruff check src/ tests/
 
       - name: Format check
+        if: matrix.python-version == '3.12'
         run: uv run --locked ruff format --check .
 
       - name: Test
         run: uv run --locked pytest -v
+
+  # ruleset protect-main の必須チェック名 "lint-and-test" を維持するための集約ジョブ。
+  # matrix の全バージョンが成功した場合のみ成功する。
+  lint-and-test:
+    if: always()
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all matrix jobs to pass
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: test "$RESULT" = "success"
