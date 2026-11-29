@@ -7,16 +7,21 @@ After=network-online.target
 Type=oneshot
 User=orca-control
 Group=orca-control
+# Read-only `docker ps -q` / `docker inspect` for host_container_health (ContainerUnhealthy).
+# orca-control is already in the docker group; listed explicitly so the unit does not
+# depend on initgroups.
+SupplementaryGroups=docker
 # Root-owned copy installed by operations/monitoring/apply-monitoring.sh.
 ExecStart=/usr/local/libexec/hardshell/host-health-push
 TimeoutStartSec=30
 Nice=10
 CPUQuota=10%
-MemoryMax=64M
+MemoryMax=128M
 TasksMax=32
 
-# Hardening: the collector only reads /sys/fs/cgroup, /proc, runs df and
-# `systemctl is-active`, and PUTs to 127.0.0.1:9091.
+# Hardening: the collector only reads /sys/fs/cgroup, /proc, runs df,
+# `systemctl is-active`, `docker ps -q` and `docker inspect --format`, and PUTs to
+# 127.0.0.1:9091.
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -37,7 +42,8 @@ SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077
-# AF_UNIX is needed for `systemctl is-active` (D-Bus), AF_INET for the Pushgateway.
+# AF_UNIX is needed for `systemctl is-active` (D-Bus) and /run/docker.sock, AF_INET for
+# the Pushgateway.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 IPAddressDeny=any
 IPAddressAllow=localhost

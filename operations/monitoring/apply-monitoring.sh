@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# apply-monitoring: install the host-health collector and HardShell/host/resource alert rules.
+# apply-monitoring: install the host-health collector and the HardShell, host, resource,
+# container and app alert rules.
 #
 # The owner runs this from the production tree (/home/shugo/hardshell). Default is a
 # dry run that changes nothing and prints every command it would run.
@@ -32,8 +33,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RULES_DIR="$SCRIPT_DIR/rules"
-RULE_FILES=("hardshell-alerts.yml" "host-alerts.yml" "resource-alerts.yml")
-TEST_FILES=("hardshell-alerts.test.yml" "host-alerts.test.yml" "resource-alerts.test.yml")
+RULE_FILES=("hardshell-alerts.yml" "host-alerts.yml" "resource-alerts.yml" "container-alerts.yml" "app-alerts.yml")
+TEST_FILES=("hardshell-alerts.test.yml" "host-alerts.test.yml" "resource-alerts.test.yml" "container-alerts.test.yml" "app-alerts.test.yml")
 
 ALERTS_FILE="/home/shugo/services/aoi-system/monitoring/prometheus-alerts.yml"
 PROM_CONTAINER="task-prometheus"
@@ -176,7 +177,10 @@ Manual merge of the alert rules (recommended over --merge if you want to keep co
          $RULES_DIR/host-alerts.yml at the end of \`groups:\`
        - replace the whole \`- name: resource_alerts\` group with the group in
          $RULES_DIR/resource-alerts.yml (HighMemoryUsage uses the working set)
-       - keep app_alerts and container_alerts unchanged
+       - replace the whole \`- name: container_alerts\` group with the group in
+         $RULES_DIR/container-alerts.yml (ContainerUnhealthy uses host_container_health)
+       - replace the whole \`- name: app_alerts\` group with the group in
+         $RULES_DIR/app-alerts.yml (DBConnectionPoolHigh and RedisMemoryHigh removed)
   3. Validate:  docker run --rm --network none --user 0:0 -v $ALERTS_FILE:/check/alerts.yml:ro \\
                   --entrypoint promtool $image check rules /check/alerts.yml
   4. Reload:    docker kill -s HUP $PROM_CONTAINER
