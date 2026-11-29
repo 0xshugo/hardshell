@@ -3,7 +3,7 @@
 
 [scan]
 # Scanners to run by default (system is always available)
-scanners = ["system", "trivy", "grype"]
+scanners = ["system", "trivy"]
 
 # Enrich findings with CTI data (EPSS, CISA KEV)
 enrich = true
@@ -34,3 +34,30 @@ agent_registry_paths = ["~/hardshell/build/hardshell-agent-posture.json"]
 
 # AI-agent posture scanners can be run together:
 # hardshell scan --scanner agent-registry,tool-mcp,secret-config --format json --output build/hardshell-agent-posture.json
+
+# grype (manual runs only, e.g. `hardshell scan -s grype`): a report with 0 matches is a
+# scanner failure unless its vulnerability DB is present, valid and built within this
+# many hours (stale DB != clean host).
+# grype_db_max_age_hours = 120
+
+[early_warning]
+# `hardshell watch` PHP probe. Only containers whose image metadata signals PHP are
+# probed: Env PHP_VERSION / PHP_INI_DIR, "php" in Entrypoint / Cmd / labels / image ref
+# (php-fpm, frankenphp, docker-php-entrypoint, serversideup/php ...). When the image Env
+# has PHP_VERSION it is used as the runtime version and nothing is exec'd. apache2/httpd
+# in Entrypoint/Cmd (mod_php, e.g. freshrss) is probed too, but a miss is not a gap.
+# Containers with no signal are neither exec'd nor reported as php_runtime_unverified.
+#
+# Rules: `container` / `image` are fnmatch globs on the container name / image ref
+# (every given field must match); `reason` is required and is copied into
+# early-warning.json `php_probe_excluded[]`.
+#
+# Never exec php and never report a PHP gap for these:
+# [[early_warning.php_probe_exclude]]
+# container = "legacy-*"
+# reason = "php CLI removed from image; PHP CVEs covered by trivy-image"
+#
+# Probe even without metadata signals (a miss becomes php_runtime_unverified):
+# [[early_warning.php_probe_include]]
+# image = "registry.example/custom-php-app:*"
+# reason = "embedded PHP with no PHP_* env"

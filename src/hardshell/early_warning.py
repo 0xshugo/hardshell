@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import re
@@ -306,6 +307,7 @@ def _probe_php_container(
                 "asset_id": name,
                 "product": "php",
                 "version": version,
+                "version_source": "exec",
                 "image_digest": image,
                 "image_ref": resolved_ref,
                 "exposure": _public_http_exposure(name),
@@ -317,7 +319,132 @@ def _probe_php_container(
         return None, {"asset_id": name, "reason": "runtime_probe_timeout"}
 
 
-def _probe_container(name: str):
+# apache/httpd often embeds mod_php without any PHP_* env (e.g. freshrss: Debian
+# apache2 + libapache2-mod-php). Weak hint: probe, but a miss is not a coverage gap.
+PHP_WEAK_HINT = re.compile(r"(?<![a-z0-9])(?:apache2|httpd)(?![a-z0-9])", re.I)
+
+
+def _image_php_metadata(image_id: str) -> dict | None:
+    """Read-only ``docker image inspect``: PHP signals from image metadata, no exec.
+
+    Only the ``PHP_VERSION`` and ``PHP_INI_DIR`` keys are read from Env; no other Env
+    value is retained. Returns None when the image cannot be inspected.
+    """
+    try:
+        raw = subprocess.check_output(
+            ["docker", "image", "inspect", "--format", "{{json .Config}}", image_id],
+            text=True,
+            timeout=10,
+        ).strip()
+        config = json.loads(raw) or {}
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    signals: list[str] = []
+    weak: list[str] = []
+    version = None
+    for item in config.get("Env") or []:
+        if not isinstance(item, str):
+            continue
+        key, _, value = item.partition("=")
+        if key == "PHP_VERSION":
+            signals.append("env:PHP_VERSION")
+            if VERSION.fullmatch(value):
+                version = value
+        elif key == "PHP_INI_DIR":
+            signals.append("env:PHP_INI_DIR")
+    for field in ("Entrypoint", "Cmd"):
+        tokens = config.get(field) or []
+        if isinstance(tokens, str):
+            tokens = [tokens]
+        text = " ".join(t for t in tokens if isinstance(t, str))
+        if "php" in text.lower():
+            signals.append(field.lower())
+        elif PHP_WEAK_HINT.search(text):
+            weak.append(field.lower())
+    labels = config.get("Labels") or {}
+    if isinstance(labels, dict):
+        signals.extend(
+            f"label:{key}"
+            for key, value in sorted(labels.items())
+            if "php" in f"{key}={value}".lower()
+        )
+    return {"php_version": version, "signals": signals, "weak_signals": weak}
+
+
+def _php_rule(rules, name: str, image_ref: str) -> dict | None:
+    """First ``php_probe_exclude`` / ``php_probe_include`` rule matching the container.
+
+    ``container`` and ``image`` are fnmatch globs on the container name and image ref;
+    every field given must match. A rule with neither field never matches.
+    """
+    for rule in rules or []:
+        container = rule.get("container")
+        image = rule.get("image")
+        if container is None and image is None:
+            continue
+        if container is not None and not fnmatch.fnmatchcase(name, container):
+            continue
+        if image is not None and not fnmatch.fnmatchcase(image_ref or "", image):
+            continue
+        return rule
+    return None
+
+
+def _php_probe_plan(name: str, image: str, image_ref: str, policy: dict | None):
+    """Decide how to observe PHP in a container before any ``docker exec``.
+
+    Returns ``(mode, detail)``:
+    - ``excluded``: config exclusion; no exec, no gap.
+    - ``env``: image Env declares ``PHP_VERSION``; use it, no exec.
+    - ``probe``: PHP signal (env/entrypoint/cmd/label/image ref, include rule, or image
+      metadata unreadable); exec ``php``, a miss is ``php_runtime_unverified``.
+    - ``probe_quiet``: weak apache/httpd hint; exec ``php``, a miss is not a gap.
+    - ``skip``: no PHP signal; no exec, no gap.
+    """
+    policy = policy or {}
+    rule = _php_rule(policy.get("exclude"), name, image_ref)
+    if rule is not None:
+        return "excluded", {
+            "asset_id": name,
+            "image_ref": image_ref,
+            "reason": rule.get("reason", ""),
+        }
+    meta = _image_php_metadata(image)
+    if meta is not None and meta["php_version"]:
+        return "env", {"version": meta["php_version"], "signals": meta["signals"]}
+    if _php_rule(policy.get("include"), name, image_ref) is not None:
+        return "probe", {"signals": ["config:php_probe_include"]}
+    if meta is None:
+        return "probe", {"signals": ["image_metadata_unavailable"]}
+    # Image labels only: container labels carry proxy routing rules (Coolify's
+    # ``caddy_0.try_files ... /index.php``) that say nothing about the runtime.
+    signals = list(meta["signals"])
+    if "php" in (image_ref or "").lower():
+        signals.append("image_ref")
+    if signals:
+        return "probe", {"signals": signals}
+    if meta["weak_signals"]:
+        return "probe_quiet", {"signals": meta["weak_signals"]}
+    return "skip", {}
+
+
+def _php_env_asset(name: str, image: str, image_ref: str, version: str) -> dict:
+    return {
+        "asset_id": name,
+        "product": "php",
+        "version": version,
+        "version_source": "image_env",
+        "image_digest": image,
+        "image_ref": image_ref,
+        "exposure": _public_http_exposure(name),
+        "observed_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def _probe_container(name: str, php_policy: dict | None = None):
+    """Returns ``(assets, gaps, php_excluded)`` for one running container."""
     image = _docker_image_id(name)
     image_ref = _docker_image_ref(name)
     labels = _docker_labels(name)
@@ -336,15 +463,24 @@ def _probe_container(name: str):
         "nginx_runtime_unverified",
     }:
         # Known nginx-shaped asset or probe failure: do not also emit php_runtime_unverified.
-        return [], [nginx_gap]
+        return [], [nginx_gap], []
+    mode, detail = _php_probe_plan(name, image, image_ref, php_policy)
+    if mode == "excluded":
+        return assets, gaps, [detail]
+    if mode == "skip":
+        return assets, gaps, []
+    if mode == "env":
+        assets.append(_php_env_asset(name, image, image_ref, detail["version"]))
+        return assets, gaps, []
     php_asset, php_gap = _probe_php_container(name, image=image, image_ref=image_ref)
     if php_asset is not None:
         assets.append(php_asset)
-    elif php_gap is not None and (
-        not assets or php_gap.get("reason") != "php_runtime_unverified"
-    ):
+    elif php_gap is not None and php_gap.get("reason") == "php_runtime_unverified":
+        if mode == "probe" and not assets:
+            gaps.append({**php_gap, "php_signals": detail["signals"]})
+    elif php_gap is not None:
         gaps.append(php_gap)
-    return assets, gaps
+    return assets, gaps, []
 
 
 def _tunnel_projects(rows) -> set[str]:
@@ -435,7 +571,15 @@ def _exposure_context(
     return context
 
 
-def collect_inventory(budget_seconds: float = 180.0, max_workers: int = 4):
+def collect_inventory(
+    budget_seconds: float = 180.0,
+    max_workers: int = 4,
+    php_policy: dict | None = None,
+):
+    """Probe running containers. ``php_policy``: ``{"exclude": [...], "include": [...]}``
+    rule dicts (``container`` / ``image`` globs and a ``reason``) from
+    ``[early_warning]`` in the config.
+    """
     lines = subprocess.check_output(
         [
             "docker",
@@ -458,10 +602,10 @@ def collect_inventory(budget_seconds: float = 180.0, max_workers: int = 4):
     for name in names:
         if not CONTAINER_NAME.fullmatch(name):
             raise ValueError("invalid_container_name")
-    assets, gaps = [], []
+    assets, gaps, php_excluded = [], [], []
     deadline = time.monotonic() + budget_seconds
     with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
-        futures = [pool.submit(_probe_container, name) for name in names]
+        futures = [pool.submit(_probe_container, name, php_policy) for name in names]
         for idx, fut in enumerate(futures):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -470,7 +614,7 @@ def collect_inventory(budget_seconds: float = 180.0, max_workers: int = 4):
                 gaps.append({"reason": "runtime_collection_budget_exceeded"})
                 break
             try:
-                found_assets, found_gaps = fut.result(timeout=remaining)
+                found_assets, found_gaps, found_excluded = fut.result(timeout=remaining)
             except TimeoutError:
                 for pending in futures[idx:]:
                     pending.cancel()
@@ -478,6 +622,7 @@ def collect_inventory(budget_seconds: float = 180.0, max_workers: int = 4):
                 break
             assets.extend(found_assets)
             gaps.extend(found_gaps)
+            php_excluded.extend(found_excluded)
     nginx_assets = [a for a in assets if a.get("product") == "nginx"]
     proxies = _running_proxies(rows) if any(a.get("coolify") for a in nginx_assets) else []
     for asset in nginx_assets:
@@ -486,17 +631,24 @@ def collect_inventory(budget_seconds: float = 180.0, max_workers: int = 4):
         "observed_at": datetime.now(UTC).isoformat(),
         "assets": assets,
         "gaps": gaps,
+        "php_probe_excluded": php_excluded,
         "scope": (
-            "running containers: php on PATH and nginx -v (official and embedded images); "
+            "running containers: nginx -v (official and embedded images); "
+            "php from image PHP_VERSION env or php on PATH, only where image metadata "
+            "signals PHP (env, entrypoint/cmd, labels, apache hint, config include); "
             "Coolify recreate image via labels; "
             "host and embedded unverified runtimes remain coverage gaps"
         ),
     }
 
 
-def collect_php(budget_seconds: float = 120.0, max_workers: int = 4):
+def collect_php(
+    budget_seconds: float = 120.0, max_workers: int = 4, php_policy: dict | None = None
+):
     """Backward-compatible alias: inventory now includes nginx and php assets."""
-    return collect_inventory(budget_seconds=budget_seconds, max_workers=max_workers)
+    return collect_inventory(
+        budget_seconds=budget_seconds, max_workers=max_workers, php_policy=php_policy
+    )
 
 
 def fresh(value, now, *, maximum_age=timedelta(minutes=45)):
@@ -715,7 +867,8 @@ def _coolify_recreate_gaps(asset, advisories):
 def blocking_coverage_gaps(gaps) -> list[dict]:
     """Coverage gaps that need follow-up (watch exit 2 / ops-check).
 
-    ``php_runtime_unverified`` is expected noise; ``blocks_status: false`` marks
+    ``php_runtime_unverified`` (a container whose image metadata signals PHP but whose
+    ``php`` did not answer) stays listed for weekly review only; ``blocks_status: false`` marks
     low-priority gaps (internal_only Coolify recreate) that stay listed only.
     """
     return [
@@ -762,6 +915,7 @@ def build_report(intel, inventory, now=None):
         "source_requests": intel.get("source_requests", []),
         "feed_gaps": gaps,
         "coverage_gaps": coverage_gaps,
+        "php_probe_excluded": list(inventory.get("php_probe_excluded", [])),
         "cases": cases,
         "observed_runtimes": [
             {
@@ -770,6 +924,7 @@ def build_report(intel, inventory, now=None):
                     "asset_id",
                     "product",
                     "version",
+                    "version_source",
                     "image_digest",
                     "image_ref",
                     "packaging",

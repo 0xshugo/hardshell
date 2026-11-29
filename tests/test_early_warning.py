@@ -265,6 +265,9 @@ def test_collect_php_collects_all_containers_without_budget_exceeded(monkeypatch
     def fake_check_output(cmd, **_kw):
         if cmd[:2] == ["docker", "ps"]:
             return "\n".join(names) + "\n"
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            # PHP signal without a version: every container is exec-probed.
+            return json.dumps({"Env": ["PHP_INI_DIR=/usr/local/etc/php"]}) + "\n"
         if cmd[:2] == ["docker", "inspect"]:
             fmt = cmd[cmd.index("--format") + 1] if "--format" in cmd else ""
             if "Config.Image" in fmt:
@@ -288,6 +291,7 @@ def test_collect_php_collects_all_containers_without_budget_exceeded(monkeypatch
     assert len(inv["assets"]) == 1
     assert len(inv["gaps"]) == 54
     assert all(g.get("reason") == "php_runtime_unverified" for g in inv["gaps"])
+    assert all(g.get("php_signals") == ["env:PHP_INI_DIR"] for g in inv["gaps"])
 
 
 NGINX_ADVISORY_HTML = """
@@ -362,6 +366,8 @@ def test_collect_nginx_records_public_edge_and_skips_php_gap(monkeypatch):
     def fake_check_output(cmd, **_kw):
         if cmd[:2] == ["docker", "ps"]:
             return "factory-nginx\nredis\n"
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return json.dumps({"Env": ["PATH=/bin"], "Cmd": ["redis-server"]}) + "\n"
         if cmd[:2] == ["docker", "inspect"]:
             fmt = cmd[cmd.index("--format") + 1]
             name = cmd[-1]
@@ -381,6 +387,7 @@ def test_collect_nginx_records_public_edge_and_skips_php_gap(monkeypatch):
 
     def fake_run(cmd, **_kw):
         name, binary = cmd[2], cmd[3]
+        assert binary == "nginx", cmd  # no PHP signal anywhere: php is never exec'd
         if binary == "nginx":
             if name == "factory-nginx":
                 return subprocess.CompletedProcess(
@@ -395,7 +402,7 @@ def test_collect_nginx_records_public_edge_and_skips_php_gap(monkeypatch):
     assert [a["product"] for a in inv["assets"]] == ["nginx"]
     assert inv["assets"][0]["exposure"] == "public"
     assert inv["assets"][0]["version"] == "1.29.3"
-    assert inv["gaps"] == [{"asset_id": "redis", "reason": "php_runtime_unverified"}]
+    assert inv["gaps"] == []
 
 
 @pytest.mark.asyncio
@@ -537,6 +544,14 @@ def test_collect_inventory_captures_php_exposure_and_image_ref(monkeypatch):
     def fake_check_output(cmd, **_kw):
         if cmd[:2] == ["docker", "ps"]:
             return "freshrss\n"
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return json.dumps(
+                {
+                    "Env": ["PATH=/bin", "TZ=UTC"],
+                    "Entrypoint": ["./Docker/entrypoint.sh"],
+                    "Cmd": ["/bin/bash", "-c", "exec apache2 -D FOREGROUND"],
+                }
+            ) + "\n"
         if cmd[:2] == ["docker", "inspect"]:
             fmt = cmd[cmd.index("--format") + 1]
             if "Config.Image" in fmt:
@@ -558,6 +573,7 @@ def test_collect_inventory_captures_php_exposure_and_image_ref(monkeypatch):
     assert inv["assets"][0]["product"] == "php"
     assert inv["assets"][0]["exposure"] == "public"
     assert inv["assets"][0]["image_ref"] == "freshrss/freshrss:1.30.3"
+    assert inv["assets"][0]["version_source"] == "exec"
 
 
 def test_collect_inventory_records_both_nginx_and_php_for_dual_runtime_container(monkeypatch):
@@ -568,6 +584,10 @@ def test_collect_inventory_records_both_nginx_and_php_for_dual_runtime_container
     def fake_check_output(cmd, **_kw):
         if cmd[:2] == ["docker", "ps"]:
             return "coolify\n"
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return json.dumps(
+                {"Env": ["PHP_VERSION=8.4.27", "PHP_INI_DIR=/usr/local/etc/php", "SECRET=x"]}
+            ) + "\n"
         if cmd[:2] == ["docker", "inspect"]:
             fmt = cmd[cmd.index("--format") + 1]
             if "Config.Image" in fmt:
@@ -578,9 +598,8 @@ def test_collect_inventory_records_both_nginx_and_php_for_dual_runtime_container
         raise AssertionError(cmd)
 
     def fake_run(cmd, **_kw):
-        if cmd[3] == "nginx":
-            return subprocess.CompletedProcess(cmd, 0, "", "nginx version: nginx/1.31.9\n")
-        return subprocess.CompletedProcess(cmd, 0, "8.4.27\n", "")
+        assert cmd[3] == "nginx", cmd  # PHP_VERSION from image env: php is never exec'd
+        return subprocess.CompletedProcess(cmd, 0, "", "nginx version: nginx/1.31.9\n")
 
     monkeypatch.setattr(subprocess, "check_output", fake_check_output)
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -589,6 +608,8 @@ def test_collect_inventory_records_both_nginx_and_php_for_dual_runtime_container
         ("coolify", "nginx", "1.31.9"),
         ("coolify", "php", "8.4.27"),
     ]
+    assert inv["assets"][1]["version_source"] == "image_env"
+    assert "SECRET" not in json.dumps(inv)
     assert inv["gaps"] == []
 
 

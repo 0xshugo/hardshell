@@ -86,7 +86,9 @@ case "$MODE" in
   weekly)
     # trivy-image (running container images) is weekly-only: ~50 images take
     # minutes even with a warm layer cache, and images change only on deploys.
-    SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy,trivy-image,grype,lynis"
+    # grype is not run on schedule (Trivy only, 2026-11-29); `hardshell scan -s grype`
+    # remains available for manual cross-checks.
+    SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy,trivy-image,lynis"
     OUTFILE="$REPORT_DIR/weekly-${REPORT_DATE}.json"
     ANALYZE_ARGS=(-a)
     ;;

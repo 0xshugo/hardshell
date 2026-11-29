@@ -116,6 +116,8 @@ def test_collect_inventory_reads_coolify_labels_and_embedded_postiz(monkeypatch)
     def fake_check_output(cmd, **_kw):
         if cmd[:2] == ["docker", "ps"]:
             return "".join(f"{n}\t{r}\t{p}\n" for n, r, p in rows)
+        if cmd[:3] == ["docker", "image", "inspect"] and "{{json .Config}}" in cmd:
+            return "{}\n"  # PHP gating: no PHP signals in these images
         if cmd[:3] == ["docker", "image", "inspect"]:
             image_inspects.append(cmd[-1])
             assert cmd[-1] == STALE
