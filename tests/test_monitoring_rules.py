@@ -24,12 +24,20 @@ RULES = MON / "rules"
 HARDSHELL_RULES = RULES / "hardshell-alerts.yml"
 HOST_RULES = RULES / "host-alerts.yml"
 RESOURCE_RULES = RULES / "resource-alerts.yml"
-RULE_FILES = [HARDSHELL_RULES, HOST_RULES, RESOURCE_RULES]
-# Rules carried over verbatim from aoi-system's live group: their annotations predate the
+CONTAINER_RULES = RULES / "container-alerts.yml"
+APP_RULES = RULES / "app-alerts.yml"
+RULE_FILES = [HARDSHELL_RULES, HOST_RULES, RESOURCE_RULES, CONTAINER_RULES, APP_RULES]
+# Rules carried over verbatim from aoi-system's live groups: their annotations predate the
 # runbook-link convention and are pinned to the live text instead.
-CARRIED_OVER = {"HighCPUUsage"}
+CARRIED_OVER = {
+    "HighCPUUsage",
+    "ContainerDown",
+    "ScrapeTargetDown",
+    "SlowAPIResponses",
+    "HighErrorRate",
+}
 # Files whose annotations may use $value (the promtool tests pin inputs that render exactly).
-VALUE_ALLOWED = {RESOURCE_RULES}
+VALUE_ALLOWED = {RESOURCE_RULES, CONTAINER_RULES, APP_RULES}
 TEST_FILES = sorted((RULES / "tests").glob("*.test.yml"))
 COLLECTOR = MON / "host-health-push.sh"
 MERGE = MON / "merge-alert-groups.py"
@@ -79,6 +87,8 @@ def test_rule_files_have_expected_groups() -> None:
     assert [g["name"] for g in _load(HARDSHELL_RULES)["groups"]] == ["hardshell_alerts"]
     assert [g["name"] for g in _load(HOST_RULES)["groups"]] == ["host_health_alerts"]
     assert [g["name"] for g in _load(RESOURCE_RULES)["groups"]] == ["resource_alerts"]
+    assert [g["name"] for g in _load(CONTAINER_RULES)["groups"]] == ["container_alerts"]
+    assert [g["name"] for g in _load(APP_RULES)["groups"]] == ["app_alerts"]
 
 
 @pytest.mark.parametrize("path", RULE_FILES, ids=lambda p: p.name)
@@ -133,6 +143,91 @@ def test_resource_rules_use_working_set_and_keep_cpu_rule() -> None:
         assert "working set" in text
 
 
+# Live rules in aoi-system's container_alerts / app_alerts groups as of 2026-11-29
+# (GET /api/v1/rules; both groups have interval 30s). Carried over unchanged.
+LIVE_CARRIED = {
+    "ContainerDown": {
+        "alert": "ContainerDown",
+        "expr": '(time() - max by (name) (container_last_seen{image!="",name=~".+"})) > 60',
+        "for": "2m",
+        "labels": {"severity": "critical"},
+        "annotations": {
+            "summary": "コンテナ停止: {{ $labels.name }}",
+            "description": (
+                "{{ $labels.name }} が {{ $value | humanizeDuration }} 以上停止しています"
+            ),
+        },
+    },
+    "ScrapeTargetDown": {
+        "alert": "ScrapeTargetDown",
+        "expr": "up == 0",
+        "for": "2m",
+        "labels": {"severity": "critical"},
+        "annotations": {
+            "summary": "スクレイプ失敗: {{ $labels.job }}",
+            "description": "{{ $labels.job }} ({{ $labels.instance }}) が応答しません",
+        },
+    },
+    "SlowAPIResponses": {
+        "alert": "SlowAPIResponses",
+        "expr": "histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m])) > 2",
+        "for": "5m",
+        "labels": {"severity": "warning"},
+        "annotations": {
+            "summary": "API レスポンス遅延",
+            "description": "P95 レイテンシ {{ $value }}s",
+        },
+    },
+    "HighErrorRate": {
+        "alert": "HighErrorRate",
+        "expr": 'rate(http_requests_total{status_code=~"5.."}[5m]) / rate(http_requests_total[5m])'
+        " > 0.05",
+        "for": "5m",
+        "labels": {"severity": "critical"},
+        "annotations": {
+            "summary": "エラー率が高い",
+            "description": "5xx エラー率 {{ $value | humanizePercentage }}",
+        },
+    },
+}
+# No scrape target exports these metrics (no postgres_exporter / redis_exporter).
+REMOVED_DEAD_RULES = {"DBConnectionPoolHigh", "RedisMemoryHigh"}
+
+
+def test_container_rules_keep_container_down_and_use_pushed_health() -> None:
+    (group,) = _load(CONTAINER_RULES)["groups"]
+    assert group["interval"] == "30s"
+    rules = {r["alert"]: r for r in _alerts(CONTAINER_RULES)}
+    assert set(rules) == {"ContainerDown", "ContainerUnhealthy"}
+    assert rules["ContainerDown"] == LIVE_CARRIED["ContainerDown"]
+
+    unhealthy = rules["ContainerUnhealthy"]
+    assert unhealthy["expr"] == 'host_container_health{status="unhealthy"} == 1'
+    assert "container_health_status" not in unhealthy["expr"], "cadvisor does not export it"
+    assert unhealthy["for"] == "3m"
+    assert unhealthy["labels"] == {"severity": "warning"}
+
+
+def test_app_rules_drop_dead_rules_and_keep_the_rest_unchanged() -> None:
+    (group,) = _load(APP_RULES)["groups"]
+    assert group["interval"] == "30s"
+    rules = {r["alert"]: r for r in _alerts(APP_RULES)}
+    assert set(rules) == {"ScrapeTargetDown", "SlowAPIResponses", "HighErrorRate"}
+    for name, rule in rules.items():
+        assert rule == LIVE_CARRIED[name], name
+    used: set[str] = set()
+    for path in RULE_FILES:
+        for rule in _alerts(path):
+            assert rule["alert"] not in REMOVED_DEAD_RULES
+            used |= _metric_names(rule["expr"])
+    for metric in (
+        "pg_stat_database_numbackends",
+        "redis_memory_used_bytes",
+        "redis_memory_max_bytes",
+    ):
+        assert metric not in used, f"{metric}: nothing exports it"
+
+
 def test_no_absolute_count_alerts_remain() -> None:
     names = {r["alert"] for r in _alerts(HARDSHELL_RULES)}
     assert not names & {"HardshellCriticalFindings", "HardshellKEVExploit", "HardshellHighEPSS"}
@@ -179,8 +274,9 @@ def _render(template: str, labels: dict[str, str]) -> str:
 
 
 def _matches(got: str, want: str) -> bool:
-    """Compare rendered text; a $value slot in `want` matches one non-space token."""
-    pattern = r"\S+".join(re.escape(part) for part in want.split(_VALUE_SLOT))
+    """Compare rendered text; a $value slot in `want` matches one or more tokens
+    (humanizeDuration renders e.g. "5m 0s")."""
+    pattern = r"\S+(?: \S+)*?".join(re.escape(part) for part in want.split(_VALUE_SLOT))
     return re.fullmatch(pattern, got) is not None
 
 
@@ -189,6 +285,8 @@ def test_promtool_tests_cover_every_alert_and_match_annotations() -> None:
         "hardshell-alerts.test.yml",
         "host-alerts.test.yml",
         "resource-alerts.test.yml",
+        "container-alerts.test.yml",
+        "app-alerts.test.yml",
     }
     for test_path in TEST_FILES:
         data = _load(test_path)
@@ -262,6 +360,20 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
         "esac\n",
         0o755,
     )
+    docker = _write(
+        tmp_path / "bin" / "docker",
+        "#!/usr/bin/env bash\n"
+        'printf "%s\\n" "$*" >> "$DOCKER_LOG"\n'
+        'case "$1" in\n'
+        "  ps) printf '%s\\n' aaaaaaaaaaaa bbbbbbbbbbbb cccccccccccc dddddddddddd eeeeeeeeeeee ;;\n"
+        "  inspect)\n"
+        "    printf '%s\\n' '/task-api unhealthy' '/task-redis healthy' '/dify-api starting'\n"
+        "    printf '%s\\n' '/freshrss none' '/bad\"name healthy'\n"
+        "    exit 1 ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+        0o755,
+    )
     curl_log = tmp_path / "curl.log"
     curl = _write(
         tmp_path / "bin" / "curl",
@@ -275,6 +387,8 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
         HOST_HEALTH_ROOTFS=str(tmp_path),
         HOST_HEALTH_SYSTEMCTL=str(systemctl),
         HOST_HEALTH_CURL=str(curl),
+        HOST_HEALTH_DOCKER=str(docker),
+        DOCKER_LOG=str(tmp_path / "docker.log"),
         HOST_HEALTH_PUSHGATEWAY_URL="http://pushgateway.invalid:9091/",
         CURL_LOG=str(curl_log),
     )
@@ -323,6 +437,12 @@ def test_collector_print_produces_expected_metrics(fixture_env: dict[str, str]) 
     assert s['systemd_unit_active{unit="docker.service"}'] == 1
     assert s['systemd_unit_active{unit="hardshell-watch.timer"}'] == 0
     assert s['systemd_unit_active{unit="secfeed-monitor.timer"}'] == 0
+    assert s['host_container_health{name="task-api",status="unhealthy"}'] == 1
+    assert s['host_container_health{name="task-redis",status="healthy"}'] == 1
+    assert s['host_container_health{name="dify-api",status="starting"}'] == 1
+    assert s['host_container_health{name="freshrss",status="none"}'] == 1
+    assert not any("bad" in k for k in s), "invalid container names must be dropped"
+    assert s["host_health_docker_readable"] == 1
     assert "# TYPE orca_server_pids_events_max_total counter" in result.stdout
     assert not Path(fixture_env["CURL_LOG"]).exists(), "--print must not push"
 
@@ -357,11 +477,44 @@ def test_collector_push_failure_still_exits_zero(fixture_env: dict[str, str]) ->
     assert "push to" in result.stderr
 
 
+def test_collector_docker_calls_are_read_only_and_bounded(fixture_env: dict[str, str]) -> None:
+    assert _run_collector(fixture_env, "--print").returncode == 0
+    calls = Path(fixture_env["DOCKER_LOG"]).read_text().splitlines()
+    assert len(calls) == 2
+    assert calls[0] == "ps -q --no-trunc"
+    assert calls[1].startswith("inspect --format ")
+    assert calls[1].endswith("-- aaaaaaaaaaaa bbbbbbbbbbbb cccccccccccc dddddddddddd eeeeeeeeeeee")
+
+
+def test_collector_caps_the_number_of_containers(fixture_env: dict[str, str]) -> None:
+    fixture_env["HOST_HEALTH_MAX_CONTAINERS"] = "2"
+    result = _run_collector(fixture_env, "--print")
+    assert result.returncode == 0
+    calls = Path(fixture_env["DOCKER_LOG"]).read_text().splitlines()
+    assert calls[1].endswith("-- aaaaaaaaaaaa bbbbbbbbbbbb")
+    s = _samples(result.stdout)
+    assert len([k for k in s if k.startswith("host_container_health{")]) == 2
+    assert "more than 2 containers" in result.stderr
+
+
+def test_collector_docker_failure_exits_zero_with_reason(fixture_env: dict[str, str]) -> None:
+    fixture_env["HOST_HEALTH_DOCKER"] = "false"
+    result = _run_collector(fixture_env, "--print")
+    assert result.returncode == 0
+    assert "docker ps failed" in result.stderr
+    s = _samples(result.stdout)
+    assert s["host_health_docker_readable"] == 0
+    assert not any(k.startswith("host_container_health") for k in s)
+    assert "host_load1" in s
+
+
 def test_host_rule_metrics_are_emitted_by_collector(fixture_env: dict[str, str]) -> None:
     printed = _run_collector(fixture_env, "--print").stdout
     emitted = set(re.findall(r"^([a-z_]+)[{ ]", printed, re.M)) | {"push_time_seconds"}
     used: set[str] = set()
-    for rule in _alerts(HOST_RULES):
+    for rule in _alerts(HOST_RULES) + [
+        r for r in _alerts(CONTAINER_RULES) if r["alert"] == "ContainerUnhealthy"
+    ]:
         used |= _metric_names(rule["expr"])
     # orca_session_reaper_* is pushed by orca-session-reaper (orca-fleet), not this collector.
     used = {m for m in used if not m.startswith(REAPER_PREFIX)}
@@ -377,13 +530,22 @@ def test_reaper_rule_metrics_use_reaper_job_prefix() -> None:
     assert reaper <= REAPER_METRICS, f"unknown reaper metrics: {sorted(reaper - REAPER_METRICS)}"
 
 
-def test_collector_never_runs_docker_and_unit_is_unprivileged() -> None:
-    code = [ln for ln in COLLECTOR.read_text().splitlines() if not ln.lstrip().startswith("#")]
-    # `docker.service` is a monitored unit name; only a docker command invocation is forbidden.
-    assert not any(re.search(r"(^|[\s;|&(\"'])docker(\s|$)", ln) for ln in code)
+def test_collector_uses_docker_read_only_and_unit_is_unprivileged() -> None:
+    code = "\n".join(
+        ln for ln in COLLECTOR.read_text().splitlines() if not ln.lstrip().startswith("#")
+    )
+    # Docker is only reached through "$DOCKER" ps / inspect, each under `timeout`.
+    calls = re.findall(r'"\$DOCKER" (\w+)', code)
+    assert sorted(set(calls)) == ["inspect", "ps"]
+    assert len(re.findall(r'timeout "\$DOCKER_TIMEOUT" "\$DOCKER"', code)) == len(calls)
+    # `docker.service` is a monitored unit name and log messages mention docker; a bare docker
+    # command invocation (outside double-quoted strings) is forbidden.
+    unquoted = [re.sub(r'"[^"]*"', '""', ln) for ln in code.splitlines()]
+    assert not any(re.search(r"(^|[\s;|&('])docker(\s|$)", ln) for ln in unquoted)
     unit = (MON / "hardshell-host-health.service").read_text()
     for line in (
         "User=orca-control",
+        "SupplementaryGroups=docker",
         "NoNewPrivileges=true",
         "ProtectSystem=strict",
         "CapabilityBoundingSet=",
@@ -425,10 +587,13 @@ groups:
       - alert: AppDown
         expr: up{job="app"} == 0
         labels: {severity: critical}
+      - alert: DBConnectionPoolHigh
+        expr: pg_stat_database_numbackends > 80
+        labels: {severity: warning}
   - name: container_alerts
     rules:
-      - alert: HighMemoryUsage
-        expr: container_memory_usage_bytes / container_spec_memory_limit_bytes > 0.9
+      - alert: ContainerUnhealthy
+        expr: container_health_status{health_status="unhealthy",name=~".+"} == 1
         labels: {severity: warning}
   - name: hardshell_alerts
     rules:
@@ -465,8 +630,10 @@ def test_merge_replaces_hardshell_group_and_keeps_others(tmp_path: Path) -> None
     out = tmp_path / "merged.yml"
     result = _merge(target, out)
     assert result.returncode == 0, result.stderr
-    assert "kept: app_alerts, container_alerts" in result.stdout
-    assert "replaced: hardshell_alerts, resource_alerts" in result.stdout
+    assert "kept: -" in result.stdout
+    assert (
+        "replaced: hardshell_alerts, resource_alerts, container_alerts, app_alerts" in result.stdout
+    )
     assert "appended: host_health_alerts" in result.stdout
     assert target.read_text() == AOI_FIXTURE, "target must not be modified"
     groups = _load(out)["groups"]
@@ -477,9 +644,10 @@ def test_merge_replaces_hardshell_group_and_keeps_others(tmp_path: Path) -> None
         "resource_alerts",
         "host_health_alerts",
     ]
-    original = _load(target)["groups"]
-    for i in (0, 1):
-        assert groups[i] == original[i]
+    assert groups[0] == _load(APP_RULES)["groups"][0]
+    assert groups[1] == _load(CONTAINER_RULES)["groups"][0]
+    assert "DBConnectionPoolHigh" not in out.read_text()
+    assert "container_health_status" not in out.read_text()
     assert groups[2] == _load(HARDSHELL_RULES)["groups"][0]
     assert groups[3] == _load(RESOURCE_RULES)["groups"][0]
     assert groups[4] == _load(HOST_RULES)["groups"][0]

@@ -1,0 +1,39 @@
+# Container state alert rules (Prometheus rule-file format).
+#
+# Replaces the `container_alerts` group in
+#   /home/shugo/services/aoi-system/monitoring/prometheus-alerts.yml
+# (merge-alert-groups.py swaps the group by name and keeps every other group).
+# Install: operations/monitoring/apply-monitoring.sh. Runbook: docs/ops/runbook-alerts.md.
+#
+# ContainerDown is carried over unchanged from the live group (expression, for, labels,
+# annotations and the 30s group interval as of 2026-11-29, GET /api/v1/rules).
+#
+# ContainerUnhealthy is rewritten: the live rule used container_health_status, which cadvisor
+# does not export, so it could never fire. It now uses host_container_health, pushed every
+# 60s by host-health-push.sh (job host_health) from `docker inspect` .State.Health.Status.
+# The Pushgateway group is replaced on every push, so a removed container's series goes away.
+# Annotations here use $value; the promtool tests pin inputs that render exact values.
+groups:
+  - name: container_alerts
+    interval: 30s
+    rules:
+      - alert: ContainerDown
+        expr: (time() - max by (name) (container_last_seen{image!="",name=~".+"})) > 60
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'コンテナ停止: {{ $labels.name }}'
+          description: '{{ $labels.name }} が {{ $value | humanizeDuration }} 以上停止しています'
+
+      - alert: ContainerUnhealthy
+        expr: host_container_health{status="unhealthy"} == 1
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'コンテナ異常: {{ $labels.name }}'
+          description: >-
+            {{ $labels.name }} の Docker healthcheck が unhealthy です（3 分継続）。
+            docker inspect の .State.Health.Log で直近の healthcheck 結果を確認する。
+            Runbook: docs/ops/monitoring.md#containerunhealthy

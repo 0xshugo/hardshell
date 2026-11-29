@@ -4,8 +4,10 @@
 # Fills the blind spots of the current monitoring stack (no node_exporter, and cadvisor
 # runs with docker_only=true so systemd services are invisible). Runs every 60s from
 # hardshell-host-health.timer as an unprivileged user. Reads only world-readable files
-# (/sys/fs/cgroup, /proc/meminfo, /proc/loadavg), `df` and `systemctl is-active`.
-# It never runs docker and never writes anything except the HTTP PUT to the Pushgateway.
+# (/sys/fs/cgroup, /proc/meminfo, /proc/loadavg), `df`, `systemctl is-active` and, for
+# container health, the read-only Docker CLI calls `docker ps -q` and `docker inspect
+# --format` (the user is in the docker group; no exec/run/stop, bounded by timeout and
+# output caps). It never writes anything except the HTTP PUT to the Pushgateway.
 #
 # Usage:
 #   host-health-push.sh            collect and PUT to $HOST_HEALTH_PUSHGATEWAY_URL
@@ -21,6 +23,8 @@
 #                                         orca-server.service docker.service"
 #   HOST_HEALTH_SYSTEMCTL        default systemctl
 #   HOST_HEALTH_CURL             default curl
+#   HOST_HEALTH_DOCKER           default docker ("" or "none" disables container health)
+#   HOST_HEALTH_MAX_CONTAINERS   default 200 (containers beyond this are not reported)
 #
 # Exit status is always 0. Problems are logged to stderr (journal) with a reason.
 
@@ -34,13 +38,16 @@ PROC_DIR="${HOST_HEALTH_PROC_DIR:-/proc}"
 UNITS="${HOST_HEALTH_UNITS:-hardshell-watch.timer secfeed-monitor.timer orca-server.service docker.service}"
 SYSTEMCTL="${HOST_HEALTH_SYSTEMCTL:-systemctl}"
 CURL="${HOST_HEALTH_CURL:-curl}"
+DOCKER="${HOST_HEALTH_DOCKER-docker}"
+MAX_CONTAINERS="${HOST_HEALTH_MAX_CONTAINERS:-200}"
+DOCKER_TIMEOUT=10
 
 MODE="push"
 case "${1:-}" in
   --print) MODE="print" ;;
   "") ;;
   -h|--help)
-    sed -n '2,25p' "$0"
+    sed -n '2,29p' "$0"
     exit 0
     ;;
   *)
@@ -206,6 +213,61 @@ collect_units() {
   done
 }
 
+# --- container health (Docker healthcheck) ------------------------------------------------
+# One series per running container: host_container_health{name,status} 1, where status is
+# healthy | unhealthy | starting | none (no healthcheck). Read-only: `docker ps -q` and
+# `docker inspect --format`, each under `timeout`, with the id list and output capped.
+collect_containers() {
+  local ids line name status count=0 header=0
+  local -a id_list=()
+  if [[ -z "$DOCKER" || "$DOCKER" == "none" ]]; then
+    log "container health disabled (HOST_HEALTH_DOCKER empty); skipping host_container_health"
+    return 1
+  fi
+  if ! is_uint "$MAX_CONTAINERS" || (( MAX_CONTAINERS == 0 )); then
+    log "invalid HOST_HEALTH_MAX_CONTAINERS=$MAX_CONTAINERS; using 200"
+    MAX_CONTAINERS=200
+  fi
+  if ! ids="$(timeout "$DOCKER_TIMEOUT" "$DOCKER" ps -q --no-trunc 2>/dev/null | head -c 65536)"; then
+    log "docker ps failed (daemon down or no access to the socket); skipping host_container_health"
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ "$line" =~ ^[0-9a-f]{12,64}$ ]] || continue
+    id_list+=("$line")
+    (( ${#id_list[@]} < MAX_CONTAINERS )) || break
+  done <<< "$ids"
+  if (( ${#id_list[@]} >= MAX_CONTAINERS )); then
+    log "more than $MAX_CONTAINERS containers; reporting the first $MAX_CONTAINERS"
+  fi
+  (( ${#id_list[@]} > 0 )) || return 0
+  # A container removed between ps and inspect makes inspect exit 1 but still print the
+  # others, so the exit status is ignored and each line is validated instead.
+  while IFS=' ' read -r name status; do
+    name="${name#/}"
+    if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]]; then
+      continue
+    fi
+    case "$status" in
+      healthy|unhealthy|starting|none) ;;
+      *) continue ;;
+    esac
+    if (( header == 0 )); then
+      meta host_container_health gauge "1 per running container; status is the Docker healthcheck state (none = no healthcheck)"
+      header=1
+    fi
+    emit "host_container_health{name=\"$name\",status=\"$status\"} 1"
+    count=$(( count + 1 ))
+  done < <(timeout "$DOCKER_TIMEOUT" "$DOCKER" inspect \
+             --format '{{.Name}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
+             -- "${id_list[@]}" 2>/dev/null | head -n "$MAX_CONTAINERS" | head -c 65536)
+  if (( count == 0 )); then
+    log "docker inspect returned no usable lines; skipping host_container_health"
+    return 1
+  fi
+  return 0
+}
+
 collect_cgroup
 cgroup_ok=$?
 meta host_health_orca_server_cgroup_readable gauge "1 if orca-server.service cgroup files were readable"
@@ -214,6 +276,10 @@ collect_rootfs
 collect_memory
 collect_load
 collect_units
+collect_containers
+docker_ok=$?
+meta host_health_docker_readable gauge "1 if container health was read from the Docker API"
+emit "host_health_docker_readable $(( docker_ok == 0 ? 1 : 0 ))"
 
 if [[ "$MODE" == "print" ]]; then
   printf '%s' "$OUT"

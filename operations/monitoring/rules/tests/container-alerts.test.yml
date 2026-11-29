@@ -1,0 +1,70 @@
+# promtool unit tests for rules/container-alerts.yml. Keep exp_annotations in sync with the
+# rule annotations (tests/test_monitoring_rules.py fails when they drift). Run:
+#   sudo operations/monitoring/apply-monitoring.sh --validate
+rule_files:
+- ../container-alerts.yml
+evaluation_interval: 30s
+tests:
+# ContainerUnhealthy: series as pushed by host-health-push.sh (job host_health).
+# unhealthy for 3m+ fires; healthy, starting and no-healthcheck containers never fire.
+- interval: 1m
+  input_series:
+  - series: host_container_health{job="host_health",instance="",name="task-api",status="unhealthy"}
+    values: 1x10
+  - series: host_container_health{job="host_health",instance="",name="task-redis",status="healthy"}
+    values: 1x10
+  - series: host_container_health{job="host_health",instance="",name="dify-api",status="starting"}
+    values: 1x10
+  - series: host_container_health{job="host_health",instance="",name="freshrss",status="none"}
+    values: 1x10
+  alert_rule_test:
+  - eval_time: 2m
+    alertname: ContainerUnhealthy
+    exp_alerts: []
+  - eval_time: 5m
+    alertname: ContainerUnhealthy
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: host_health
+        name: task-api
+        status: unhealthy
+      exp_annotations:
+        summary: 'コンテナ異常: task-api'
+        description: 'task-api の Docker healthcheck が unhealthy です（3 分継続）。 docker inspect の .State.Health.Log
+          で直近の healthcheck 結果を確認する。 Runbook: docs/ops/monitoring.md#containerunhealthy'
+
+# A container that recovers within 3m (unhealthy -> healthy: the unhealthy series stops
+# being pushed) must not fire.
+- interval: 1m
+  input_series:
+  - series: host_container_health{job="host_health",instance="",name="task-api",status="unhealthy"}
+    values: 1 1 stale
+  - series: host_container_health{job="host_health",instance="",name="task-api",status="healthy"}
+    values: _ _ 1x8
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: ContainerUnhealthy
+    exp_alerts: []
+
+# ContainerDown is unchanged from the live rule: a container cadvisor last saw at t=0 is
+# reported after 60s + for 2m; a container seen every minute never fires.
+- interval: 1m
+  input_series:
+  - series: container_last_seen{image="freshrss:latest",name="freshrss"}
+    values: 0x10
+  - series: container_last_seen{image="task-api:latest",name="task-api"}
+    values: 0+60x10
+  alert_rule_test:
+  - eval_time: 2m
+    alertname: ContainerDown
+    exp_alerts: []
+  - eval_time: 5m
+    alertname: ContainerDown
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        name: freshrss
+      exp_annotations:
+        summary: 'コンテナ停止: freshrss'
+        description: freshrss が 5m 0s 以上停止しています

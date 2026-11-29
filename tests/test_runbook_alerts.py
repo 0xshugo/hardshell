@@ -1,8 +1,8 @@
 """docs/ops/runbook-alerts.md covers every alert that can reach Discord.
 
-Alerts defined in operations/monitoring/rules/ come from the rule files; the aoi-system groups
-(app_alerts, container_alerts) are not in this repo, so their names are pinned below from the
-live GET /api/v1/rules and must be updated by hand when aoi-system changes them.
+Every alert comes from operations/monitoring/rules/. The former aoi-system groups (app_alerts,
+container_alerts) moved into rules/app-alerts.yml and rules/container-alerts.yml on 2026-11-29;
+the rules removed then (no exporter provides their metrics) must stay documented as removed.
 """
 
 from __future__ import annotations
@@ -18,17 +18,16 @@ RULES = ROOT / "operations" / "monitoring" / "rules"
 DOCS = ROOT / "docs" / "ops"
 RUNBOOK = DOCS / "runbook-alerts.md"
 
-# Live aoi-system groups as of 2026-11-29 (GET http://127.0.0.1:9099/api/v1/rules).
-LIVE_AOI_ALERTS = {
-    "app_alerts": {
-        "ScrapeTargetDown",
-        "DBConnectionPoolHigh",
-        "RedisMemoryHigh",
-        "SlowAPIResponses",
-        "HighErrorRate",
-    },
-    "container_alerts": {"ContainerDown", "ContainerUnhealthy"},
+# Groups that must be covered (all five live groups are now defined in rules/).
+EXPECTED_GROUPS = {
+    "hardshell_alerts",
+    "host_health_alerts",
+    "resource_alerts",
+    "container_alerts",
+    "app_alerts",
 }
+# Removed 2026-11-29: no scrape target exports their metrics (no postgres/redis exporter).
+REMOVED_ALERTS = {"DBConnectionPoolHigh", "RedisMemoryHigh"}
 FIELDS = ("**意味**", "**診断**", "**原因**", "**修正**", "**Tier**", "**誤検知**")
 
 
@@ -43,11 +42,16 @@ def _rule_alerts() -> dict[str, set[str]]:
     return out
 
 
+def _rule_groups() -> set[str]:
+    return {
+        group["name"]
+        for path in sorted(RULES.glob("*.yml"))
+        for group in yaml.safe_load(path.read_text(encoding="utf-8"))["groups"]
+    }
+
+
 def _all_alert_names() -> set[str]:
-    names = set(_rule_alerts())
-    for group in LIVE_AOI_ALERTS.values():
-        names |= group
-    return names
+    return set(_rule_alerts())
 
 
 def _sections() -> dict[str, str]:
@@ -62,6 +66,20 @@ def _sections() -> dict[str, str]:
 
 def test_rule_files_are_found() -> None:
     assert "HardshellWatchStale" in _rule_alerts()
+    assert _rule_groups() == EXPECTED_GROUPS
+    assert {"ContainerDown", "ContainerUnhealthy", "ScrapeTargetDown"} <= _all_alert_names()
+
+
+def test_removed_alerts_are_documented_without_a_section() -> None:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    assert not REMOVED_ALERTS & _all_alert_names()
+    assert "### 削除したアラート" in text
+    removed = text.split("### 削除したアラート", 1)[1].split("## 2. ", 1)[0]
+    for name in REMOVED_ALERTS:
+        assert f"`{name}`" in removed, name
+        assert not re.search(rf"^### {name}\s*$", text, flags=re.M), f"{name}: stale section"
+    for needle in ("postgres_exporter", "redis_exporter", "Tier 2", "Shugo"):
+        assert needle in removed, needle
 
 
 def test_every_alert_has_exactly_one_runbook_section() -> None:

@@ -1,0 +1,80 @@
+# promtool unit tests for rules/app-alerts.yml. Keep exp_annotations in sync with the
+# rule annotations (tests/test_monitoring_rules.py fails when they drift). Run:
+#   sudo operations/monitoring/apply-monitoring.sh --validate
+#
+# All three rules are carried over unchanged from the live app_alerts group; these tests
+# pin their behaviour so a later edit is visible.
+rule_files:
+- ../app-alerts.yml
+evaluation_interval: 30s
+tests:
+# ScrapeTargetDown: a target down for 2m+ fires; a target that is up does not.
+- interval: 1m
+  input_series:
+  - series: up{job="task-api",instance="task-api:8000"}
+    values: 0x10
+  - series: up{job="cadvisor",instance="cadvisor:8080"}
+    values: 1x10
+  alert_rule_test:
+  - eval_time: 1m
+    alertname: ScrapeTargetDown
+    exp_alerts: []
+  - eval_time: 5m
+    alertname: ScrapeTargetDown
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        job: task-api
+        instance: task-api:8000
+      exp_annotations:
+        summary: 'スクレイプ失敗: task-api'
+        description: task-api (task-api:8000) が応答しません
+
+# SlowAPIResponses: every request lands above the highest finite bucket (le=3), so the
+# P95 is the bucket bound 3s (> 2s) and fires after 5m. Fast requests (le=0.5) do not.
+- interval: 1m
+  input_series:
+  - series: http_request_duration_seconds_bucket{job="task-api",le="3"}
+    values: 0x20
+  - series: http_request_duration_seconds_bucket{job="task-api",le="+Inf"}
+    values: 0+60x20
+  - series: http_request_duration_seconds_bucket{job="fast",le="0.5"}
+    values: 0+60x20
+  - series: http_request_duration_seconds_bucket{job="fast",le="+Inf"}
+    values: 0+60x20
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SlowAPIResponses
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: SlowAPIResponses
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: task-api
+      exp_annotations:
+        summary: API レスポンス遅延
+        description: P95 レイテンシ 3s
+
+# HighErrorRate: the live expression divides series with identical labels, so a 5xx
+# series is compared with itself (ratio 1 = 100%). Carried over as is.
+- interval: 1m
+  input_series:
+  - series: http_requests_total{job="task-api",status_code="500"}
+    values: 0+60x20
+  - series: http_requests_total{job="task-api",status_code="200"}
+    values: 0+600x20
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: HighErrorRate
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: HighErrorRate
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        job: task-api
+        status_code: "500"
+      exp_annotations:
+        summary: エラー率が高い
+        description: 5xx エラー率 100%

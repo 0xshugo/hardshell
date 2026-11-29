@@ -1,0 +1,47 @@
+# Application alert rules (Prometheus rule-file format).
+#
+# Replaces the `app_alerts` group in
+#   /home/shugo/services/aoi-system/monitoring/prometheus-alerts.yml
+# (merge-alert-groups.py swaps the group by name and keeps every other group).
+# Install: operations/monitoring/apply-monitoring.sh. Runbook: docs/ops/runbook-alerts.md.
+#
+# ScrapeTargetDown, SlowAPIResponses and HighErrorRate are carried over unchanged from the
+# live group (expression, for, labels, annotations and the 30s group interval as of
+# 2026-11-29, GET /api/v1/rules).
+#
+# Removed (2026-11-29): DBConnectionPoolHigh (pg_stat_database_numbackends) and
+# RedisMemoryHigh (redis_memory_used_bytes / redis_memory_max_bytes). No scrape target
+# exports these metrics (there is no postgres_exporter or redis_exporter), so the rules
+# could never fire. Adding those exporters means new containers: a Tier 2 decision for
+# Shugo (docs/ops/runbook-alerts.md#削除したアラート).
+# Annotations here use $value; the promtool tests pin inputs that render exact values.
+groups:
+  - name: app_alerts
+    interval: 30s
+    rules:
+      - alert: ScrapeTargetDown
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'スクレイプ失敗: {{ $labels.job }}'
+          description: '{{ $labels.job }} ({{ $labels.instance }}) が応答しません'
+
+      - alert: SlowAPIResponses
+        expr: histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m])) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: API レスポンス遅延
+          description: 'P95 レイテンシ {{ $value }}s'
+
+      - alert: HighErrorRate
+        expr: rate(http_requests_total{status_code=~"5.."}[5m]) / rate(http_requests_total[5m]) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: エラー率が高い
+          description: '5xx エラー率 {{ $value | humanizePercentage }}'

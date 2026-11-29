@@ -6,17 +6,19 @@ Pushgateway 127.0.0.1:9091、Grafana、cadvisor）に対する HardShell 側の�
 
 | ファイル | 役割 |
 |---|---|
-| `host-health-push.sh` | ホストと `orca-server.service` の状態を 60 秒ごとに Pushgateway へ PUT（job `host_health`） |
+| `host-health-push.sh` | ホスト・`orca-server.service`・コンテナの healthcheck 状態を 60 秒ごとに Pushgateway へ PUT（job `host_health`） |
 | `hardshell-host-health.service` / `.timer` | 上記を `User=orca-control`・ハードニング付きで 60 秒ごとに実行 |
 | `rules/hardshell-alerts.yml` | `hardshell_alerts` グループ（既存グループを置換） |
 | `rules/host-alerts.yml` | `host_health_alerts` グループ（追加） |
 | `rules/resource-alerts.yml` | `resource_alerts` グループ（aoi-system の既存グループを置換。HighMemoryUsage を working set 基準に） |
+| `rules/container-alerts.yml` | `container_alerts` グループ（aoi-system の既存グループを置換。ContainerUnhealthy を `host_container_health` 基準に） |
+| `rules/app-alerts.yml` | `app_alerts` グループ（aoi-system の既存グループを置換。発火し得ない DBConnectionPoolHigh / RedisMemoryHigh を削除） |
 | `rules/tests/*.test.yml` | `promtool test rules` の単体テスト |
 | `apply-monitoring.sh` | オーナーが sudo で実行するインストーラ（既定は dry-run） |
 | `merge-alert-groups.py` | `--merge` 時に aoi-system のアラートファイルへグループを統合 |
 
 アラートを受けたときの対応手順（診断コマンド・修正の実行者・Tier・誤検知）とエスカレーションは
-[`runbook-alerts.md`](runbook-alerts.md) にまとめてある。live の `app_alerts` / `container_alerts` もそこに載せている。
+[`runbook-alerts.md`](runbook-alerts.md) にまとめてある（全グループの全アラート）。
 
 ## 通知先（Discord）
 
@@ -29,8 +31,8 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 
 ここにあるアラートはすべて `critical` か `warning` で、`summary` と、何をすればよいかと
 このページへのリンクを書いた `description` を持つ（`tests/test_monitoring_rules.py` で強制）。
-例外は aoi-system から無変更で引き継いだ `HighCPUUsage` で、annotation は live の文言のまま
-（テストで live と一致することを固定している）。
+例外は aoi-system から無変更で引き継いだ `HighCPUUsage` / `ContainerDown` / `ScrapeTargetDown` /
+`SlowAPIResponses` / `HighErrorRate` で、annotation は live の文言のまま（テストで live と一致することを固定している）。
 
 ## 何を監視しているか
 
@@ -41,8 +43,11 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 | orca-server.service | `orca_server_pids_{current,max}`, `orca_server_pids_events_max_total`, `orca_server_memory_{current,anon,max}_bytes`, `orca_server_memory_events_{max,oom_kill}_total`, `host_health_orca_server_cgroup_readable` | `host-health-push.sh`（`/sys/fs/cgroup/system.slice/orca-server.service`） |
 | ホスト | `host_rootfs_used_ratio`, `host_memory_available_ratio`, `host_load1` | `host-health-push.sh`（`df`, `/proc`） |
 | systemd unit | `systemd_unit_active{unit}`（`hardshell-watch.timer`, `secfeed-monitor.timer`, `orca-server.service`, `docker.service`） | `host-health-push.sh`（`systemctl is-active`。timer は待機中も `active`） |
+| コンテナの healthcheck | `host_container_health{name,status}`（稼働中コンテナごとに 1。`status` は `healthy` / `unhealthy` / `starting` / `none`＝healthcheck なし）, `host_health_docker_readable` | `host-health-push.sh`（`docker ps -q` と `docker inspect --format` の read-only 呼び出しのみ。各 10 秒の timeout、最大 200 コンテナ） |
 | 収集器自身 | `push_time_seconds{job="host_health"}` | Pushgateway が付与 |
 | コンテナ（制限付き） | `container_memory_working_set_bytes`, `container_spec_memory_limit_bytes`, `container_cpu_usage_seconds_total` | cadvisor |
+| コンテナの生存 | `container_last_seen` | cadvisor |
+| アプリ | `up`, `http_request_duration_seconds_bucket`, `http_requests_total`（`task-api`） | Prometheus のスクレイプ |
 
 ### 廃止したアラート
 
@@ -60,6 +65,23 @@ aoi-system の `resource_alerts` にあった `HighMemoryUsage` は `container_m
 約 30 分発火し続けていた。page cache はカーネルが OOM kill の前に回収するので、OOM killer が見る
 `container_memory_working_set_bytes` で判定するよう `rules/resource-alerts.yml` で置き換えた
 （閾値 0.9・for 5m・warning は同じ）。`HighCPUUsage` は無変更で引き継いだ。
+
+### 発火し得ないルールの整理（app_alerts / container_alerts）
+
+aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ対象も出していないメトリクスを使う
+ルールが 3 つあった（2026-11-29）。両グループを `rules/app-alerts.yml` / `rules/container-alerts.yml` に
+移して丸ごと置き換え、残りのルール（`ScrapeTargetDown`, `SlowAPIResponses`, `HighErrorRate`,
+`ContainerDown`）は式・`for`・ラベル・annotation・グループの `interval: 30s` まで無変更で引き継いだ。
+
+- `ContainerUnhealthy`: cadvisor は `container_health_status` を出さない。`host-health-push.sh` が
+  `docker inspect` の `.State.Health.Status` を `host_container_health{name,status}` として push し、
+  `host_container_health{status="unhealthy"} == 1` が 3 分続いたら warning にした。収集器の unit は
+  `SupplementaryGroups=docker`（orca-control は既に docker グループ）で、docker の呼び出しは `ps -q` と
+  `inspect --format` のみ（テストで固定）。
+- `DBConnectionPoolHigh`（`pg_stat_database_numbackends`）と `RedisMemoryHigh`
+  （`redis_memory_used_bytes / redis_memory_max_bytes`）: postgres_exporter / redis_exporter が無いので削除した。
+  exporter の追加は新しいコンテナの追加なので Tier 2（Shugo の判断）。経緯は
+  [`runbook-alerts.md`](runbook-alerts.md#削除したアラート)。
 
 ## アラート一覧と対応
 
@@ -90,6 +112,11 @@ aoi-system の `resource_alerts` にあった `HighMemoryUsage` は `container_m
 | SystemdUnitInactive | `systemd_unit_active == 0` 5m（service は critical、timer は warning） | critical / warning |
 | HighMemoryUsage | working set / メモリ上限 > 0.9（上限ありのコンテナのみ）5m | warning |
 | HighCPUUsage | `rate(container_cpu_usage_seconds_total[5m]) > 0.8` 5m | warning |
+| ContainerDown | cadvisor が 60 秒超見ていないコンテナ 2m | critical |
+| ContainerUnhealthy | `host_container_health{status="unhealthy"} == 1` 3m | warning |
+| ScrapeTargetDown | `up == 0` 2m | critical |
+| SlowAPIResponses | `http_request_duration_seconds` の P95 > 2s 5m | warning |
+| HighErrorRate | 5xx の割合 > 5% 5m | critical |
 
 ### HardshellWatchStale
 
@@ -258,6 +285,37 @@ critical、timer（`hardshell-watch.timer`, `secfeed-monitor.timer`）は warnin
 引き継いだもので、annotation にこのページへのリンクはない。`docker stats --no-stream <name>` と
 Grafana で継続的か一時的かを確認する。
 
+### ContainerDown
+
+cadvisor が 60 秒以上見ていないコンテナがある（2 分継続）。aoi-system の live ルールを無変更で
+引き継いだもので、annotation にこのページへのリンクはない。対応は
+[`runbook-alerts.md`](runbook-alerts.md#containerdown)。
+
+### ContainerUnhealthy
+
+Docker の healthcheck が unhealthy のコンテナがある（3 分継続）。`host_container_health` は
+`host-health-push.sh` が 60 秒ごとに push するので、収集器が止まると系列ごと消える（その場合は
+`HostHealthPushStale` が鳴る）。docker を読めないときは `host_health_docker_readable` が 0 になり、
+journal に理由が出る。`docker inspect -f '{{json .State.Health}}' <name>` で直近の healthcheck 結果を見る。
+対応は [`runbook-alerts.md`](runbook-alerts.md#containerunhealthy)。
+
+### ScrapeTargetDown
+
+Prometheus のスクレイプ対象が 2 分応答しない。live ルールを無変更で引き継いだ。
+`pushgateway` / `cadvisor` が落ちると他のアラートも連鎖するので、これを最初に直す。
+対応は [`runbook-alerts.md`](runbook-alerts.md#scrapetargetdown)。
+
+### SlowAPIResponses
+
+`http_request_duration_seconds` の P95 が 2 秒を超えた（現状 `task-api` のみ）。live ルールを無変更で
+引き継いだ。対応は [`runbook-alerts.md`](runbook-alerts.md#slowapiresponses)。
+
+### HighErrorRate
+
+5xx の割合が 5% を超えた。live ルールを無変更で引き継いだ（式は同じラベルの系列同士を割るので、
+5xx の系列があると 100% になる。挙動の修正は別途）。対応は
+[`runbook-alerts.md`](runbook-alerts.md#higherrorrate)。
+
 ## インストール（オーナー、本番ツリーで）
 
 ```bash
@@ -271,7 +329,7 @@ sudo operations/monitoring/apply-monitoring.sh --merge
 sudo operations/monitoring/apply-monitoring.sh --apply --merge
 curl -s http://127.0.0.1:9099/api/v1/rules | jq -r '.data.groups[].name'   # 5. 確認
 curl -s http://127.0.0.1:9099/api/v1/rules \
-  | jq -r '.data.groups[] | select(.name=="resource_alerts") | .rules[] | "\(.name): \(.query)"'
+  | jq -r '.data.groups[] | select(.name=="resource_alerts" or .name=="container_alerts" or .name=="app_alerts") | .rules[] | "\(.name): \(.query)"'
 ```
 
 注意:
@@ -290,9 +348,10 @@ curl -s http://127.0.0.1:9099/api/v1/rules \
 - cadvisor は `docker_only=true` なので、`orca-server.service` 以外の systemd サービスのリソースは見えない。
 - `HighMemoryUsage`（resource_alerts）はメモリ制限のあるコンテナにしか効かない。制限のない
   コンテナはホスト全体の `HostMemoryAvailableLow` でしか検知できない。
-- `--merge` は aoi-system の `app_alerts` と `container_alerts` を変更しない。`resource_alerts` は
-  `rules/resource-alerts.yml` で丸ごと置き換えるので、aoi-system 側でこのグループを直接編集しても
-  次の `--merge` で上書きされる。
+- `--merge` は `resource_alerts` / `container_alerts` / `app_alerts` を `rules/` のファイルで丸ごと
+  置き換えるので、aoi-system 側でこれらのグループを直接編集しても次の `--merge` で上書きされる。
+- PostgreSQL の接続数と Redis のメモリは監視していない（exporter が無い。追加は Tier 2）。
+- `host_container_health` は稼働中のコンテナだけを見る。停止したコンテナは `ContainerDown` の担当。
 - MemoryMax / TasksMax が `max`（無制限）のときは `+Inf` を push するので、比率アラートは発火しない。
 - 収集器の監視対象 unit は固定 4 つ。増やすときは `HOST_HEALTH_UNITS` を service の drop-in で設定する。
 - `HardshellNew*` は 24h 前の値と比較するので、Prometheus 再起動直後や retention（15d）外の比較はできない。

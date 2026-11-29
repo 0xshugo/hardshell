@@ -46,9 +46,11 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 
 ## 1. アラート一覧
 
-`operations/monitoring/rules/` の 3 グループ（`hardshell_alerts`, `host_health_alerts`, `resource_alerts`）と、
-aoi-system が管理する live の `app_alerts` / `container_alerts`（2026-11-29 に `GET /api/v1/rules` で確認）。
-後者はこのリポジトリでは変更しない（`--merge` も触らない）。
+`operations/monitoring/rules/` の 5 グループ（`hardshell_alerts`, `host_health_alerts`, `resource_alerts`,
+`container_alerts`, `app_alerts`）。`app_alerts` / `container_alerts` はもともと aoi-system の
+`prometheus-alerts.yml` にあったグループで、2026-11-29 に live のルール（`GET /api/v1/rules`）を
+`rules/app-alerts.yml` / `rules/container-alerts.yml` に移し、`apply-monitoring.sh --merge` でグループごと置き換える。
+発火し得なかったルールは削除または書き直した（[削除したアラート](#削除したアラート)）。
 
 | アラート | severity | グループ | 修正の実行者 | Tier（診断 / 修正） |
 |---|---|---|---|---|
@@ -77,17 +79,32 @@ aoi-system が管理する live の `app_alerts` / `container_alerts`（2026-11-
 | [SystemdUnitInactive](#systemdunitinactive) | critical（service）/ warning（timer） | host_health_alerts | Shugo sudo | 0 / 2 |
 | [HighMemoryUsage](#highmemoryusage) | warning | resource_alerts | あらもと（allowlist）/ Shugo sudo | 0 / 1–2 |
 | [HighCPUUsage](#highcpuusage) | warning | resource_alerts | 観察のみ / Shugo sudo | 0 / 0–2 |
-| [ScrapeTargetDown](#scrapetargetdown) | critical | app_alerts（live） | あらもと（aoi-system）/ Shugo sudo | 0 / 1–2 |
-| [DBConnectionPoolHigh](#dbconnectionpoolhigh) | warning | app_alerts（live） | Shugo sudo | 0 / 2 |
-| [RedisMemoryHigh](#redismemoryhigh) | warning | app_alerts（live） | Shugo sudo | 0 / 2 |
-| [SlowAPIResponses](#slowapiresponses) | warning | app_alerts（live） | Shugo sudo | 0 / 2 |
-| [HighErrorRate](#higherrorrate) | critical | app_alerts（live） | あらもと（aoi-system）/ Shugo sudo | 0 / 1–2 |
-| [ContainerDown](#containerdown) | critical | container_alerts（live） | あらもと（allowlist）/ Shugo sudo | 0 / 1–2 |
-| [ContainerUnhealthy](#containerunhealthy) | warning | container_alerts（live） | あらもと（allowlist）/ Shugo sudo | 0 / 1–2 |
+| [ScrapeTargetDown](#scrapetargetdown) | critical | app_alerts | あらもと（aoi-system）/ Shugo sudo | 0 / 1–2 |
+| [SlowAPIResponses](#slowapiresponses) | warning | app_alerts | Shugo sudo | 0 / 2 |
+| [HighErrorRate](#higherrorrate) | critical | app_alerts | あらもと（aoi-system）/ Shugo sudo | 0 / 1–2 |
+| [ContainerDown](#containerdown) | critical | container_alerts | あらもと（allowlist）/ Shugo sudo | 0 / 1–2 |
+| [ContainerUnhealthy](#containerunhealthy) | warning | container_alerts | あらもと（allowlist）/ Shugo sudo | 0 / 1–2 |
 
 閾値・`for`・severity を変える修正は、どのアラートでも bot が PR（Tier 0）→ マージ後に
 `hardshell-ops sync-hardshell` と `reload-alerts`（あらもと、Tier 1）で反映できる。
-live グループ（`app_alerts` / `container_alerts`）は aoi-system 側のファイルなので、その変更は aoi-system の担当範囲。
+`app_alerts` / `container_alerts` も他のグループと同じく、このリポジトリのルールファイルが正。aoi-system 側の
+`prometheus-alerts.yml` でこれらのグループを直接編集しても、次の `--merge` で上書きされる。
+
+### 削除したアラート
+
+2026-11-29 のランブック整備で、どのスクレイプ対象もメトリクスを出していないため**発火し得ない**ルールが 3 つ見つかった。
+
+| アラート | 旧条件 | 対応 |
+|---|---|---|
+| `DBConnectionPoolHigh` | `pg_stat_database_numbackends > 80`（app_alerts） | **削除**。postgres_exporter が無い |
+| `RedisMemoryHigh` | `redis_memory_used_bytes / redis_memory_max_bytes > 0.9`（app_alerts） | **削除**。redis_exporter が無い。`maxmemory` 未設定だと分母が 0 になる |
+| `ContainerUnhealthy` | `container_health_status{health_status="unhealthy"} == 1`（container_alerts） | **書き直し**。cadvisor は healthcheck 状態を出さないので、`host-health-push.sh` が `docker inspect` で読んだ `host_container_health{name,status}` で判定する |
+
+鳴らないルールは「監視している」という誤った安心を生むので、残さずに削除した（`rules/app-alerts.yml`）。
+PostgreSQL の接続数や Redis のメモリを監視したい場合は postgres_exporter / redis_exporter を追加する必要があるが、
+これは**新しいコンテナの追加（DB への接続情報を持つ常駐プロセス）なので Tier 2 = Shugo の判断**。
+bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の判断材料を出すところまで。
+足す場合は exporter の導入後に、ここから削除したルールを `rules/app-alerts.yml` に戻し、promtool テストを付ける。
 
 ## 2. アラート別
 
@@ -455,34 +472,6 @@ live グループ（`app_alerts` / `container_alerts`）は aoi-system 側のフ
 - **Tier**: 0 / 1–2
 - **誤検知**: `pushgateway` / `cadvisor` が落ちると、それに依存する他のアラート（`HardshellWatchStale` など）も連鎖して鳴る。まずこれを直す。
 
-### DBConnectionPoolHigh
-
-- **意味**: PostgreSQL の接続数が 80 を超えた（上限 100）。
-- **診断**:
-  ```bash
-  pq 'pg_stat_database_numbackends'
-  curl -s http://127.0.0.1:9099/api/v1/targets?state=active | jq -r '.data.activeTargets[].labels.job'
-  docker ps --format '{{.Names}}\t{{.Image}}' | grep -i postgres
-  ```
-- **原因**: アプリの接続リーク、プール設定。
-- **修正**: アプリ側の担当（Shugo）。
-- **Tier**: 0 / 2
-- **誤検知**: **現在は発火し得ない**: 2026-11-29 時点で `pg_stat_database_numbackends` を出す postgres_exporter がスクレイプ対象に無い。ルールを残すか消すかは aoi-system 側で判断する。
-
-### RedisMemoryHigh
-
-- **意味**: Redis のメモリ使用率が `maxmemory` の 90% を超えた。
-- **診断**:
-  ```bash
-  pq 'redis_memory_used_bytes / redis_memory_max_bytes'
-  docker ps --format '{{.Names}}\t{{.Image}}' | grep -i redis
-  docker stats --no-stream task-redis
-  ```
-- **原因**: キーの TTL 漏れ、キャッシュ肥大。
-- **修正**: アプリ側の担当（Shugo）。
-- **Tier**: 0 / 2
-- **誤検知**: **現在は発火し得ない**: redis_exporter がスクレイプ対象に無い（2026-11-29）。`maxmemory` 未設定だと分母が 0 になり、exporter を足しても意味を持たない。
-
 ### SlowAPIResponses
 
 - **意味**: `http_request_duration_seconds` の P95 が 2 秒を超えた（現状 `task-api` のみが出している）。
@@ -509,7 +498,7 @@ live グループ（`app_alerts` / `container_alerts`）は aoi-system 側のフ
 - **原因**: デプロイ不良、DB / 依存サービスの停止。
 - **修正**: aoi-system のコンテナ再作成は `hardshell-ops apply-compose aoi-system`（あらもと）。アプリ修正は担当者。
 - **Tier**: 0 / 1–2
-- **誤検知**: 低トラフィック時の少数エラー（1 件/数件でも 5% を超える）。
+- **誤検知**: 式は同じラベル（`status_code` を含む）の系列同士を割るので、5xx の系列は自分自身と比べられて 100% になる。実質「直近 5 分に 5xx が 1 件でもあれば鳴る」。2026-11-29 に live から無変更で引き継いだ（`sum by (job)` で集約する修正は別 PR）。
 
 ### ContainerDown
 
@@ -527,17 +516,17 @@ live グループ（`app_alerts` / `container_alerts`）は aoi-system 側のフ
 
 ### ContainerUnhealthy
 
-- **意味**: Docker の healthcheck が unhealthy のコンテナがある（3 分継続）。
+- **意味**: Docker の healthcheck が unhealthy のコンテナがある（3 分継続）。ラベル `name` を見る。メトリクスは `host-health-push.sh` が 60 秒ごとに `docker inspect` の `.State.Health.Status` を読んで push する `host_container_health{name,status}`。
 - **診断**:
   ```bash
   docker ps --filter health=unhealthy --format '{{.Names}}\t{{.Status}}'
   docker inspect -f '{{json .State.Health}}' <name> | jq '.Log[-3:]'
-  pq 'container_health_status'
+  pq 'host_container_health{status!="healthy",status!="none"}'
   ```
-- **原因**: アプリの異常、healthcheck コマンド自体の不備。
+- **原因**: アプリの異常、依存先（DB など）の停止、healthcheck コマンド自体の不備。
 - **修正**: allowlist は `apply-compose`（あらもと）、他は Shugo。
 - **Tier**: 0 / 1–2
-- **誤検知**: **現在は発火し得ない**: cadvisor は `container_health_status` を出していない（2026-11-29）。unhealthy は `docker ps --filter health=unhealthy` でしか見えない。
+- **誤検知**: healthcheck の `start_period` が短すぎるコンテナは起動直後に unhealthy になり得る（3 分以内に healthy に戻れば鳴らない）。収集器が docker を読めないと（`host_health_docker_readable == 0`）系列が消えてこのアラートは鳴らなくなる。収集器自体が止まった場合は `HostHealthPushStale` が鳴る。
 
 ## 3. エスカレーション
 
