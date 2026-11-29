@@ -1,0 +1,81 @@
+{
+  "timestamp": "2026-11-29T03:00:00+00:00",
+  "hostname": "vps-test",
+  "os_info": "Linux 6.8.0",
+  "scanners_used": ["trivy", "trivy-image", "agent-registry"],
+  "findings": [
+    {
+      "id": "CVE-2026-0001",
+      "scanner": "trivy-image",
+      "severity": "high",
+      "title": "nginx: request smuggling",
+      "description": "",
+      "affected": "nginx (debian 13)",
+      "current_version": "1.26.3-3",
+      "fixed_version": "1.26.3-3+deb13u1",
+      "remediation": null,
+      "location": "debian 13",
+      "metadata": {
+        "image_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "target_type": "debian"
+      },
+      "epss_score": 0.12,
+      "epss_percentile": 0.9,
+      "in_cisa_kev": false,
+      "has_public_exploit": false,
+      "risk_score": 61.5
+    },
+    {
+      "id": "aws-config-secret",
+      "scanner": "trivy",
+      "severity": "critical",
+      "title": "Secret in config: password=hunter2-not-a-real-password",
+      "description": "",
+      "affected": "/srv/app/.env",
+      "current_version": null,
+      "fixed_version": null,
+      "remediation": null,
+      "location": "/srv/app/.env",
+      "metadata": {},
+      "epss_score": null,
+      "epss_percentile": null,
+      "in_cisa_kev": false,
+      "has_public_exploit": false,
+      "risk_score": 90.0
+    },
+    {
+      "id": "AGENT-TOOL-SCOPE-001",
+      "scanner": "agent-registry",
+      "severity": "medium",
+      "title": "Agent tool scope is broader than declared",
+      "description": "",
+      "affected": "agent:orca-bot",
+      "current_version": null,
+      "fixed_version": null,
+      "remediation": null,
+      "location": null,
+      "metadata": {},
+      "epss_score": null,
+      "epss_percentile": null,
+      "in_cisa_kev": false,
+      "has_public_exploit": false,
+      "risk_score": 20.0
+    }
+  ],
+  "summary": {"critical": 1, "high": 1, "medium": 1, "low": 0, "info": 0, "total": 3},
+  "llm_analysis": null,
+  "status": "partial",
+  "scanner_status": {
+    "trivy": "ok",
+    "trivy-image": "ok",
+    "agent-registry": "ok",
+    "grype": "failed"
+  },
+  "scanner_evidence": {
+    "trivy-image": {
+      "scanned_image_ids": [
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      ]
+    }
+  }
+}

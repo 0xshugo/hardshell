@@ -27,6 +27,12 @@ guard_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(guard_app, name="guard")
+events_app = typer.Typer(
+    name="events",
+    help="SignalEvent v1 (observe-only): export existing reports as NDJSON events.",
+    no_args_is_help=True,
+)
+app.add_typer(events_app, name="events")
 console = Console()
 
 
@@ -483,6 +489,51 @@ def guard_reset_command(
     store = CircuitBreakerStore(_default_guard_db(db))
     res = store.reset(agent, reason=reason)
     typer.echo(json.dumps(res, ensure_ascii=False))
+
+
+@events_app.command(name="export")
+def events_export_command(
+    report: Annotated[Path, typer.Argument(help="scan / watch / guard-status JSON report file")],
+    kind: Annotated[
+        str, typer.Option("--kind", help="auto | scan | watch | guard (default: auto)")
+    ] = "auto",
+    host: Annotated[
+        str | None,
+        typer.Option("--host", help="Host subject id for watch reports (default: hostname)"),
+    ] = None,
+) -> None:
+    """Print SignalEvent v1 NDJSON converted from an existing report (read-only)."""
+    from hardshell.events import ReportRef, detect_report_kind, report_events, to_ndjson
+
+    try:
+        raw = report.read_bytes()
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        typer.echo(f"cannot read report: {type(exc).__name__}", err=True)
+        raise typer.Exit(2) from exc
+    resolved = detect_report_kind(data) if kind == "auto" else kind
+    if resolved not in {"scan", "watch", "guard"}:
+        typer.echo("cannot determine report kind; pass --kind scan|watch|guard", err=True)
+        raise typer.Exit(2)
+    try:
+        events = report_events(
+            data,
+            resolved,
+            ref=ReportRef.for_bytes(str(report), raw),
+            host=host or socket.gethostname(),
+        )
+    except ValueError as exc:
+        typer.echo(f"conversion failed: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    typer.echo(to_ndjson(events), nl=False)
+
+
+@events_app.command(name="schema")
+def events_schema_command() -> None:
+    """Print the SignalEvent v1 JSON Schema."""
+    from hardshell.events import json_schema
+
+    typer.echo(json.dumps(json_schema(), indent=2, ensure_ascii=False))
 
 
 @app.command(name="watch")

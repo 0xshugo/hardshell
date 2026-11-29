@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-11-29T03:15:00+00:00",
+  "status": "actionable",
+  "scope": "supplied inventory only",
+  "source_observed_at": "2026-11-29T03:10:00+00:00",
+  "source_requests": [],
+  "feed_gaps": [],
+  "coverage_gaps": [
+    {"asset_id": "legacy-php", "reason": "php_runtime_unverified", "php_signals": ["image_env"]},
+    {"asset_id": "edge-proxy", "reason": "runtime_probe_timeout"},
+    {
+      "asset_id": "internal-nginx",
+      "product": "nginx",
+      "reason": "coolify_recreate_reverts_nginx",
+      "priority": "low",
+      "blocks_status": false,
+      "playbook": "operations/playbooks/nginx-upgrade.md#coolify-pin"
+    }
+  ],
+  "php_probe_excluded": [],
+  "cases": [
+    {
+      "case_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "advisory_id": "NGINX-2026-01",
+      "asset_id": "public-nginx",
+      "product": "nginx",
+      "installed": "1.27.0",
+      "running_version": "1.27.0",
+      "image_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "image_ref": "nginx:1.27.0",
+      "exposure": "public",
+      "severity": "major",
+      "fixed": "1.27.4",
+      "fixed_versions": ["1.27.4"],
+      "status": "actionable",
+      "priority": "P1",
+      "references": ["https://nginx.org/en/security_advisories.html"],
+      "public_summary": "",
+      "reason": "nginx_upstream_version_in_vulnerable_range; distro_backport_unverified",
+      "next_steps": ["verify_vendor_patch"],
+      "requires_approval": true,
+      "executable": false,
+      "packaging": "official_image"
+    },
+    {
+      "case_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "advisory_id": "PHP-2026-02",
+      "asset_id": "app-php",
+      "product": "php",
+      "installed": "8.3.1",
+      "image_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "exposure": "unknown",
+      "fixed": null,
+      "status": "needs_evidence",
+      "priority": "P1",
+      "references": ["https://www.php.net/ChangeLog-8.php"],
+      "public_summary": "",
+      "reason": "upstream_version_match; vendor_backport_and_web_exposure_unverified",
+      "next_steps": ["verify_vendor_patch"],
+      "requires_approval": true,
+      "executable": false
+    },
+    {
+      "case_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "advisory_id": "NGINX-2026-01",
+      "asset_id": "distro-nginx",
+      "product": "nginx",
+      "installed": "1.26.3",
+      "image_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+      "exposure": "internal",
+      "severity": "major",
+      "status": "not_affected",
+      "priority": "P3",
+      "references": [],
+      "reason": "distro_backport_fixed",
+      "next_steps": [],
+      "requires_approval": true,
+      "executable": false
+    }
+  ],
+  "observed_runtimes": [
+    {
+      "asset_id": "public-nginx",
+      "product": "nginx",
+      "version": "1.27.0",
+      "image_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "exposure": "public",
+      "observed_at": "2026-11-29T03:14:00+00:00"
+    },
+    {
+      "asset_id": "app-php",
+      "product": "php",
+      "version": "8.3.1",
+      "version_source": "image_env",
+      "image_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "exposure": "unknown",
+      "observed_at": "2026-11-29T03:13:00+00:00"
+    }
+  ],
+  "distro_evidence_source": null,
+  "execution_enabled": false
+}

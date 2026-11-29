@@ -1,0 +1,370 @@
+{
+  "$defs": {
+    "Attestation": {
+      "additionalProperties": false,
+      "description": "Reserved for O1+: a verified signature over the event or its evidence.",
+      "properties": {
+        "key_id": {
+          "minLength": 1,
+          "title": "Key Id",
+          "type": "string"
+        },
+        "signature": {
+          "description": "base64url signature value",
+          "minLength": 1,
+          "title": "Signature",
+          "type": "string"
+        },
+        "payload_digest": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "title": "Payload Digest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key_id",
+        "signature",
+        "payload_digest"
+      ],
+      "title": "Attestation",
+      "type": "object"
+    },
+    "Confidence": {
+      "enum": [
+        "high",
+        "medium",
+        "low"
+      ],
+      "title": "Confidence",
+      "type": "string"
+    },
+    "DataState": {
+      "description": "How complete/fresh the observation is. There is deliberately no \"secure\" state.",
+      "enum": [
+        "OBSERVED",
+        "PARTIAL",
+        "STALE",
+        "UNKNOWN"
+      ],
+      "title": "DataState",
+      "type": "string"
+    },
+    "EventKind": {
+      "enum": [
+        "report.status",
+        "scan.finding",
+        "sensor.status",
+        "watch.case",
+        "coverage.gap",
+        "feed.gap",
+        "guard.trip",
+        "guard.kill"
+      ],
+      "title": "EventKind",
+      "type": "string"
+    },
+    "EvidenceRef": {
+      "additionalProperties": false,
+      "description": "Pointer to the evidence an event was derived from (never the evidence itself).",
+      "properties": {
+        "location": {
+          "description": "Where the evidence lives, e.g. 'report.json#/findings/3' (JSON pointer).",
+          "maxLength": 1024,
+          "minLength": 1,
+          "title": "Location",
+          "type": "string"
+        },
+        "digest": {
+          "anyOf": [
+            {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "sha256 of the referenced artifact (whole file for report pointers).",
+          "title": "Digest"
+        },
+        "evidence_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evidence Id"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source"
+        },
+        "observed_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Observed At"
+        }
+      },
+      "required": [
+        "location"
+      ],
+      "title": "EvidenceRef",
+      "type": "object"
+    },
+    "Redaction": {
+      "additionalProperties": false,
+      "properties": {
+        "applied": {
+          "default": false,
+          "title": "Applied",
+          "type": "boolean"
+        },
+        "policy": {
+          "const": "hardshell.redact.v1",
+          "default": "hardshell.redact.v1",
+          "title": "Policy",
+          "type": "string"
+        },
+        "fields": {
+          "description": "JSON-pointer-like paths whose value was redacted.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Fields",
+          "type": "array"
+        }
+      },
+      "title": "Redaction",
+      "type": "object"
+    },
+    "Severity": {
+      "enum": [
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "info"
+      ],
+      "title": "Severity",
+      "type": "string"
+    },
+    "SignalSource": {
+      "enum": [
+        "scanner",
+        "watch",
+        "guard",
+        "agent-runtime",
+        "executor"
+      ],
+      "title": "SignalSource",
+      "type": "string"
+    },
+    "Subject": {
+      "additionalProperties": false,
+      "description": "What the event is about.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/SubjectKind"
+        },
+        "id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "image_digest": {
+          "anyOf": [
+            {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Digest"
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "title": "Subject",
+      "type": "object"
+    },
+    "SubjectKind": {
+      "enum": [
+        "host",
+        "container",
+        "image",
+        "agent",
+        "tool"
+      ],
+      "title": "SubjectKind",
+      "type": "string"
+    },
+    "TrustLevel": {
+      "enum": [
+        "self_reported",
+        "witnessed",
+        "signed"
+      ],
+      "title": "TrustLevel",
+      "type": "string"
+    }
+  },
+  "$id": "https://github.com/0xshugo/hardshell/schemas/signal-event.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One normalized, observe-only signal (schema v1).",
+  "properties": {
+    "schema_version": {
+      "default": "1.0",
+      "pattern": "^1\\.[0-9]+$",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "event_id": {
+      "pattern": "^evt_[0-9a-f]{32}$",
+      "title": "Event Id",
+      "type": "string"
+    },
+    "dedup_key": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Dedup Key",
+      "type": "string"
+    },
+    "observed_at": {
+      "format": "date-time",
+      "title": "Observed At",
+      "type": "string"
+    },
+    "emitted_at": {
+      "format": "date-time",
+      "title": "Emitted At",
+      "type": "string"
+    },
+    "source": {
+      "$ref": "#/$defs/SignalSource"
+    },
+    "source_component": {
+      "description": "e.g. scanner name, 'early-warning'",
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Source Component",
+      "type": "string"
+    },
+    "subject": {
+      "$ref": "#/$defs/Subject"
+    },
+    "kind": {
+      "$ref": "#/$defs/EventKind"
+    },
+    "severity": {
+      "$ref": "#/$defs/Severity"
+    },
+    "confidence": {
+      "$ref": "#/$defs/Confidence"
+    },
+    "state": {
+      "$ref": "#/$defs/DataState"
+    },
+    "trust_level": {
+      "$ref": "#/$defs/TrustLevel"
+    },
+    "title": {
+      "maxLength": 512,
+      "title": "Title",
+      "type": "string"
+    },
+    "attributes": {
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "integer"
+          },
+          {
+            "type": "number"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "title": "Attributes",
+      "type": "object"
+    },
+    "evidence": {
+      "items": {
+        "$ref": "#/$defs/EvidenceRef"
+      },
+      "title": "Evidence",
+      "type": "array"
+    },
+    "redaction": {
+      "$ref": "#/$defs/Redaction"
+    },
+    "attestation": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Attestation"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "required": [
+    "event_id",
+    "dedup_key",
+    "observed_at",
+    "emitted_at",
+    "source",
+    "source_component",
+    "subject",
+    "kind",
+    "severity",
+    "confidence",
+    "state",
+    "trust_level",
+    "title"
+  ],
+  "title": "SignalEvent",
+  "type": "object"
+}

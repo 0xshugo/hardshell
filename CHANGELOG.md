@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Autonomous Defense
+
+- **SignalEvent v1 (O0, observe-only)** (#32): versioned event/evidence schema
+  (`schemas/signal-event.v1.schema.json`, `hardshell.events`), with
+  OBSERVED/PARTIAL/STALE/UNKNOWN states, self-reported/witnessed/signed trust
+  and redaction markers. Pure adapters convert scan reports, watch cases and
+  gaps, and guard trips without changing those formats.
+  `hardshell events export <report>` prints NDJSON; `hardshell events schema`
+  prints the schema. Trust boundaries and versioning:
+  `docs/autonomous-defense/o0-trust-boundaries.md`.
+
 ## [0.1.0] - 2026-11-29
 
 First tagged release. It covers everything on `main` from the initial import
