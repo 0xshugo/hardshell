@@ -40,6 +40,12 @@ executor_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(executor_app, name="executor")
+broker_app = typer.Typer(
+    name="broker",
+    help="HCAP broker: relay signed plans from the inbox to the executor (docs/hcap-broker.md).",
+    no_args_is_help=True,
+)
+app.add_typer(broker_app, name="broker")
 console = Console()
 
 
@@ -719,6 +725,108 @@ def executor_hardening_receipt_command(
     result = build_receipt(
         config_path=config, unit=unit, socket_unit=socket_unit, threshold=threshold
     )
+    typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
+    try:
+        write_receipt(result, receipt)
+    except OSError as exc:
+        typer.echo(f"cannot write receipt {receipt}: {exc}", err=True)
+        raise typer.Exit(7) from exc
+    typer.echo(f"receipt: {receipt} ({result['result']})", err=True)
+    if result["result"] != "pass":
+        raise typer.Exit(6)
+
+
+_BROKER_CONFIG = Path("/etc/hardshell-broker/broker.json")
+
+
+def _load_broker(config: Path):
+    from hardshell.broker.inbox import BrokerRefused, InboxBroker, load_broker_config
+
+    try:
+        return InboxBroker(load_broker_config(config))
+    except BrokerRefused as exc:
+        typer.echo(f"broker refused to start: {exc}", err=True)
+        raise typer.Exit(78) from exc
+
+
+@broker_app.command(name="run-once")
+def broker_run_once_command(
+    config: Annotated[
+        Path, typer.Option("--config", "-c", help="Root-owned broker config JSON")
+    ] = _BROKER_CONFIG,
+) -> None:
+    """Drain the inbox once (what the .path/.timer units run).
+
+    Exit 0 when done or halted by a stop file, 3 when the executor socket was
+    unreachable (files deferred), 7 when the broker log could not be written,
+    78 on a bad config or spool layout.
+    """
+    summary = _load_broker(config).run_once()
+    typer.echo(json.dumps(summary.as_dict(), ensure_ascii=False))
+    raise typer.Exit(summary.exit_code)
+
+
+@broker_app.command(name="watch")
+def broker_watch_command(
+    config: Annotated[
+        Path, typer.Option("--config", "-c", help="Root-owned broker config JSON")
+    ] = _BROKER_CONFIG,
+    interval: Annotated[
+        float, typer.Option("--interval", min=1.0, help="Seconds between inbox scans")
+    ] = 10.0,
+) -> None:
+    """Poll the inbox in the foreground (dev/non-systemd; production uses the .path unit)."""
+    from hardshell.broker.inbox import watch
+
+    broker = _load_broker(config)
+    try:
+        last = watch(
+            broker,
+            interval=interval,
+            on_run=lambda s: typer.echo(json.dumps(s.as_dict(), ensure_ascii=False)),
+        )
+    except KeyboardInterrupt:
+        return
+    if last is not None and last.log_failed:
+        raise typer.Exit(7)
+
+
+@broker_app.command(name="status")
+def broker_status_command(
+    config: Annotated[
+        Path, typer.Option("--config", "-c", help="Root-owned broker config JSON")
+    ] = _BROKER_CONFIG,
+) -> None:
+    """Read-only snapshot: queues, kill switch, outcome counters, last log record."""
+    from hardshell.broker.inbox import BrokerRefused, broker_status, load_broker_config
+
+    try:
+        cfg = load_broker_config(config)
+    except BrokerRefused as exc:
+        typer.echo(f"broker config unusable: {exc}", err=True)
+        raise typer.Exit(78) from exc
+    typer.echo(json.dumps(broker_status(cfg), indent=2, ensure_ascii=False))
+
+
+@broker_app.command(name="hardening-receipt")
+def broker_hardening_receipt_command(
+    config: Annotated[
+        Path, typer.Option("--config", "-c", help="Root-owned broker config JSON")
+    ] = _BROKER_CONFIG,
+    receipt: Annotated[Path, typer.Option("--receipt", help="Where to write the JSON receipt")] = (
+        Path("/var/lib/hardshell-broker/hardening-receipt.json")
+    ),
+    unit: Annotated[str, typer.Option("--unit")] = "hardshell-broker.service",
+    path_unit: Annotated[str, typer.Option("--path-unit")] = "hardshell-broker.path",
+    threshold: Annotated[
+        float, typer.Option("--threshold", help="Max systemd-analyze exposure score")
+    ] = 2.0,
+) -> None:
+    """Run read-only post-install broker checks and write a JSON receipt (exit 6 on fail)."""
+    from hardshell.broker.hardening import build_receipt
+    from hardshell.executor.hardening import write_receipt
+
+    result = build_receipt(config_path=config, unit=unit, path_unit=path_unit, threshold=threshold)
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
     try:
         write_receipt(result, receipt)

@@ -1,0 +1,16 @@
+# /etc/tmpfiles.d/hardshell-broker.conf
+# Config: root-owned, readable, never writable by the broker.
+d /etc/hardshell-broker                       0755 root root -
+# Spool root: the drop group may only traverse it to reach the inbox.
+d /var/spool/hardshell-broker                 0710 hardshell-broker hardshell-broker-drop -
+# Inbox: drop group write+traverse only (no listing, no read-back); sticky, so a
+# deliverer cannot remove or rename another's file. Only the broker can list it.
+d /var/spool/hardshell-broker/inbox           1730 hardshell-broker hardshell-broker-drop -
+# Private to the broker: claimed (work), deferred, and final outcome directories.
+d /var/spool/hardshell-broker/work            0700 hardshell-broker hardshell-broker -
+d /var/spool/hardshell-broker/deferred        0700 hardshell-broker hardshell-broker -
+d /var/spool/hardshell-broker/done            0700 hardshell-broker hardshell-broker -
+d /var/spool/hardshell-broker/rejected        0700 hardshell-broker hardshell-broker -
+d /var/spool/hardshell-broker/quarantine      0700 hardshell-broker hardshell-broker -
+# Broker log directory; the file itself gets chattr +a from the install script.
+d /var/log/hardshell-broker                   0750 hardshell-broker hardshell-broker -

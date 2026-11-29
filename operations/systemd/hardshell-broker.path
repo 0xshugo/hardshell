@@ -1,0 +1,21 @@
+# Runs hardshell-broker.service when the inbox changes. NOT installed by default;
+# see operations/install-hardshell-broker.sh and docs/hcap-broker.md.
+#
+# PathChanged= on the directory fires on create, close-after-write and rename into
+# it. Deliveries must be written under a dot-name and renamed into place; the
+# broker ignores dot-names, so a half-written file is never read.
+[Unit]
+Description=Watch the Hardshell HCAP broker inbox
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/hcap-broker.md
+ConditionPathExists=/etc/hardshell-broker/broker.json
+
+[Path]
+PathChanged=/var/spool/hardshell-broker/inbox
+Unit=hardshell-broker.service
+# A flood of deliveries cannot spin the broker: each run drains at most
+# max_files_per_run files, throttled under the executor's request limit.
+TriggerLimitIntervalSec=60s
+TriggerLimitBurst=20
+
+[Install]
+WantedBy=paths.target

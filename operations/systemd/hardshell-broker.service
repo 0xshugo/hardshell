@@ -1,0 +1,82 @@
+# HCAP broker: relays already-signed plans from the inbox to the executor socket.
+# NOT installed by default; see operations/install-hardshell-broker.sh and
+# docs/hcap-broker.md. Triggered by hardshell-broker.path (inbox changed) and
+# hardshell-broker.timer (backstop); it has no [Install] section of its own.
+#
+# The broker holds no keys and cannot sign. The forwarding mode (dry_run|apply) is
+# set in the root-owned /etc/hardshell-broker/broker.json, never by an inbox file,
+# and the executor still refuses apply unless its own apply_enabled is set.
+# Kill switch: /etc/aoifuture/hardshell-ops.STOP or /etc/hardshell-broker/STOP.
+[Unit]
+Description=Hardshell HCAP broker (relay signed plans from the inbox to the executor)
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/hcap-broker.md
+ConditionPathExists=/etc/hardshell-broker/broker.json
+ConditionPathIsDirectory=/var/spool/hardshell-broker/inbox
+After=hardshell-executor.socket
+StartLimitIntervalSec=300
+StartLimitBurst=20
+
+[Service]
+Type=oneshot
+User=hardshell-broker
+Group=hardshell-broker
+# hardshell-broker is the only member of hardshell-exec-clients (sysusers), which
+# systemd applies as a supplementary group; that is what opens the executor socket.
+# Root-owned venv shared with the executor. Never /home/shugo.
+ExecStart=/opt/hardshell-executor/venv/bin/hardshell broker run-once --config /etc/hardshell-broker/broker.json
+# 78 = bad config or spool layout; 3 = executor unreachable (files deferred);
+# 7 = broker log unwritable. All mark the run failed; none is retried by systemd.
+TimeoutStartSec=10min
+UMask=0077
+
+# --- filesystem: the only writes are the spool and the log ---
+ProtectSystem=strict
+ReadWritePaths=/var/spool/hardshell-broker /var/log/hardshell-broker
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+InaccessiblePaths=-/run/docker.sock -/var/run/docker.sock -/run/containerd -/var/lib/docker -/etc/hardshell-executor/credentials -/var/lib/hardshell-executor
+# The broker never forks: nothing outside the system and the venv can be executed,
+# so a file dropped into the spool can never run.
+NoExecPaths=/
+ExecPaths=/usr /opt/hardshell-executor/venv
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# --- privilege ---
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+SecureBits=noroot-locked
+
+# --- kernel / IPC ---
+PrivateIPC=yes
+RemoveIPC=yes
+KeyringMode=private
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @module @clock
+SystemCallErrorNumber=EPERM
+
+# --- network: AF_UNIX to the executor socket, 127.0.0.1:9091 for the Pushgateway ---
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1
+
+# --- resources ---
+CPUQuota=10%
+MemoryMax=128M
+TasksMax=8
+LimitNOFILE=64

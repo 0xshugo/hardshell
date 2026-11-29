@@ -402,7 +402,8 @@ monitoring, fail-closed mutation).
    dependency hashes (`pip --require-hashes`) for the venv.
 5. Off-host audit shipping + Prometheus alert rules for executor metrics.
 6. Solo Guardian broker integration (approval signing, policy bundle delivery,
-   revocation feed).
+   revocation feed). The local relay is in place: [hcap-broker.md](hcap-broker.md)
+   (inbox → executor socket, cannot sign).
 7. ~~#26 resource-scoped leases~~ (landed, §5a); #27 attestation gate before
    `apply_enabled`.
 8. Go-live gate: enable apply for one enrolled app (Postiz canary) after a security

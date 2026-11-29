@@ -1,0 +1,17 @@
+# Backstop for hardshell-broker.path: a change that lands while the broker is already
+# running does not re-trigger the path unit, and deferred files (executor socket
+# unreachable) need a later run. NOT installed by default; see
+# operations/install-hardshell-broker.sh.
+[Unit]
+Description=Periodic Hardshell HCAP broker inbox sweep
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/hcap-broker.md
+ConditionPathExists=/etc/hardshell-broker/broker.json
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+Unit=hardshell-broker.service
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target

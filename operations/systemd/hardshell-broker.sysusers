@@ -1,0 +1,11 @@
+# /etc/sysusers.d/hardshell-broker.conf
+# The broker user itself (hardshell-broker, the only member of hardshell-exec-clients)
+# comes from hardshell-executor.sysusers; install the executor first.
+#
+# Write-only drop group for the inbox (/var/spool/hardshell-broker/inbox is 1730
+# hardshell-broker:hardshell-broker-drop): members can create files there but cannot
+# list, read back or remove anyone else's. It ships EMPTY. The delivery identity
+# (default name hardshell-drop, a system account) is added by the operator once the
+# delivery channel is decided. Login users, including shugo, are never members, and
+# the broker rejects files they own even if they got in.
+g hardshell-broker-drop -
