@@ -616,6 +616,34 @@ def executor_audit_verify_command(
     typer.echo(f"audit chain ok: {count} records")
 
 
+@executor_app.command(name="hardening-receipt")
+def executor_hardening_receipt_command(
+    config: Annotated[
+        Path, typer.Option("--config", "-c", help="Root-owned daemon config JSON")
+    ] = _EXECUTOR_CONFIG,
+    receipt: Annotated[Path, typer.Option("--receipt", help="Where to write the JSON receipt")] = (
+        Path("/var/lib/hardshell-executor/hardening-receipt.json")
+    ),
+    unit: Annotated[str, typer.Option("--unit")] = "hardshell-executor.service",
+    threshold: Annotated[
+        float, typer.Option("--threshold", help="Max systemd-analyze exposure score")
+    ] = 2.0,
+) -> None:
+    """Run read-only post-install hardening checks and write a JSON receipt (exit 6 on fail)."""
+    from hardshell.executor.hardening import build_receipt, write_receipt
+
+    result = build_receipt(config_path=config, unit=unit, threshold=threshold)
+    typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
+    try:
+        write_receipt(result, receipt)
+    except OSError as exc:
+        typer.echo(f"cannot write receipt {receipt}: {exc}", err=True)
+        raise typer.Exit(7) from exc
+    typer.echo(f"receipt: {receipt} ({result['result']})", err=True)
+    if result["result"] != "pass":
+        raise typer.Exit(6)
+
+
 @app.command(name="watch")
 def watch(
     inventory: Annotated[

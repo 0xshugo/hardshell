@@ -36,6 +36,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   `STOP`), an UNKNOWN latch, a hash-chained audit log and a Pushgateway metric.
   Ships a systemd unit, sysusers/tmpfiles and `install-hardshell-executor.sh
   --dry-run`, none of them installed. Design: `docs/hcap-executor-daemon.md`. (#23)
+- Executor socket identity: a dedicated non-login `hardshell-broker` user (sysusers,
+  sole member of `hardshell-exec-clients`) is the only allowed peer. The daemon
+  resolves `allowed_peer_users` (default `["hardshell-broker"]`) by name at start and
+  fails closed if the user is missing. Login users such as `shugo` are not allowed.
+- `install-hardshell-executor.sh --dry-run` now announces every step, and `--verify`
+  plus `hardshell executor hardening-receipt` run read-only post-install checks
+  (`systemd-analyze security` ≤ 2.0 "OK", socket owner/group/0660, apply off, STOP
+  paths, service user, client identity) and write a JSON receipt to
+  `/var/lib/hardshell-executor/hardening-receipt.json`. (#23)
 
 ## [0.1.0] - 2026-11-29
 

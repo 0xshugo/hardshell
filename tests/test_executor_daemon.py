@@ -41,6 +41,7 @@ from hardshell.executor.daemon import (
     PeerCredentials,
     build_daemon,
     read_trusted_file,
+    resolve_peer_users,
     submit,
     verify_audit_chain,
 )
@@ -83,6 +84,8 @@ def make_config(state: Path, **overrides) -> ExecutorDaemonConfig:
         "unknown_latch_path": state / "UNKNOWN.latch",
         "stop_files": (state / "etc" / "hardshell-ops.STOP", state / "etc" / "STOP"),
         "allowed_peer_uids": frozenset({os.getuid()}),
+        # Hermetic: do not depend on whether the test host has a hardshell-broker user.
+        "allowed_peer_users": (),
     }
     values.update(overrides)
     return ExecutorDaemonConfig(**values)
@@ -179,11 +182,13 @@ def test_config_defaults_are_safe():
     assert config.apply_enabled is False
     assert config.allowed_peer_uids == frozenset()
     assert config.allowed_peer_gids == frozenset()
+    assert config.allowed_peer_users == ("hardshell-broker",)
     assert Path("/etc/aoifuture/hardshell-ops.STOP") in config.stop_files
     assert Path("/etc/hardshell-executor/STOP") in config.stop_files
     example = ExecutorDaemonConfig.model_validate_json(EXAMPLE.read_text())
     assert example.apply_enabled is False
     assert example.allowed_peer_uids == frozenset()
+    assert example.allowed_peer_users == ("hardshell-broker",)
 
 
 def test_config_rejects_unknown_fields_and_empty_stop_files(state):
@@ -259,6 +264,58 @@ async def test_empty_allowlist_denies_everyone(state, bundle, tmp_path):  # noqa
     h = Harness(state, policy, plan.evidence_digest, allowed_peer_uids=frozenset())
     response = await h.daemon.handle(envelope(signed_request(keys_, plan, tmp_path)), ME)
     assert response["reason"] == "peer_not_authorized"
+
+
+def _daemon_with_users(h: Harness, users: dict[str, int], **overrides) -> ExecutorDaemon:
+    def lookup(name: str) -> int:
+        return users[name]  # KeyError for an unknown user, like pwd.getpwnam
+
+    config = make_config(h.config.socket_path.parent, allowed_peer_uids=frozenset(), **overrides)
+    return ExecutorDaemon(
+        config, h.executor, audit=AuditLog(config.audit_log_path), user_lookup=lookup
+    )
+
+
+async def test_broker_user_is_resolved_by_name_at_start(state, bundle, tmp_path):  # noqa: F811
+    keys_, plan, policy = bundle
+    h = Harness(state, policy, plan.evidence_digest)
+    daemon = _daemon_with_users(
+        h, {"hardshell-broker": os.getuid()}, allowed_peer_users=("hardshell-broker",)
+    )
+    assert daemon.allowed_peer_uids == frozenset({os.getuid()})
+    response = await daemon.handle(envelope(signed_request(keys_, plan, tmp_path)), ME)
+    assert response["decision"] == DRY_RUN_OK
+    # The operator's login account is not the broker and is not admitted.
+    shugo = PeerCredentials(pid=1, uid=os.getuid() + 1000, gid=os.getgid() + 1000)
+    denied = await daemon.handle(envelope(signed_request(keys_, fresh(plan), tmp_path)), shugo)
+    assert denied["reason"] == "peer_not_authorized"
+
+
+async def test_missing_broker_user_fails_closed(state, bundle, tmp_path):  # noqa: F811
+    keys_, plan, policy = bundle
+    h = Harness(state, policy, plan.evidence_digest)
+    # Default config: allowed_peer_users=("hardshell-broker",), but no such user exists.
+    daemon = _daemon_with_users(h, {}, allowed_peer_users=("hardshell-broker",))
+    assert daemon.allowed_peer_uids == frozenset()
+    response = await daemon.handle(envelope(signed_request(keys_, plan, tmp_path)), ME)
+    assert response["reason"] == "peer_not_authorized"
+
+
+def test_resolve_peer_users_skips_root_and_unknown():
+    users = {"hardshell-broker": 991, "root": 0}
+    assert resolve_peer_users(["hardshell-broker", "root", "nobody-here"], users.__getitem__) == {
+        991
+    }
+    assert resolve_peer_users([], users.__getitem__) == frozenset()
+
+
+def test_default_lookup_uses_system_database():
+    # A user that cannot exist resolves to nothing via the real pwd lookup.
+    assert resolve_peer_users(["hardshell-no-such-user-xyz"]) == frozenset()
+    with pytest.raises(ValueError):
+        ExecutorDaemonConfig(allowed_peer_users=("Bad Name",))
+    with pytest.raises(ValueError):
+        ExecutorDaemonConfig(allowed_peer_users=("-rf",))
 
 
 @pytest.fixture()
@@ -808,7 +865,11 @@ def test_sysusers_and_tmpfiles():
     sysusers = SYSUSERS.read_text()
     assert "u hardshell-exec -" in sysusers and "/usr/sbin/nologin" in sysusers
     assert "g hardshell-exec-clients" in sysusers
-    assert "\nm " not in sysusers  # no implicit group grants
+    assert 'u hardshell-broker - "' in sysusers
+    # The dedicated broker is the only group grant; no login user (shugo) ever is.
+    grants = [ln.split() for ln in sysusers.splitlines() if ln.startswith("m ")]
+    assert grants == [["m", "hardshell-broker", "hardshell-exec-clients"]]
+    assert all(" shugo" not in ln for ln in sysusers.splitlines() if not ln.startswith("#"))
     tmpfiles = TMPFILES.read_text()
     assert "d /var/lib/hardshell-executor/ledger  0700 hardshell-exec" in tmpfiles
     assert "d /etc/hardshell-executor/credentials 0700 root root" in tmpfiles
@@ -827,6 +888,9 @@ def test_install_dry_run_changes_nothing_and_never_starts():
     assert "[dry-run] systemd-sysusers /etc/sysusers.d/hardshell-executor.conf" in out
     assert "[dry-run] chattr +a /var/log/hardshell-executor/audit.jsonl" in out
     assert "[dry-run] systemctl daemon-reload" in out
+    for n in range(7):
+        assert f"==> {n}." in out  # every step is announced
+    assert "==> 3. venv: skipped" in out
     assert "dry-run: nothing changed" in out
     assert "Rollback:" in out
     body = INSTALL.read_text().split("set -euo pipefail", 1)[1]

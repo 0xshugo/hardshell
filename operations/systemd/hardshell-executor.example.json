@@ -13,6 +13,7 @@
   ],
   "allowed_peer_uids": [],
   "allowed_peer_gids": [],
+  "allowed_peer_users": ["hardshell-broker"],
   "apply_enabled": false,
   "max_request_bytes": 16384,
   "read_timeout_seconds": 5.0,

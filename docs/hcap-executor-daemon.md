@@ -23,7 +23,7 @@ manages.
 
 | Adversary / failure | Capability assumed | Mitigation in this design |
 | --- | --- | --- |
-| Compromised or confused AI agent running as `shugo` | Arbitrary code as `shugo`, can reach the socket if `shugo` is a client | Cannot sign: plan and approval keys are not on the host as `shugo`-readable files. The executor checks both signatures, an exact local allowlist and fresh evidence. Rate limit and apply quota cap the damage from a flood. Dry-run leaks only accept/deny. |
+| Compromised or confused AI agent running as `shugo` | Arbitrary code as `shugo`. `shugo` is not a socket client (only `hardshell-broker` is), so it cannot connect at all | Cannot connect: `shugo` is neither in `hardshell-exec-clients` nor on the peer allowlist. Even through the broker it cannot sign: plan and approval keys are not on the host as `shugo`-readable files. The executor checks both signatures, an exact local allowlist and fresh evidence. Rate limit and apply quota cap the damage from a flood. Dry-run leaks only accept/deny. |
 | Prompt-injected planner produces a hostile plan | Controls plan content | Signatures cover every field. `extra=forbid`. Exact operation, resource and parameter allowlist. No shell, no generic HTTP. |
 | Replay of a captured valid plan | Has an old signed plan | Durable nonce + plan_id claim before side effects; short plan lifetime (≤300s); evidence digest must still match. |
 | Local user who is not a client | Shell on the VPS as another uid | Socket is 0660 and owned by group `hardshell-exec-clients`. The kernel reports the peer's uid and gid (SO_PEERCRED), which must be on an explicit allowlist. The daemon reads nothing from a peer that is not allowed. |
@@ -41,8 +41,11 @@ nodes (#26), TPM/IMA attestation (#27), rollback (Coolify adapter has
 ## 2. Process model
 
 - **Identity:** system user `hardshell-exec` (sysusers, nologin, no home). Client
-  group `hardshell-exec-clients` is separate; membership is an explicit operator
-  decision and is never granted by the install script.
+  group `hardshell-exec-clients` is separate. Its only member is the dedicated,
+  non-login system user `hardshell-broker` (same sysusers file), which is the only
+  identity allowed on the socket (decided by Shugo). Human login users, including
+  `shugo`, are **not** allowed: they are never added to `hardshell-exec-clients` or
+  to the peer allowlist, and they reach the executor only through the broker.
 - **Code:** `/opt/hardshell-executor/venv`, root:root, built from a wheel whose
   sha256 the operator passes to the install script. The daemon cannot modify its
   own code.
@@ -79,8 +82,13 @@ roots or credentials, and never sets `apply_enabled`.
   0755, socket 0660, group `socket_group` = `hardshell-exec-clients`). TCP is not
   offered; remote callers (Solo Guardian broker) relay through a local client.
 - **Peer check first:** `SO_PEERCRED` → (pid, uid, gid). Allowed iff uid ∈
-  `allowed_peer_uids` or gid ∈ `allowed_peer_gids`. Both default to empty, which
-  denies everyone. The daemon reads no bytes from an unauthorized peer; the
+  `allowed_peer_uids` or gid ∈ `allowed_peer_gids`. Both default to empty. In
+  addition, `allowed_peer_users` (default `["hardshell-broker"]`) is resolved to
+  uids by name once at start and added to the uid allowlist; a name that does not
+  exist, or resolves to root, adds nothing, so a host without the broker user
+  denies everyone (fail closed). A broker user created later needs a daemon
+  restart. The resolved allowlist is recorded in the `daemon.start` audit record.
+  The daemon reads no bytes from an unauthorized peer; the
   rejection is audited with the peer's pid, uid and gid.
 - **Framing:** one request per connection: one JSON line (≤ `max_request_bytes`,
   default 16 KiB, read timeout 5 s), one JSON line response.
@@ -242,8 +250,16 @@ monitoring, fail-closed mutation).
 1. **This PR:** design, daemon skeleton, dry-run default, limits, kill switch, latch,
    audit chain, metric, unit/sysusers/tmpfiles (not installed), install script with
    `--dry-run`, and tests.
-2. Host install in dry-run mode by Shugo/あらもと. Run `systemd-analyze security`
-   (target ≤ 2.0 "OK") and record a deployment hardening receipt.
+2. Host install in dry-run mode by Shugo/あらもと (next slice, decided by Shugo).
+   `install-hardshell-executor.sh --dry-run` prints every step; after the real
+   install and start, `install-hardshell-executor.sh --verify` runs read-only checks
+   and writes a JSON hardening receipt (default
+   `/var/lib/hardshell-executor/hardening-receipt.json`, `--receipt` to change):
+   `systemd-analyze security` exposure ≤ 2.0 with label SAFE/OK (the shipped unit
+   scores 1.1 OK offline), socket `hardshell-exec:hardshell-exec-clients` 0660,
+   `apply_enabled` false, both STOP paths configured, root-controlled and not hidden
+   by `InaccessiblePaths=`, the main process running as `hardshell-exec`, and
+   `hardshell-broker` as the only client. Exit 6 if any check fails.
 3. Reconciliation tooling: `hardshell executor reconcile <plan_id>` does the Coolify
    readback, moves the ledger from unknown to verified or failed, and clears the latch
    with an audit record.
@@ -262,10 +278,8 @@ monitoring, fail-closed mutation).
 1. **Repo placement:** should the daemon stay in Community (this design's
    recommendation: the boundary is OSS, governance is paid), or move to
    `hardshell-business`?
-2. **Clients:** which identities may connect? Options: add `shugo` to
-   `hardshell-exec-clients` (simple, but every agent running as shugo can then submit
-   signed plans — signatures still gate execution), or a dedicated `hardshell-broker`
-   user that only the Solo Guardian relay runs as.
+2. ~~**Clients:** which identities may connect?~~ **Decided:** a dedicated
+   `hardshell-broker` system user only. `shugo` is not allowed (see §2 and §3).
 3. **Approval-key custody:** is the approval key on Shugo's phone via Solo Guardian
    1-tap, or a hardware key on the laptop? Where does the plan-signing key live?
 4. **Coolify reachability:** loopback (`http://127.0.0.1:8000/api/v1` with

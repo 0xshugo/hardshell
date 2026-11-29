@@ -63,6 +63,13 @@ DEFAULT_STOP_FILES = (
     Path("/etc/hardshell-executor/STOP"),
 )
 
+# The only identity allowed on the executor socket by default: a dedicated, non-login
+# broker user (operations/systemd/hardshell-executor.sysusers). Human login users,
+# including the operator account (shugo), are deliberately NOT allowed; they talk to
+# the broker, never to the executor.
+DEFAULT_BROKER_USER = "hardshell-broker"
+_USER_NAME_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789_-")
+
 
 class ExecutorDaemonConfig(BaseModel):
     """Root-owned daemon configuration. Every default is the safe one."""
@@ -82,6 +89,9 @@ class ExecutorDaemonConfig(BaseModel):
     stop_files: tuple[Path, ...] = DEFAULT_STOP_FILES
     allowed_peer_uids: frozenset[int] = frozenset()
     allowed_peer_gids: frozenset[int] = frozenset()
+    # Resolved to uids by name when the daemon starts and added to allowed_peer_uids.
+    # A name that does not exist (or resolves to root) adds nothing: fail closed.
+    allowed_peer_users: tuple[str, ...] = (DEFAULT_BROKER_USER,)
     apply_enabled: bool = False
     max_request_bytes: int = Field(default=16_384, ge=1_024, le=262_144)
     read_timeout_seconds: float = Field(default=5.0, gt=0, le=30)
@@ -117,6 +127,36 @@ class ExecutorDaemonConfig(BaseModel):
         if any(item < 0 for item in value):
             raise ValueError("peer ids must be non-negative")
         return value
+
+    @field_validator("allowed_peer_users")
+    @classmethod
+    def valid_user_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for name in value:
+            if not name or len(name) > 32 or set(name) - _USER_NAME_CHARS or name[0] == "-":
+                raise ValueError(f"invalid peer user name: {name!r}")
+        return value
+
+
+def _uid_by_name(name: str) -> int:
+    import pwd
+
+    return pwd.getpwnam(name).pw_uid
+
+
+def resolve_peer_users(
+    names: Iterable[str], lookup: Callable[[str], int] | None = None
+) -> frozenset[int]:
+    """Resolve allowlisted user names to uids; unknown names and root are skipped."""
+    lookup = lookup or _uid_by_name
+    uids: set[int] = set()
+    for name in names:
+        try:
+            uid = lookup(name)
+        except (KeyError, OSError):
+            continue
+        if uid > 0:
+            uids.add(uid)
+    return frozenset(uids)
 
 
 class ExecutorRequest(BaseModel):
@@ -364,8 +404,13 @@ class ExecutorDaemon:
         kill_switch: KillSwitch | None = None,
         clock: Callable[[], float] = time.monotonic,
         push: Callable[[str, str], Awaitable[bool]] | None = None,
+        user_lookup: Callable[[str], int] | None = None,
     ) -> None:
         self.config = config
+        # Resolved once at start; a user created later needs a daemon restart.
+        self.allowed_peer_uids = config.allowed_peer_uids | resolve_peer_users(
+            config.allowed_peer_users, user_lookup
+        )
         self.executor = executor
         self.audit = audit
         self.kill_switch = kill_switch or KillSwitch(config.stop_files)
@@ -387,9 +432,7 @@ class ExecutorDaemon:
 
     # ----------------------------------------------------------------- state
     def peer_allowed(self, peer: PeerCredentials) -> bool:
-        return peer.uid in self.config.allowed_peer_uids or (
-            peer.gid in self.config.allowed_peer_gids
-        )
+        return peer.uid in self.allowed_peer_uids or (peer.gid in self.config.allowed_peer_gids)
 
     def latched(self) -> bool:
         if self._latched_in_memory:
@@ -740,6 +783,9 @@ class ExecutorDaemon:
             apply_enabled=self.config.apply_enabled,
             socket=str(path),
             stop_files=[str(p) for p in self.config.stop_files],
+            allowed_peer_users=list(self.config.allowed_peer_users),
+            allowed_peer_uids=sorted(self.allowed_peer_uids),
+            allowed_peer_gids=sorted(self.config.allowed_peer_gids),
         )
         return server
 
