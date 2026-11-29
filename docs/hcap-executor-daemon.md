@@ -49,11 +49,13 @@ nodes (#26), TPM/IMA attestation (#27), rollback (Coolify adapter has
 - **Code:** `/opt/hardshell-executor/venv`, root:root, built from a wheel whose
   sha256 the operator passes to the install script. The daemon cannot modify its
   own code.
-- **Unit:** `operations/systemd/hardshell-executor.service` (`Type=simple`,
-  `ExecStart=… hardshell executor serve --config /etc/hardshell-executor/executor.json`).
+- **Units:** `operations/systemd/hardshell-executor.socket` (socket activation, see
+  §3) and `operations/systemd/hardshell-executor.service` (`Type=simple`,
+  `Requires=`/`After=hardshell-executor.socket`,
+  `ExecStart=… hardshell executor serve --require-socket-activation --config /etc/hardshell-executor/executor.json`).
   Sandboxing:
   `NoNewPrivileges=yes`, `CapabilityBoundingSet=` (empty — no capability is
-  needed: socket in RuntimeDirectory, loopback HTTP), `AmbientCapabilities=`,
+  needed: the socket comes from systemd, loopback HTTP), `AmbientCapabilities=`,
   `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`,
   `PrivateIPC=yes`, `ProtectKernel*`, `ProtectControlGroups`, `ProtectClock`,
   `ProtectProc=invisible`, `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes`,
@@ -65,8 +67,13 @@ nodes (#26), TPM/IMA attestation (#27), rollback (Coolify adapter has
   The executor itself still forks `openssl` for Ed25519 verification (same as v0.2).
   Moving verification in-process would allow `ExecPaths=`/`NoExecPaths=/` lockdown;
   listed as a follow-up.
-- **Exit codes:** 78 = refused to start on trust configuration
-  (`RestartPreventExitStatus=78`, so no restart loop).
+- **Exit codes:** 78 = refused to start on trust configuration or on a listening
+  socket with the wrong owner, group or mode (`RestartPreventExitStatus=78`, so no
+  restart loop). Socket checks run inside the event loop and are mapped to 78 too;
+  previously they escaped as a plain exit 1, which `Restart=on-failure` retried
+  every 10 s. Because the socket unit would re-trigger a refusing daemon on the next
+  connection, the service also has `StartLimitBurst=3` per 300 s; after that systemd
+  marks it failed until an operator runs `systemctl reset-failed`.
 - **Shutdown:** SIGTERM closes the listener, waits for an in-flight apply (bounded by
   `handler_timeout_seconds` < `TimeoutStopSec=45s`). If killed mid-apply, the ledger
   row stays `claimed`, which reconciles as UNKNOWN.
@@ -78,9 +85,28 @@ roots or credentials, and never sets `apply_enabled`.
 
 ## 3. IPC
 
-- Unix stream socket `/run/hardshell-executor/executor.sock` (RuntimeDirectory, dir
-  0755, socket 0660, group `socket_group` = `hardshell-exec-clients`). TCP is not
+- Unix stream socket `/run/hardshell-executor/executor.sock`, socket 0660, owner
+  `hardshell-exec`, group `socket_group` = `hardshell-exec-clients`. TCP is not
   offered; remote callers (Solo Guardian broker) relay through a local client.
+- **Socket activation (systemd):** `hardshell-executor.socket` creates the socket
+  with `SocketUser=hardshell-exec`, `SocketGroup=hardshell-exec-clients`,
+  `SocketMode=0660`, `RemoveOnStop=yes`, and its directory root-owned 0755
+  (`DirectoryMode=`; the service has no `RuntimeDirectory=`, so a service restart
+  never deletes the listening socket). The daemon reads `LISTEN_PID`/`LISTEN_FDS`
+  itself (`sd_listen_fds` semantics, no libsystemd dependency) and accepts exactly
+  one fd: a listening `AF_UNIX` stream socket bound to `socket_path`. It then
+  checks the path's owner (= its own uid), group (= `socket_group`) and mode (0660)
+  and exits 78 on any mismatch. Malformed or foreign `LISTEN_*` values are refused,
+  not ignored, and `--require-socket-activation` (set in the shipped unit) refuses
+  to start when no socket was passed. There is no silent fallback to a
+  self-created socket.
+- **Why not chown in the daemon:** the unit's `SystemCallFilter=~@privileged`
+  includes `@chown`, so `chown(2)` returns EPERM. The daemon also no longer needs
+  `SupplementaryGroups=hardshell-exec-clients`; it is not a client of itself.
+- **Self-created socket (dev/non-systemd only):** without `LISTEN_FDS` the daemon
+  binds the socket itself (umask 0117), chgrps it to `socket_group` if needed,
+  chmods 0660, then runs the same owner/group/mode check; on failure it removes the
+  socket and refuses (no stale socket for a later start).
 - **Peer check first:** `SO_PEERCRED` → (pid, uid, gid). Allowed iff uid ∈
   `allowed_peer_uids` or gid ∈ `allowed_peer_gids`. Both default to empty. In
   addition, `allowed_peer_users` (default `["hardshell-broker"]`) is resolved to
@@ -256,7 +282,11 @@ monitoring, fail-closed mutation).
    and writes a JSON hardening receipt (default
    `/var/lib/hardshell-executor/hardening-receipt.json`, `--receipt` to change):
    `systemd-analyze security` exposure ≤ 2.0 with label SAFE/OK (the shipped unit
-   scores 1.1 OK offline), socket `hardshell-exec:hardshell-exec-clients` 0660,
+   scores 1.1 OK offline), `hardshell-executor.socket` loaded and active with
+   `Listen=<socket_path> (Stream)`, `SocketUser=hardshell-exec`,
+   `SocketGroup=hardshell-exec-clients`, `SocketMode=0660`, `RemoveOnStop=yes` and
+   `Triggers=hardshell-executor.service`, the socket file
+   `hardshell-exec:hardshell-exec-clients` (gid checked) 0660,
    `apply_enabled` false, both STOP paths configured, root-controlled and not hidden
    by `InaccessiblePaths=`, the main process running as `hardshell-exec`, and
    `hardshell-broker` as the only client. Exit 6 if any check fails.

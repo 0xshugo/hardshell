@@ -552,15 +552,38 @@ def executor_serve_command(
     config: Annotated[
         Path, typer.Option("--config", "-c", help="Root-owned daemon config JSON")
     ] = _EXECUTOR_CONFIG,
+    require_socket_activation: Annotated[
+        bool,
+        typer.Option(
+            "--require-socket-activation",
+            help="Refuse to start unless systemd passed the listening socket (shipped unit)",
+        ),
+    ] = False,
 ) -> None:
-    """Run the executor daemon on its unix socket (foreground; systemd supervises it)."""
+    """Run the executor daemon on its unix socket (foreground; systemd supervises it).
+
+    Under systemd the socket comes from hardshell-executor.socket (LISTEN_FDS); without
+    it (dev only) the daemon creates the socket itself. Exit 78 on any trust or socket
+    problem, including a socket with the wrong owner, group or mode.
+    """
     import os
 
-    from hardshell.executor.daemon import AuditUnavailable, build_daemon, load_config
+    from hardshell.executor.daemon import (
+        AuditUnavailable,
+        build_daemon,
+        inherited_listen_fds,
+        load_config,
+    )
     from hardshell.executor.verify import ExecutorDenied
 
     creds = os.environ.get("CREDENTIALS_DIRECTORY")
     try:
+        listen_fds = inherited_listen_fds()
+        if require_socket_activation and not listen_fds:
+            raise ExecutorDenied(
+                "socket activation required but no socket was passed "
+                "(is hardshell-executor.socket installed and active?)"
+            )
         cfg = load_config(config)
         daemon = build_daemon(cfg, credentials_dir=Path(creds) if creds else None)
     except (ExecutorDenied, AuditUnavailable, ValueError) as exc:
@@ -568,8 +591,15 @@ def executor_serve_command(
         typer.echo(f"executor refused to start: {exc}", err=True)
         raise typer.Exit(78) from exc
     mode = "APPLY ENABLED" if cfg.apply_enabled else "dry-run only"
-    typer.echo(f"hardshell executor listening on {cfg.socket_path} ({mode})", err=True)
-    asyncio.run(daemon.serve_forever())
+    origin = "systemd socket" if listen_fds else "self-created socket"
+    typer.echo(f"hardshell executor on {cfg.socket_path} ({origin}, {mode})", err=True)
+    try:
+        asyncio.run(daemon.serve_forever(listen_fds))
+    except (ExecutorDenied, AuditUnavailable) as exc:
+        # Socket checks run inside the loop; they must also be a 78, never a plain
+        # crash that Restart=on-failure would retry.
+        typer.echo(f"executor refused to start: {exc}", err=True)
+        raise typer.Exit(78) from exc
 
 
 @executor_app.command(name="submit")
@@ -625,6 +655,7 @@ def executor_hardening_receipt_command(
         Path("/var/lib/hardshell-executor/hardening-receipt.json")
     ),
     unit: Annotated[str, typer.Option("--unit")] = "hardshell-executor.service",
+    socket_unit: Annotated[str, typer.Option("--socket-unit")] = "hardshell-executor.socket",
     threshold: Annotated[
         float, typer.Option("--threshold", help="Max systemd-analyze exposure score")
     ] = 2.0,
@@ -632,7 +663,9 @@ def executor_hardening_receipt_command(
     """Run read-only post-install hardening checks and write a JSON receipt (exit 6 on fail)."""
     from hardshell.executor.hardening import build_receipt, write_receipt
 
-    result = build_receipt(config_path=config, unit=unit, threshold=threshold)
+    result = build_receipt(
+        config_path=config, unit=unit, socket_unit=socket_unit, threshold=threshold
+    )
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
     try:
         write_receipt(result, receipt)

@@ -11,25 +11,33 @@ After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/etc/hardshell-executor/executor.json
 ConditionPathExists=/etc/hardshell-executor/policy.json
+# The listening socket (owner, group hardshell-exec-clients, 0660) is created by
+# hardshell-executor.socket and passed in via LISTEN_FDS. The daemon itself cannot
+# chown (SystemCallFilter=~@privileged denies @chown) and never needs to.
+Requires=hardshell-executor.socket
+After=hardshell-executor.socket
+# A daemon that refuses (exit 78) is not restarted, but the socket would re-trigger
+# it on the next connection; cap that, then systemd marks the socket failed.
+StartLimitIntervalSec=300
+StartLimitBurst=3
 
 [Service]
 Type=simple
 User=hardshell-exec
 Group=hardshell-exec
-# Lets the daemon chgrp its socket to the client group (socket_group in config).
-SupplementaryGroups=hardshell-exec-clients
 # Root-owned venv built from a pinned, hash-checked wheel. Never /home/shugo.
-ExecStart=/opt/hardshell-executor/venv/bin/hardshell executor serve --config /etc/hardshell-executor/executor.json
+ExecStart=/opt/hardshell-executor/venv/bin/hardshell executor serve --require-socket-activation --config /etc/hardshell-executor/executor.json
 Restart=on-failure
 RestartSec=10s
-# 78 = refused to start on bad trust configuration; do not restart-loop on it.
+# 78 = refused to start on bad trust configuration or a socket with the wrong
+# owner/group/mode; do not restart-loop on it.
 RestartPreventExitStatus=78
 # Longer than handler_timeout_seconds so an in-flight apply can finish.
 TimeoutStopSec=45s
 UMask=0077
 
-RuntimeDirectory=hardshell-executor
-RuntimeDirectoryMode=0755
+# No RuntimeDirectory=: /run/hardshell-executor belongs to the .socket unit (root,
+# 0755), so stopping or restarting the service never deletes the listening socket.
 StateDirectory=hardshell-executor hardshell-executor/ledger
 StateDirectoryMode=0700
 LogsDirectory=hardshell-executor

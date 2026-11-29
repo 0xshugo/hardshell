@@ -31,6 +31,7 @@ from hardshell.executor.verify import ExecutorDenied
 
 RECEIPT_SCHEMA = "hardshell.executor-hardening-receipt/v1"
 DEFAULT_UNIT = "hardshell-executor.service"
+DEFAULT_SOCKET_UNIT = "hardshell-executor.socket"
 DEFAULT_RECEIPT = Path("/var/lib/hardshell-executor/hardening-receipt.json")
 DEFAULT_CONFIG = Path("/etc/hardshell-executor/executor.json")
 DEFAULT_THRESHOLD = 2.0
@@ -148,6 +149,56 @@ def check_socket(config: ExecutorDaemonConfig, ident: Identity) -> Check:
     )
 
 
+def check_socket_unit(config: ExecutorDaemonConfig, socket_unit: str, runner: Runner) -> Check:
+    """The listening socket must come from systemd with the final owner/group/mode.
+
+    The daemon's seccomp filter denies chown, so a self-created socket can never carry
+    the client group; only the .socket unit can.
+    """
+    props = {
+        prop: _show(socket_unit, prop, runner)
+        for prop in (
+            "LoadState",
+            "ActiveState",
+            "Listen",
+            "SocketUser",
+            "SocketGroup",
+            "SocketMode",
+            "RemoveOnStop",
+            "Triggers",
+        )
+    }
+    problems = []
+    unavailable = sorted(k for k, v in props.items() if v is None)
+    if unavailable:
+        problems.append(f"systemctl show failed for {', '.join(unavailable)}")
+    expected = {
+        "LoadState": "loaded",
+        "ActiveState": "active",
+        "SocketUser": EXEC_USER,
+        "SocketGroup": CLIENT_GROUP,
+        "SocketMode": "0660",
+        "RemoveOnStop": "yes",
+    }
+    for prop, want in expected.items():
+        got = props[prop]
+        if got is not None and got != want:
+            problems.append(f"{prop}={got!r} != {want!r}")
+    listen = props["Listen"]
+    if listen is not None and listen.split() != [str(config.socket_path), "(Stream)"]:
+        problems.append(f"Listen={listen!r} != '{config.socket_path} (Stream)'")
+    triggers = props["Triggers"]
+    if triggers is not None and DEFAULT_UNIT not in triggers.split():
+        problems.append(f"Triggers={triggers!r} does not include {DEFAULT_UNIT}")
+    return Check(
+        "socket_unit",
+        not problems,
+        "; ".join(problems)
+        or f"{socket_unit} active: {EXEC_USER}:{CLIENT_GROUP} 0660, RemoveOnStop",
+        {"unit": socket_unit, **props},
+    )
+
+
 def check_apply_off(config: ExecutorDaemonConfig) -> Check:
     return Check(
         "apply_disabled",
@@ -259,6 +310,7 @@ def build_receipt(
     *,
     config_path: Path = DEFAULT_CONFIG,
     unit: str = DEFAULT_UNIT,
+    socket_unit: str = DEFAULT_SOCKET_UNIT,
     threshold: float = DEFAULT_THRESHOLD,
     runner: Runner = run_command,
     identity: Identity | None = None,
@@ -275,6 +327,7 @@ def build_receipt(
         config = None
     if config is not None:
         checks += [
+            check_socket_unit(config, socket_unit, runner),
             check_socket(config, ident),
             check_apply_off(config),
             check_stop_paths(config, unit, runner),
@@ -287,6 +340,7 @@ def build_receipt(
         "generated_at": (now or datetime.now(UTC)).isoformat(),
         "host": socket.gethostname(),
         "unit": unit,
+        "socket_unit": socket_unit,
         "config_path": str(config_path),
         "result": "pass" if ok else "fail",
         "checks": [c.as_dict() for c in checks],

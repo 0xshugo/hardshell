@@ -1,0 +1,26 @@
+# Listening socket for the HCAP G2 executor daemon (hardshell-executor.service).
+# NOT installed by default; see operations/install-hardshell-executor.sh and
+# docs/hcap-executor-daemon.md.
+#
+# systemd (PID 1) creates the socket with the final owner, group and mode, so the
+# sandboxed daemon never has to chown it (its seccomp filter denies @chown). The
+# daemon verifies owner/group/mode of the inherited socket and exits 78 on mismatch.
+[Unit]
+Description=Hardshell HCAP executor socket (clients: hardshell-exec-clients only)
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/hcap-executor-daemon.md
+ConditionPathExists=/etc/hardshell-executor/executor.json
+ConditionPathExists=/etc/hardshell-executor/policy.json
+
+[Socket]
+ListenStream=/run/hardshell-executor/executor.sock
+SocketUser=hardshell-exec
+SocketGroup=hardshell-exec-clients
+SocketMode=0660
+# /run/hardshell-executor itself: root-owned, not writable by the daemon or clients.
+DirectoryMode=0755
+RemoveOnStop=yes
+Accept=no
+Service=hardshell-executor.service
+
+[Install]
+WantedBy=sockets.target

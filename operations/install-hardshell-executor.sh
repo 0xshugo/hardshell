@@ -13,12 +13,13 @@
 #   3. root-owned venv /opt/hardshell-executor/venv from a sha256-pinned wheel
 #   4. example config -> /etc/hardshell-executor/executor.json ONLY if absent (dry-run, apply off)
 #   5. audit log file with the append-only inode flag (chattr +a)
-#   6. unit file + systemctl daemon-reload
+#   6. unit files (.socket + .service) + systemctl daemon-reload
 #
 # --dry-run prints every step above (and every check) without changing anything.
 # --verify runs read-only checks after install and writes a JSON hardening receipt
 # (default /var/lib/hardshell-executor/hardening-receipt.json): systemd-analyze
-# security score <= 2.0 and "OK", socket hardshell-exec:hardshell-exec-clients 0660,
+# security score <= 2.0 and "OK", socket hardshell-exec:hardshell-exec-clients 0660
+# provided by hardshell-executor.socket (SocketUser/SocketGroup/SocketMode, active),
 # apply off, STOP paths honoured, service running as hardshell-exec, and only
 # hardshell-broker in hardshell-exec-clients.
 #
@@ -30,12 +31,15 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_UNIT="$SCRIPT_DIR/systemd/hardshell-executor.service"
+SRC_SOCKET="$SCRIPT_DIR/systemd/hardshell-executor.socket"
 SRC_SYSUSERS="$SCRIPT_DIR/systemd/hardshell-executor.sysusers"
 SRC_TMPFILES="$SCRIPT_DIR/systemd/hardshell-executor.tmpfiles"
 SRC_CONFIG="$SCRIPT_DIR/systemd/hardshell-executor.example.json"
 
 UNIT_NAME=hardshell-executor.service
 UNIT=/etc/systemd/system/$UNIT_NAME
+SOCKET_NAME=hardshell-executor.socket
+SOCKET_UNIT=/etc/systemd/system/$SOCKET_NAME
 SYSUSERS=/etc/sysusers.d/hardshell-executor.conf
 TMPFILES=/etc/tmpfiles.d/hardshell-executor.conf
 ETC_DIR=/etc/hardshell-executor
@@ -110,7 +114,8 @@ if [[ "$VERIFY" -eq 1 ]]; then
     exit 64
   fi
   step "verify: read-only hardening checks for $UNIT_NAME (threshold $THRESHOLD, label OK)"
-  step "verify: socket owner $EXEC_USER, group hardshell-exec-clients, mode 0660"
+  step "verify: $SOCKET_NAME active with SocketUser=$EXEC_USER SocketGroup=hardshell-exec-clients SocketMode=0660"
+  step "verify: socket owner $EXEC_USER, group hardshell-exec-clients (gid), mode 0660"
   step "verify: apply_enabled false in $CONFIG; STOP paths configured and visible"
   step "verify: service runs as $EXEC_USER; only hardshell-broker in hardshell-exec-clients"
   step "verify: write receipt $RECEIPT"
@@ -119,13 +124,13 @@ if [[ "$VERIFY" -eq 1 ]]; then
     exit 1
   fi
   run "$VENV/bin/hardshell" executor hardening-receipt \
-    --config "$CONFIG" --unit "$UNIT_NAME" --threshold "$THRESHOLD" --receipt "$RECEIPT"
+    --config "$CONFIG" --unit "$UNIT_NAME" --socket-unit "$SOCKET_NAME" --threshold "$THRESHOLD" --receipt "$RECEIPT"
   exit 0
 fi
 
 # ------------------------------------------------------------------ install
 step "0. preflight: source files present"
-for f in "$SRC_UNIT" "$SRC_SYSUSERS" "$SRC_TMPFILES" "$SRC_CONFIG"; do
+for f in "$SRC_UNIT" "$SRC_SOCKET" "$SRC_SYSUSERS" "$SRC_TMPFILES" "$SRC_CONFIG"; do
   [[ -f "$f" ]] || { echo "missing source file: $f" >&2; exit 1; }
 done
 if [[ -n "$WHEEL" ]]; then
@@ -186,15 +191,17 @@ else
 fi
 run chattr +a "$AUDIT_LOG"
 
-# 6. Unit.
-step "6. unit $UNIT + daemon-reload (not enabled, not started)"
+# 6. Units. The .socket unit creates the listening socket with its final owner,
+# group and mode; the sandboxed daemon cannot chown and only verifies it.
+step "6. units $SOCKET_UNIT + $UNIT + daemon-reload (not enabled, not started)"
+run install -m 0644 -o root -g root "$SRC_SOCKET" "$SOCKET_UNIT"
 run install -m 0644 -o root -g root "$SRC_UNIT" "$UNIT"
 run systemctl daemon-reload
 
 cat <<EOF
 
 Done$([[ "$DRY_RUN" -eq 1 ]] && echo " (dry-run: nothing changed)").
-The service is installed but NOT enabled or started, and apply stays off.
+The socket and service are installed but NOT enabled or started, and apply stays off.
 
 Before the first start (out-of-band, by the operator):
   1. write the trust root: $ETC_DIR/policy.json (root:root 0644), then pin its
@@ -204,7 +211,8 @@ Before the first start (out-of-band, by the operator):
      user to hardshell-exec-clients or the allowlist.
   3. optional: read token at $ETC_DIR/credentials/coolify-read.token (0600 root)
      plus a LoadCredential= drop-in
-  4. sudo systemctl start $UNIT_NAME
+  4. sudo systemctl enable --now $SOCKET_NAME && sudo systemctl start $UNIT_NAME
+     (if a pre-socket-activation daemon is running: sudo systemctl stop $UNIT_NAME first)
   5. sudo $0 --verify   (writes $RECEIPT)
 
 Kill switch (either file denies every request):
@@ -212,8 +220,8 @@ Kill switch (either file denies every request):
   sudo touch $ETC_DIR/STOP
 
 Rollback:
-  sudo systemctl disable --now $UNIT_NAME
-  sudo rm -f $UNIT && sudo systemctl daemon-reload
+  sudo systemctl disable --now $SOCKET_NAME $UNIT_NAME
+  sudo rm -f $SOCKET_UNIT $UNIT && sudo systemctl daemon-reload
   sudo rm -rf $VENV_ROOT
   sudo rm -f $SYSUSERS $TMPFILES
   # keep /var/lib/hardshell-executor (replay ledger) and $AUDIT_LOG as evidence
