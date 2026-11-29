@@ -885,6 +885,8 @@ def test_install_dry_run_changes_nothing_and_never_starts():
     )
     assert res.returncode == 0, res.stderr
     out = res.stdout
+    assert "[dry-run] install -d -m 0755 -o root -g root /etc/sysusers.d" in out
+    assert "[dry-run] install -d -m 0755 -o root -g root /etc/tmpfiles.d" in out
     assert "[dry-run] systemd-sysusers /etc/sysusers.d/hardshell-executor.conf" in out
     assert "[dry-run] chattr +a /var/log/hardshell-executor/audit.jsonl" in out
     assert "[dry-run] systemctl daemon-reload" in out
