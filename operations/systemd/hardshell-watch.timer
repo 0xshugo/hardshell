@@ -1,5 +1,5 @@
 [Unit]
-Description=Hardshell official advisory check local check every fifteen minutes; source requests separately limited
+Description=Hardshell official advisory check local check every 25 minutes (interval set in hardshell-watch.timer.d/10-interval.conf); source requests separately limited
 
 [Timer]
 OnBootSec=2m
