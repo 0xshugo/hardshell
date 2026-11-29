@@ -1,0 +1,160 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and the project aims to follow [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - Unreleased
+
+First tagged release. It covers everything on `main` from the initial import
+(2026-10-22) through PR #56 (2026-11-29). Items without a PR number landed
+before the PR-based workflow, mostly in the initial import.
+
+### Scanners
+
+- **Built-in system scanner** (no external tools): OS packages, SSH config,
+  firewall, fail2ban and Docker audit.
+  - Docker daemon and container isolation checks: daemon and socket exposure,
+    namespaces, capabilities, seccomp/AppArmor, devices, host-root mounts and
+    Linux LSM posture.
+  - Docker–UFW bypass detection (`SYS-DOCKER-UFW-BYPASS`, critical). It fires
+    when UFW is active, `DOCKER-USER` has no `DROP`/`REJECT`, and containers
+    publish non-80/443 ports on wildcard addresses. Wildcard-bound database
+    ports are raised to critical, and self-hosted admin and AI ports to high.
+    (#40)
+- **trivy (rootfs)** wrapper:
+  - Records a redacted stderr tail and a failure kind
+    (`scanner_nonzero` / `scanner_invalid_report`) in `scanner_evidence`
+    when trivy fails. (#36)
+  - Redacts structured and quoted secrets (JSON keys, escaped values,
+    truncated secrets) before any diagnostics are saved, and clears stale
+    failure evidence at the start of each scan. (#37)
+  - Skips container storage, pseudo filesystems, temp directories and
+    volatile agent-runtime directories, so files that vanish mid-walk no
+    longer abort host scans. (#39)
+  - Findings keep trivy's `Target` / package path (`location`), so a CVE can
+    be traced to the file or venv it lives in. (#54)
+- **trivy-image** (new): CVE-scans the images of running containers. It uses
+  the local Docker daemon read-only, argv only (no shell), and pins the exact
+  image ID each container runs. Images are de-duplicated by ID. Each image has
+  its own timeout, and the whole run has a time budget. Findings carry the
+  image ref/ID, container names and the path inside the image. (#54)
+- **grype**: errors such as a missing vulnerability DB or unparseable output
+  now fail loudly instead of being reported as `ok` with 0 findings. grype is
+  no longer part of the scheduled weekly scan and is kept for manual
+  cross-checks. (#55)
+- **lynis** and **nuclei** wrappers. nuclei targets are checked to be
+  `http`/`https` before it runs.
+- **ssl** certificate expiry scanner (`/etc/letsencrypt` auto-discovery or
+  explicit cert paths).
+- **AI agent registry scanner** (`agent-registry`): read-only checks for
+  agent kill switches and writable tool exposure, plus a Hermes registry
+  collector (`hardshell collect-hermes-registry`).
+- **MCP / tool posture scanner** (`tool-mcp`): network egress allowlists and
+  audit logging for MCP servers.
+- **Secret config scanner** (`secret-config`): plaintext and unscoped
+  credential metadata.
+- Every scanner wrapper is auto-detected, skips cleanly when its tool is
+  missing, and runs as an argument vector without shell interpolation.
+
+### Early warning (`hardshell watch`)
+
+- nginx early warning for public-edge CVEs: runtime nginx inventory,
+  nginx.org advisory fetching through the allowlisted `PoliteSource`, and an
+  `nginx-upgrade` playbook. (#42)
+- PHP ChangeLog CVE parsing and a `php-upgrade` playbook. (#42)
+- PHP runtime collection runs in parallel within a bounded overall budget.
+  (#39)
+- Detects Coolify redeploys that revert embedded nginx to an older cached
+  tag, and detects nginx embedded in application images. (#46)
+- `coolify_recreate_*` gaps carry `exposure_context` (host bindings,
+  networks, proxy presence), so internal-only containers are not weighted
+  like the public edge. (#47)
+- The PHP probe is gated on image metadata. Containers whose images do not
+  ship PHP are no longer probed with `docker exec`, which removes false
+  `php_runtime_unverified` coverage gaps. (#55)
+- Distro-packaged nginx (for example Debian with backported fixes) is judged
+  against the trivy-image package scan instead of upstream nginx.org fix
+  floors. Packaging is taken from image metadata (`packaging_evidence`), not
+  from the image name. (#56)
+- Guardian status lists coverage gaps, actionable cases and remediation
+  state in `hardshell status`, and sends Discord lifecycle alerts
+  (`approve_then_apply` templates). (#42)
+
+### CTI enrichment
+
+- EPSS exploit probability and CISA KEV enrichment (`hardshell scan
+  --enrich`), with risk scoring (severity × exploit factor) and prioritised
+  output.
+- Bounded OSV.dev / GHSA advisory lookup, including CVE-less GitHub Security
+  Advisories for self-hosted stacks (n8n, Coolify, Traefik, Caddy), with
+  response-size caps. (#40)
+- Optional LLM analysis (`claude -p`) with a timeout, for contextual
+  remediation advice.
+
+### Monitoring rules
+
+- Prometheus alert rules and a host-health collector. (#49)
+  - HardShell: `HardshellWatchStale`, `HardshellActionableCase`,
+    `HardshellDiscordNotifyFailing`, `HardshellFeedGaps`,
+    `HardshellCoverageGapsGrowing`, `HardshellScanStale`, and the
+    *new*-finding alerts `HardshellNewCriticalFindings`, `HardshellNewKEV`
+    and `HardshellNewHighEPSS`. The new-finding alerts replace the
+    always-firing totals that paged every hour without new information.
+  - Host: disk, available memory, inactive systemd units, and Orca server
+    task and memory limits and OOM kills.
+- `hardshell watch` metrics are pushed to Prometheus Pushgateway. (#43)
+- Orca server `memory.high` and session reaper alerts. (#52)
+- Container `HighMemoryUsage` is judged on the working set instead of usage
+  that includes page cache, which stops false alerts after bursty jobs.
+  (#53)
+- Alert groups are merged into an existing Prometheus config with
+  `merge-alert-groups.py` / `apply-monitoring.sh --merge`, with rule tests.
+  (#49, #53)
+
+### Ops tooling
+
+- Cron wrapper scripts under `bin/` (daily and weekly scans, Discord status,
+  metrics push, scratch sync). They resolve paths from the script location
+  and the owning user, so they behave the same under root cron.
+- systemd units for `hardshell-watch`. The interval drop-in now keeps
+  `OnBootSec`, so the watch runs again after a reboot. (#51)
+- `hardshell ops-check` and an ops-health monitor automation. (#42)
+- Production early-warning output and the latest reports are shared
+  read-only with `orca-control` through a root-owned helper. (#45) The
+  default share size cap is raised to 128 MiB, and each file's share result
+  is recorded in `version.json`. (#48)
+- SSL auto-renewal only runs for findings of medium severity or above, which
+  stops daily `certbot renew` and nginx reloads. (#43)
+- Signed posture export (`hardshell posture-export`). (#40)
+- Dependency updates with a synchronised `uv.lock` (#38), and a CI action
+  bump (#50).
+
+### Security hardening and control plane
+
+- **Hardshell Control Adapter Protocol (HCAP)**: typed contracts,
+  fail-closed adapter discovery through the `hardshell.adapters` entry-point
+  group, application security manifests, and a Coolify reference adapter
+  with independent deployment readback.
+- **HCAP v0.2 signed executor reference contract**: dual Ed25519 signature
+  verification, local resource and operation policy, a replay ledger, and a
+  bounded Coolify handler. The direct-write bypass is removed. This is a
+  reference implementation; a production daemon and host isolation are still
+  gated.
+- The signing key path is passed straight to OpenSSL, and the executor
+  verifier is reused for posture export. (#40)
+- **Local AI runaway and cost circuit breaker** (`hardshell guard
+  status|check|kill|reset`). It is SQLite-backed and works fully offline,
+  with rate limits, duplicate-action loop detection, daily and monthly spend
+  caps, error-storm trips and a manual kill switch. Its append-only audit
+  ledger stores only action fingerprints. (#41)
+- The Docker image runs as a non-root user. CI runs with a read-only
+  `GITHUB_TOKEN` and SHA-pinned actions.
+
+### Documentation
+
+- Official overview and Solo Guardian links in the README. (#44)
+- Ops docs: VPS guardian runtime, weekly ops, monitoring, and nginx-gap
+  notes.
+
+[0.1.0]: https://github.com/0xshugo/hardshell/commits/main
