@@ -1,0 +1,10 @@
+# /etc/tmpfiles.d/hardshell-executor.conf
+# Trust roots and config: root-owned, readable, never writable by the daemon.
+d /etc/hardshell-executor             0755 root root -
+d /etc/hardshell-executor/credentials 0700 root root -
+# Replay ledger and UNKNOWN latch: private to the daemon (PersistentReplayStore
+# refuses a parent directory accessible by group/other).
+d /var/lib/hardshell-executor         0700 hardshell-exec hardshell-exec -
+d /var/lib/hardshell-executor/ledger  0700 hardshell-exec hardshell-exec -
+# Audit log directory; the file itself gets chattr +a from the install script.
+d /var/log/hardshell-executor         0750 hardshell-exec hardshell-exec -

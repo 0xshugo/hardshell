@@ -1,0 +1,93 @@
+# HCAP G2 executor daemon. NOT installed by default; see
+# operations/install-hardshell-executor.sh and docs/hcap-executor-daemon.md.
+#
+# Ships dry-run only: apply needs "apply_enabled": true in the root-owned
+# /etc/hardshell-executor/executor.json AND a coolify-write-token credential.
+# Kill switch: /etc/aoifuture/hardshell-ops.STOP or /etc/hardshell-executor/STOP.
+[Unit]
+Description=Hardshell HCAP executor daemon (dry-run unless apply_enabled)
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/hcap-executor-daemon.md
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/hardshell-executor/executor.json
+ConditionPathExists=/etc/hardshell-executor/policy.json
+
+[Service]
+Type=simple
+User=hardshell-exec
+Group=hardshell-exec
+# Lets the daemon chgrp its socket to the client group (socket_group in config).
+SupplementaryGroups=hardshell-exec-clients
+# Root-owned venv built from a pinned, hash-checked wheel. Never /home/shugo.
+ExecStart=/opt/hardshell-executor/venv/bin/hardshell executor serve --config /etc/hardshell-executor/executor.json
+Restart=on-failure
+RestartSec=10s
+# 78 = refused to start on bad trust configuration; do not restart-loop on it.
+RestartPreventExitStatus=78
+# Longer than handler_timeout_seconds so an in-flight apply can finish.
+TimeoutStopSec=45s
+UMask=0077
+
+RuntimeDirectory=hardshell-executor
+RuntimeDirectoryMode=0755
+StateDirectory=hardshell-executor hardshell-executor/ledger
+StateDirectoryMode=0700
+LogsDirectory=hardshell-executor
+LogsDirectoryMode=0750
+
+# Secrets arrive as systemd credentials, never via Environment= or argv.
+# Add them in a root-owned drop-in (20-credentials.conf) once provisioned:
+#   LoadCredential=coolify-read-token:/etc/hardshell-executor/credentials/coolify-read.token
+#   LoadCredential=coolify-write-token:/etc/hardshell-executor/credentials/coolify-write.token
+
+# --- privilege ---
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+SecureBits=noroot-locked
+
+# --- filesystem ---
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+InaccessiblePaths=-/run/docker.sock -/var/run/docker.sock -/run/containerd -/var/lib/docker
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# --- kernel / IPC ---
+PrivateIPC=yes
+RemoveIPC=yes
+KeyringMode=private
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @module @clock
+SystemCallErrorNumber=EPERM
+
+# --- network: unix socket for clients, loopback for Coolify API / Pushgateway ---
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+# If Coolify is reached over Tailscale, add the exact peer in a drop-in, e.g.
+#   IPAddressAllow=100.x.y.z/32
+
+# --- resources ---
+CPUQuota=20%
+MemoryMax=256M
+TasksMax=32
+LimitNOFILE=256
+
+[Install]
+WantedBy=multi-user.target

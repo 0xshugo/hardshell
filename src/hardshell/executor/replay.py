@@ -75,6 +75,32 @@ class PersistentReplayStore:
         except sqlite3.Error as exc:
             raise ExecutorDenied("replay ledger unavailable") from exc
 
+    def is_consumed(self, plan: AuthorizedPlan) -> bool:
+        """Read-only replay check for dry runs; an unreadable ledger counts as consumed."""
+        try:
+            with sqlite3.connect(self.path, timeout=5) as db:
+                row = db.execute(
+                    "SELECT 1 FROM claims WHERE tenant=? AND executor=? AND (nonce=? OR plan_id=?)",
+                    (plan.tenant_id, plan.executor_id, str(plan.nonce), str(plan.plan_id)),
+                ).fetchone()
+        except sqlite3.Error:
+            return True
+        return row is not None
+
+    def claims_since(self, seconds: int) -> int:
+        """Durable count of claims in a trailing window; survives daemon restarts."""
+        if seconds <= 0:
+            raise ValueError("window must be positive")
+        try:
+            with sqlite3.connect(self.path, timeout=5) as db:
+                (count,) = db.execute(
+                    "SELECT COUNT(*) FROM claims WHERE claimed_at > datetime('now', ?)",
+                    (f"-{int(seconds)} seconds",),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            raise ExecutorDenied("replay ledger unavailable") from exc
+        return int(count)
+
     def record_outcome(self, plan: AuthorizedPlan, status: str, provider_ids: list[str]) -> None:
         """Persist the bounded result; CLAIMED remains UNKNOWN after process crash."""
         if status not in {"accepted", "unknown"}:

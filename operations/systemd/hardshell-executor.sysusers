@@ -1,0 +1,5 @@
+# /etc/sysusers.d/hardshell-executor.conf
+# Dedicated non-login identity for the HCAP executor and a separate client group.
+# Membership in hardshell-exec-clients is granted by the operator, never by this file.
+u hardshell-exec - "Hardshell HCAP executor" /var/lib/hardshell-executor /usr/sbin/nologin
+g hardshell-exec-clients -

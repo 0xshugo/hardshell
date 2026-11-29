@@ -28,6 +28,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   evidence-grading consistency. There is no enforcement yet: the fixtures are
   the acceptance tests for #33. Docs: `docs/autonomous-defense/e0-fixtures.md`.
 
+### Added
+
+- `hardshell executor serve|submit|audit-verify`: HCAP G2 executor daemon skeleton
+  on a peer-credential-checked unix socket. Dry-run by default; adds size and rate
+  limits, a durable apply quota, a kill switch (`hardshell-ops.STOP` plus its own
+  `STOP`), an UNKNOWN latch, a hash-chained audit log and a Pushgateway metric.
+  Ships a systemd unit, sysusers/tmpfiles and `install-hardshell-executor.sh
+  --dry-run`, none of them installed. Design: `docs/hcap-executor-daemon.md`. (#23)
+
 ## [0.1.0] - 2026-11-29
 
 First tagged release. It covers everything on `main` from the initial import

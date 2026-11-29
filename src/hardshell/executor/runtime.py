@@ -33,7 +33,12 @@ class BoundedExecutor:
         self.observe_digest = observe_digest
         self.handlers = dict(handlers)
 
-    async def execute(self, request: SignedExecutorPlan) -> ExecutionReceipt:
+    async def preflight(self, request: SignedExecutorPlan) -> AuthorizedPlan:
+        """Observe and authorize without claiming or contacting a write handler.
+
+        Used for dry runs. Raises ExecutorDenied exactly as execute() would before
+        its replay claim; never has side effects on the provider or the ledger.
+        """
         # Use a deep copy, not a caller-owned mutable parameters dictionary.
         plan = request.plan.model_copy(deep=True)
         # Reading current provider state is mandatory and owned by this executor.
@@ -41,6 +46,10 @@ class BoundedExecutor:
         self.verifier.authorize(request, current_digest)
         if plan != request.plan:
             raise ExecutorDenied("request mutated during authorization")
+        return plan
+
+    async def execute(self, request: SignedExecutorPlan) -> ExecutionReceipt:
+        plan = await self.preflight(request)
         handler = self.handlers.get(plan.operation)
         if handler is None:
             raise ExecutorDenied("no trusted handler for the approved operation")
@@ -56,7 +65,14 @@ class BoundedExecutor:
         except Exception:
             # After claim, we cannot safely infer whether the provider acted.
             status = ExecutionStatus.UNKNOWN
-        self.replay.record_outcome(plan, status.value, change_ids)
+        error_code = None
+        try:
+            self.replay.record_outcome(plan, status.value, change_ids)
+        except Exception:
+            # The side effect may already have happened: never surface this as a
+            # denial. The ledger row stays CLAIMED, which reconciles as UNKNOWN.
+            status = ExecutionStatus.UNKNOWN
+            error_code = "ledger_record_failed"
         return ExecutionReceipt(
             receipt_id=f"executor-{uuid4()}",
             adapter_id=plan.adapter_id,
@@ -70,5 +86,6 @@ class BoundedExecutor:
             status=status,
             started_at=started,
             external_change_ids=change_ids,
+            error_code=error_code,
             message="Provider readback is required before marking execution verified.",
         )

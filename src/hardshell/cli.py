@@ -33,6 +33,13 @@ events_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(events_app, name="events")
+
+executor_app = typer.Typer(
+    name="executor",
+    help="HCAP G2 executor daemon (dry-run by default; see docs/hcap-executor-daemon.md).",
+    no_args_is_help=True,
+)
+app.add_typer(executor_app, name="executor")
 console = Console()
 
 
@@ -534,6 +541,79 @@ def events_schema_command() -> None:
     from hardshell.events import json_schema
 
     typer.echo(json.dumps(json_schema(), indent=2, ensure_ascii=False))
+
+
+_EXECUTOR_CONFIG = Path("/etc/hardshell-executor/executor.json")
+_EXECUTOR_SOCKET = Path("/run/hardshell-executor/executor.sock")
+
+
+@executor_app.command(name="serve")
+def executor_serve_command(
+    config: Annotated[
+        Path, typer.Option("--config", "-c", help="Root-owned daemon config JSON")
+    ] = _EXECUTOR_CONFIG,
+) -> None:
+    """Run the executor daemon on its unix socket (foreground; systemd supervises it)."""
+    import os
+
+    from hardshell.executor.daemon import AuditUnavailable, build_daemon, load_config
+    from hardshell.executor.verify import ExecutorDenied
+
+    creds = os.environ.get("CREDENTIALS_DIRECTORY")
+    try:
+        cfg = load_config(config)
+        daemon = build_daemon(cfg, credentials_dir=Path(creds) if creds else None)
+    except (ExecutorDenied, AuditUnavailable, ValueError) as exc:
+        # Refuse to start rather than serve with a partial trust configuration.
+        typer.echo(f"executor refused to start: {exc}", err=True)
+        raise typer.Exit(78) from exc
+    mode = "APPLY ENABLED" if cfg.apply_enabled else "dry-run only"
+    typer.echo(f"hardshell executor listening on {cfg.socket_path} ({mode})", err=True)
+    asyncio.run(daemon.serve_forever())
+
+
+@executor_app.command(name="submit")
+def executor_submit_command(
+    plan: Annotated[Path, typer.Argument(help="SignedExecutorPlan JSON file")],
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Request apply (denied unless enabled)")
+    ] = False,
+    socket_path: Annotated[Path, typer.Option("--socket")] = _EXECUTOR_SOCKET,
+) -> None:
+    """Send one signed plan to the daemon (dry-run unless --apply). Exit 0 only on success."""
+    from hardshell.executor.daemon import IPC_SCHEMA, submit
+
+    signed = json.loads(plan.read_text(encoding="utf-8"))
+    envelope = {
+        "schema_version": IPC_SCHEMA,
+        "mode": "apply" if apply else "dry_run",
+        "request": signed,
+    }
+    try:
+        response = submit(socket_path, json.dumps(envelope).encode("utf-8"))
+    except OSError as exc:
+        typer.echo(json.dumps({"decision": "unreachable", "reason": str(exc)}))
+        raise typer.Exit(3) from exc
+    typer.echo(json.dumps(response, ensure_ascii=False, indent=2))
+    if response.get("decision") not in {"dry_run_ok", "accepted"}:
+        raise typer.Exit(4)
+
+
+@executor_app.command(name="audit-verify")
+def executor_audit_verify_command(
+    path: Annotated[Path, typer.Argument(help="Executor audit JSONL")] = Path(
+        "/var/log/hardshell-executor/audit.jsonl"
+    ),
+) -> None:
+    """Verify the executor audit hash chain (exit 5 on the first broken record)."""
+    from hardshell.executor.daemon import verify_audit_chain
+
+    try:
+        count = verify_audit_chain(path)
+    except (ValueError, OSError) as exc:
+        typer.echo(f"audit chain INVALID: {exc}", err=True)
+        raise typer.Exit(5) from exc
+    typer.echo(f"audit chain ok: {count} records")
 
 
 @app.command(name="watch")
