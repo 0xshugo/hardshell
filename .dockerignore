@@ -19,14 +19,17 @@ htmlcov
 .tox
 .nox
 
-# Not needed in runtime image (pip install . uses src/ + packaging metadata)
+.cache
+.uv-cache
+
+# Not needed in runtime image (uv sync uses src/ + pyproject.toml + uv.lock)
 tests
 docs
 examples
 bin
+operations
 
-# Lockfile / local tooling (Dockerfile uses pip, not uv)
-uv.lock
+# Local tooling (uv.lock is required: the image is built from it)
 .python-version
 
 # Secrets & local overrides

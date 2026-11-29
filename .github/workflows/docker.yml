@@ -40,3 +40,57 @@ jobs:
 
       - name: Smoke test (hardshell --help)
         run: docker run --rm --network none hardshell:ci --help
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      # イメージ内の依存バージョンが uv.lock と完全一致することを確認する
+      # (pip install . による版ずれの再発防止)。
+      - name: Check image versions match uv.lock
+        run: |
+          uv export --frozen --no-dev --no-hashes --no-header --no-annotate --no-emit-project > "$RUNNER_TEMP/lock.txt"
+          docker run --rm --network none --entrypoint python hardshell:ci -c \
+            'import importlib.metadata as m; [print(f"{d.name}=={d.version}") for d in m.distributions()]' \
+            > "$RUNNER_TEMP/image.txt"
+          python3 - "$RUNNER_TEMP/lock.txt" "$RUNNER_TEMP/image.txt" <<'EOF'
+          import re
+          import sys
+
+          KEY = ["pydantic", "typer", "pyyaml"]
+
+
+          def norm(name):
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+
+          def parse(path):
+              out = {}
+              for raw in open(path):
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  req, _, marker = line.partition(";")
+                  name, _, ver = req.strip().partition("==")
+                  out[norm(name)] = (ver.strip(), marker.strip())
+              return out
+
+
+          lock = parse(sys.argv[1])
+          image = {k: v[0] for k, v in parse(sys.argv[2]).items() if k != "hardshell"}
+          errors = []
+          for name, ver in sorted(image.items()):
+              if name not in lock:
+                  errors.append(f"{name}=={ver}: installed but not in uv.lock")
+              elif lock[name][0] != ver:
+                  errors.append(f"{name}: image {ver} != uv.lock {lock[name][0]}")
+          for name, (ver, marker) in sorted(lock.items()):
+              if not marker and name not in image:
+                  errors.append(f"{name}=={ver}: in uv.lock but not installed")
+          for name in KEY:
+              print(f"{name}: image {image.get(name)} / uv.lock {lock.get(name, (None,))[0]}")
+          if errors:
+              print("Version drift between image and uv.lock:")
+              print("\n".join(f"  {e}" for e in errors))
+              sys.exit(1)
+          print(f"OK: {len(image)} packages in the image match uv.lock")
+          EOF
