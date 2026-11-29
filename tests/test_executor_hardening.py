@@ -29,6 +29,7 @@ from hardshell.executor.hardening import (
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / "operations" / "install-hardshell-executor.sh"
 UNIT = "hardshell-executor.service"
+SOCKET_UNIT = "hardshell-executor.socket"
 BROKER_UID = 991
 
 ANALYZE_OK = """\
@@ -49,6 +50,16 @@ class FakeSystemd:
         self.analyze = ANALYZE_OK
         self.analyze_rc = 0
         self.props = {"User": EXEC_USER, "MainPID": str(pid), "InaccessiblePaths": ""}
+        self.socket_props = {
+            "LoadState": "loaded",
+            "ActiveState": "active",
+            "Listen": "",  # filled in by receipt_for with the configured path
+            "SocketUser": EXEC_USER,
+            "SocketGroup": CLIENT_GROUP,
+            "SocketMode": "0660",
+            "RemoveOnStop": "yes",
+            "Triggers": UNIT,
+        }
         self.calls: list[list[str]] = []
 
     def __call__(self, argv: Sequence[str]) -> tuple[int, str]:
@@ -57,6 +68,9 @@ class FakeSystemd:
         if argv[:2] == ["systemd-analyze", "security"]:
             return self.analyze_rc, self.analyze
         if argv[:4] == ["systemctl", "show", "--value", "-p"]:
+            if argv[5] == SOCKET_UNIT:
+                value = self.socket_props[argv[4]]
+                return (1, "") if value is None else (0, value + "\n")
             assert argv[5] == UNIT
             return 0, self.props[argv[4]] + "\n"
         raise AssertionError(f"unexpected command {argv}")
@@ -100,9 +114,12 @@ def identity(members: list[str] | None = None) -> Identity:
 
 def receipt_for(host, systemd: FakeSystemd, *, members=None, **config) -> dict:
     root, sock_path, proc = host
+    if not systemd.socket_props["Listen"]:
+        systemd.socket_props["Listen"] = f"{config.get('socket_path', sock_path)} (Stream)"
     return build_receipt(
         config_path=write_config(root, sock_path, **config),
         unit=UNIT,
+        socket_unit=SOCKET_UNIT,
         runner=systemd,
         identity=identity(members),
         trusted_uids=(os.getuid(),),
@@ -126,6 +143,7 @@ def test_receipt_passes_on_a_hardened_install(host, tmp_path):
     receipt = receipt_for(host, systemd)
     assert statuses(receipt) == {
         "systemd_analyze_security": "pass",
+        "socket_unit": "pass",
         "socket": "pass",
         "apply_disabled": "pass",
         "stop_paths": "pass",
@@ -187,6 +205,53 @@ def test_socket_mode_and_group_are_checked(host):
     os.chmod(sock_path, 0o660)
     receipt = receipt_for(host, FakeSystemd(pid=4242), socket_group=None)
     assert statuses(receipt)["socket"] == "fail"
+
+
+def test_socket_gid_must_be_the_client_group(host):
+    # The 2026-11-29 host failure: socket created by the daemon itself, so it kept
+    # the daemon's primary group (hardshell-exec) instead of hardshell-exec-clients.
+    root, sock_path, proc = host
+    receipt = build_receipt(
+        config_path=write_config(root, sock_path),
+        unit=UNIT,
+        socket_unit=SOCKET_UNIT,
+        runner=FakeSystemd(pid=4242),
+        identity=Identity(
+            uid_of={EXEC_USER: os.getuid(), "hardshell-broker": BROKER_UID}.__getitem__,
+            gid_of={CLIENT_GROUP: os.getgid() + 1}.__getitem__,
+            group_members=lambda _name: ["hardshell-broker"],
+        ),
+        trusted_uids=(os.getuid(),),
+        proc=proc,
+    )
+    check = next(c for c in receipt["checks"] if c["name"] == "socket")
+    assert check["status"] == "fail"
+    assert f"group gid {os.getgid()} != {CLIENT_GROUP}" in check["detail"]
+    assert receipt["result"] == "fail"
+
+
+@pytest.mark.parametrize(
+    ("prop", "value", "needle"),
+    [
+        ("ActiveState", "inactive", "ActiveState"),
+        ("LoadState", "not-found", "LoadState"),
+        ("SocketGroup", EXEC_USER, "SocketGroup"),
+        ("SocketUser", "root", "SocketUser"),
+        ("SocketMode", "0666", "SocketMode"),
+        ("RemoveOnStop", "no", "RemoveOnStop"),
+        ("Listen", "/run/other.sock (Stream)", "Listen"),
+        ("Triggers", "", "Triggers"),
+        ("SocketGroup", None, "systemctl show failed"),
+    ],
+)
+def test_socket_unit_is_checked(host, prop, value, needle):
+    systemd = FakeSystemd(pid=4242)
+    systemd.socket_props[prop] = value
+    receipt = receipt_for(host, systemd)
+    check = next(c for c in receipt["checks"] if c["name"] == "socket_unit")
+    assert check["status"] == "fail", check
+    assert needle in check["detail"]
+    assert receipt["result"] == "fail"
 
 
 def test_missing_socket_fails(host):
@@ -270,6 +335,8 @@ def test_install_verify_dry_run_prints_the_checks():
     assert "==> verify: read-only hardening checks" in out
     assert "[dry-run] /opt/hardshell-executor/venv/bin/hardshell executor hardening-receipt" in out
     assert "--receipt /tmp/r.json" in out
+    assert "--socket-unit hardshell-executor.socket" in out
+    assert "==> verify: hardshell-executor.socket active" in out
     bad = subprocess.run(
         ["bash", str(INSTALL), "--verify", "--dry-run", "--threshold", "x"],
         env={"PATH": os.environ["PATH"]},

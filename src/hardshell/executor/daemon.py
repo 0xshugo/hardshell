@@ -30,9 +30,10 @@ import signal
 import socket
 import stat
 import struct
+import sys
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -78,7 +79,8 @@ class ExecutorDaemonConfig(BaseModel):
 
     schema_version: Literal["hardshell.executor-daemon/v1"] = CONFIG_SCHEMA
     socket_path: Path = Path("/run/hardshell-executor/executor.sock")
-    # Group that may connect (socket mode 0660). The daemon must be a member.
+    # Group that may connect (socket mode 0660). Under systemd the .socket unit sets it
+    # (SocketGroup=) and the daemon only verifies it; the self-created dev path chgrps.
     socket_group: str | None = None
     policy_path: Path = Path("/etc/hardshell-executor/policy.json")
     # Optional pin of the policy file bytes; a mismatch refuses startup.
@@ -157,6 +159,69 @@ def resolve_peer_users(
         if uid > 0:
             uids.add(uid)
     return frozenset(uids)
+
+
+# ------------------------------------------------------- socket activation
+SD_LISTEN_FDS_START = 3
+SOCKET_MODE = 0o660
+
+
+def inherited_listen_fds(
+    environ: MutableMapping[str, str] | None = None, *, pid: int | None = None
+) -> list[int]:
+    """``sd_listen_fds(3)`` without libsystemd: fds passed by systemd socket activation.
+
+    Returns ``[]`` only when no ``LISTEN_PID``/``LISTEN_FDS`` is set at all. Malformed
+    or foreign values are refused instead of ignored, so a broken activation never
+    silently falls back to a self-created socket. The variables are removed from the
+    environment either way.
+    """
+    env = os.environ if environ is None else environ
+    raw_pid = env.pop("LISTEN_PID", None)
+    raw_fds = env.pop("LISTEN_FDS", None)
+    env.pop("LISTEN_FDNAMES", None)
+    if raw_pid is None and raw_fds is None:
+        return []
+    if not (raw_pid and raw_pid.isdigit() and raw_fds and raw_fds.isdigit()):
+        raise ExecutorDenied("malformed LISTEN_PID/LISTEN_FDS from socket activation")
+    if int(raw_pid) != (os.getpid() if pid is None else pid):
+        raise ExecutorDenied("LISTEN_PID does not name this process")
+    return list(range(SD_LISTEN_FDS_START, SD_LISTEN_FDS_START + int(raw_fds)))
+
+
+def adopt_listen_socket(fds: Sequence[int], path: Path) -> socket.socket:
+    """Wrap the single inherited fd after checking it is our listening unix socket."""
+    if len(fds) != 1:
+        raise ExecutorDenied(f"expected exactly one inherited socket, got {len(fds)}")
+    fd = fds[0]
+    try:
+        info = os.fstat(fd)
+    except OSError as exc:
+        raise ExecutorDenied("inherited socket fd is not open") from exc
+    if not stat.S_ISSOCK(info.st_mode):
+        raise ExecutorDenied("inherited fd is not a socket")
+    sock = socket.socket(fileno=fd)
+    try:
+        os.set_inheritable(fd, False)
+        if sock.family != socket.AF_UNIX or sock.type != socket.SOCK_STREAM:
+            raise ExecutorDenied("inherited socket is not a unix stream socket")
+        accept_option = getattr(socket, "SO_ACCEPTCONN", None)
+        if accept_option is not None and not sock.getsockopt(socket.SOL_SOCKET, accept_option):
+            raise ExecutorDenied("inherited socket is not listening")
+        bound = sock.getsockname()
+        if bound != str(path):
+            raise ExecutorDenied(f"inherited socket is bound to {bound!r}, not {str(path)!r}")
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+# asyncio >= 3.13 unlinks a unix socket path on close; the path belongs to systemd
+# (RemoveOnStop=yes) or to the next start, never to a closing server.
+_NO_SOCKET_CLEANUP: dict[str, Any] = (
+    {"cleanup_socket": False} if sys.version_info >= (3, 13) else {}
+)
 
 
 class ExecutorRequest(BaseModel):
@@ -748,13 +813,90 @@ class ExecutorDaemon:
             with contextlib.suppress(ConnectionError, OSError):
                 await writer.wait_closed()
 
-    async def start(self) -> asyncio.Server:
+    def _socket_gid(self) -> int:
+        if not self.config.socket_group:
+            return os.getegid()
+        import grp
+
+        try:
+            return grp.getgrnam(self.config.socket_group).gr_gid
+        except KeyError as exc:
+            raise ExecutorDenied(
+                f"socket_group {self.config.socket_group!r} does not exist"
+            ) from exc
+
+    def verify_socket_file(self, path: Path) -> None:
+        """Refuse to serve unless the socket path is ours: owner, client group, 0660.
+
+        Runs for both the systemd-provided and the self-created socket, so a chown
+        that silently did not happen can never leave the daemon serving.
+        """
+        want_gid = self._socket_gid()
+        try:
+            info = os.lstat(path)
+        except OSError as exc:
+            raise ExecutorDenied(f"socket path {path} is not inspectable") from exc
+        problems = []
+        if not stat.S_ISSOCK(info.st_mode):
+            problems.append("not a socket")
+        if info.st_uid != os.geteuid():
+            problems.append(f"owner uid {info.st_uid} != {os.geteuid()}")
+        if info.st_gid != want_gid:
+            problems.append(f"group gid {info.st_gid} != {want_gid}")
+        if stat.S_IMODE(info.st_mode) != SOCKET_MODE:
+            problems.append(f"mode {stat.S_IMODE(info.st_mode):04o} != {SOCKET_MODE:04o}")
+        if problems:
+            raise ExecutorDenied(f"socket {path} refused: " + "; ".join(problems))
+
+    async def start(self, listen_fds: Sequence[int] = ()) -> asyncio.Server:
+        """Listen on the systemd-provided socket (``listen_fds``) or, for dev, create one.
+
+        Raises ExecutorDenied (CLI exit 78) on any doubt; never serves a socket whose
+        owner, group or mode is not the configured one.
+        """
         path = self.config.socket_path
         parent = path.parent
         if not parent.is_dir() or parent.is_symlink():
             raise ExecutorDenied("socket directory must already exist")
         if parent.stat().st_mode & 0o002:
             raise ExecutorDenied("socket directory is world-writable")
+        if listen_fds:
+            server = await self._start_inherited(listen_fds, path)
+            origin = "systemd"
+        else:
+            server = await self._start_self_created(path)
+            origin = "self"
+        try:
+            self.audit.append(
+                "daemon.start",
+                apply_enabled=self.config.apply_enabled,
+                socket=str(path),
+                socket_origin=origin,
+                stop_files=[str(p) for p in self.config.stop_files],
+                allowed_peer_users=list(self.config.allowed_peer_users),
+                allowed_peer_uids=sorted(self.allowed_peer_uids),
+                allowed_peer_gids=sorted(self.config.allowed_peer_gids),
+            )
+        except BaseException:
+            server.close()
+            raise
+        self._server = server
+        return server
+
+    async def _start_inherited(self, listen_fds: Sequence[int], path: Path) -> asyncio.Server:
+        sock = adopt_listen_socket(listen_fds, path)
+        try:
+            self.verify_socket_file(path)
+            return await asyncio.start_unix_server(
+                self._on_connection, sock=sock, **_NO_SOCKET_CLEANUP
+            )
+        except BaseException:
+            sock.close()
+            raise
+
+    async def _start_self_created(self, path: Path) -> asyncio.Server:
+        """Non-systemd/dev path. Under the shipped unit chown is denied by seccomp."""
+        want_gid = self._socket_gid()
         try:
             info = os.lstat(path)
         except FileNotFoundError:
@@ -769,28 +911,22 @@ class ExecutorDaemon:
         finally:
             os.umask(old_umask)
         try:
-            if self.config.socket_group:
-                import grp
-
-                os.chown(path, -1, grp.getgrnam(self.config.socket_group).gr_gid)
-            os.chmod(path, 0o660)
-        except (KeyError, OSError) as exc:
+            try:
+                if want_gid != os.lstat(path).st_gid:
+                    os.chown(path, -1, want_gid)
+                os.chmod(path, SOCKET_MODE)
+            except OSError as exc:
+                raise ExecutorDenied(f"cannot set socket ownership: {exc.strerror}") from exc
+            self.verify_socket_file(path)
+        except BaseException:
             server.close()
-            raise ExecutorDenied("cannot set socket ownership") from exc
-        self._server = server
-        self.audit.append(
-            "daemon.start",
-            apply_enabled=self.config.apply_enabled,
-            socket=str(path),
-            stop_files=[str(p) for p in self.config.stop_files],
-            allowed_peer_users=list(self.config.allowed_peer_users),
-            allowed_peer_uids=sorted(self.allowed_peer_uids),
-            allowed_peer_gids=sorted(self.config.allowed_peer_gids),
-        )
+            with contextlib.suppress(OSError):
+                path.unlink()
+            raise
         return server
 
-    async def serve_forever(self) -> None:
-        server = await self.start()
+    async def serve_forever(self, listen_fds: Sequence[int] = ()) -> None:
+        server = await self.start(listen_fds)
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):

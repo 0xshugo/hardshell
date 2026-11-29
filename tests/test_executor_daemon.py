@@ -39,7 +39,9 @@ from hardshell.executor.daemon import (
     ExecutorDaemonConfig,
     KillSwitch,
     PeerCredentials,
+    adopt_listen_socket,
     build_daemon,
+    inherited_listen_fds,
     read_trusted_file,
     resolve_peer_users,
     submit,
@@ -49,6 +51,7 @@ from tests.test_executor_security import bundle, keys, signed_request  # noqa: F
 
 ROOT = Path(__file__).resolve().parents[1]
 UNIT = ROOT / "operations" / "systemd" / "hardshell-executor.service"
+SOCKET_UNIT = ROOT / "operations" / "systemd" / "hardshell-executor.socket"
 SYSUSERS = ROOT / "operations" / "systemd" / "hardshell-executor.sysusers"
 TMPFILES = ROOT / "operations" / "systemd" / "hardshell-executor.tmpfiles"
 EXAMPLE = ROOT / "operations" / "systemd" / "hardshell-executor.example.json"
@@ -385,6 +388,168 @@ async def test_start_refuses_to_replace_non_socket(state, bundle):  # noqa: F811
     h = Harness(state, policy, plan.evidence_digest)
     h.config.socket_path.write_text("not a socket")
     with pytest.raises(ExecutorDenied, match="non-socket"):
+        await h.daemon.start()
+
+
+# --------------------------------------------------------- socket activation
+
+
+def _listening(path: Path, mode: int = 0o660):
+    import socket as socket_mod
+
+    sock = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+    sock.bind(str(path))
+    os.chmod(path, mode)
+    sock.listen(8)
+    return sock
+
+
+def _other_group() -> str | None:
+    """A group the test process is not running as (for wrong-group cases)."""
+    import grp
+
+    for entry in grp.getgrall():
+        if entry.gr_gid != os.getegid():
+            return entry.gr_name
+    return None
+
+
+def test_listen_fds_parsing():
+    assert inherited_listen_fds({}) == []
+    env = {"LISTEN_PID": "123", "LISTEN_FDS": "1", "LISTEN_FDNAMES": "executor.sock"}
+    assert inherited_listen_fds(env, pid=123) == [3]
+    assert env == {}  # consumed, never inherited further
+    with pytest.raises(ExecutorDenied, match="LISTEN_PID"):
+        inherited_listen_fds({"LISTEN_PID": "999", "LISTEN_FDS": "1"}, pid=123)
+    for bad in ({"LISTEN_FDS": "1"}, {"LISTEN_PID": "123"}, {"LISTEN_PID": "x", "LISTEN_FDS": "1"}):
+        with pytest.raises(ExecutorDenied, match="malformed"):
+            inherited_listen_fds(dict(bad), pid=123)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="unix sockets")
+async def test_inherited_socket_is_served(state, bundle, tmp_path, short_dir):  # noqa: F811
+    keys_, plan, policy = bundle
+    path = short_dir / "act.sock"
+    listener = _listening(path)
+    h = Harness(state, policy, plan.evidence_digest, socket_path=path)
+    server = await h.daemon.start(listen_fds=[os.dup(listener.fileno())])
+    try:
+        payload = envelope(signed_request(keys_, plan, tmp_path))
+        response = await asyncio.to_thread(submit, path, payload, timeout=10)
+        assert response["decision"] == DRY_RUN_OK
+        start = json.loads(h.config.audit_log_path.read_text().splitlines()[0])
+        assert start["socket_origin"] == "systemd"
+    finally:
+        server.close()
+        await server.wait_closed()
+        listener.close()
+    # The daemon never removes systemd's socket path (RemoveOnStop is systemd's job).
+    assert path.exists()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="unix sockets")
+async def test_inherited_socket_with_wrong_group_is_refused(state, bundle, short_dir):  # noqa: F811
+    group = _other_group()
+    if group is None:
+        pytest.skip("no second group on this host")
+    _, plan, policy = bundle
+    path = short_dir / "grp.sock"
+    listener = _listening(path)
+    h = Harness(state, policy, plan.evidence_digest, socket_path=path, socket_group=group)
+    try:
+        with pytest.raises(ExecutorDenied, match="group gid"):
+            await h.daemon.start(listen_fds=[os.dup(listener.fileno())])
+    finally:
+        listener.close()
+    assert not h.config.audit_log_path.exists()  # never reached daemon.start
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="unix sockets")
+async def test_inherited_socket_with_wrong_mode_is_refused(state, bundle, short_dir):  # noqa: F811
+    _, plan, policy = bundle
+    path = short_dir / "mode.sock"
+    listener = _listening(path, mode=0o666)
+    h = Harness(state, policy, plan.evidence_digest, socket_path=path)
+    try:
+        with pytest.raises(ExecutorDenied, match="mode 0666"):
+            await h.daemon.start(listen_fds=[os.dup(listener.fileno())])
+    finally:
+        listener.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="unix sockets")
+def test_adopt_rejects_wrong_fds(short_dir, tmp_path):
+    import socket as socket_mod
+
+    path = short_dir / "a.sock"
+    listener = _listening(path)
+    try:
+        with pytest.raises(ExecutorDenied, match="exactly one"):
+            adopt_listen_socket([], path)
+        with pytest.raises(ExecutorDenied, match="exactly one"):
+            adopt_listen_socket([listener.fileno(), listener.fileno()], path)
+        with pytest.raises(ExecutorDenied, match="bound to"):
+            adopt_listen_socket([os.dup(listener.fileno())], short_dir / "other.sock")
+        regular = tmp_path / "file"
+        regular.write_text("x")
+        fd = os.open(regular, os.O_RDONLY)
+        try:
+            with pytest.raises(ExecutorDenied, match="not a socket"):
+                adopt_listen_socket([fd], path)
+        finally:
+            os.close(fd)
+        idle = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        idle.bind(str(short_dir / "idle.sock"))
+        with pytest.raises(ExecutorDenied, match="not listening"):
+            adopt_listen_socket([os.dup(idle.fileno())], short_dir / "idle.sock")
+        idle.close()
+    finally:
+        listener.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="unix sockets")
+async def test_self_created_socket_refuses_when_chown_is_denied(
+    state,
+    bundle,  # noqa: F811
+    short_dir,
+    monkeypatch,
+):
+    # What the shipped unit's seccomp filter (~@privileged => @chown) does to chown.
+    group = _other_group()
+    if group is None:
+        pytest.skip("no second group on this host")
+    _, plan, policy = bundle
+    path = short_dir / "self.sock"
+    h = Harness(state, policy, plan.evidence_digest, socket_path=path, socket_group=group)
+
+    def denied(*_args, **_kwargs):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "chown", denied)
+    with pytest.raises(ExecutorDenied, match="cannot set socket ownership"):
+        await h.daemon.start()
+    assert not path.exists()  # no stale socket left for the next start to reuse
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="unix sockets")
+async def test_self_created_socket_has_no_silent_fallback(state, bundle, short_dir, monkeypatch):  # noqa: F811
+    # Even if chown "succeeds" without effect, the post-check refuses to serve.
+    group = _other_group()
+    if group is None:
+        pytest.skip("no second group on this host")
+    _, plan, policy = bundle
+    path = short_dir / "noop.sock"
+    h = Harness(state, policy, plan.evidence_digest, socket_path=path, socket_group=group)
+    monkeypatch.setattr(os, "chown", lambda *_a, **_k: None)
+    with pytest.raises(ExecutorDenied, match="group gid"):
+        await h.daemon.start()
+    assert not path.exists()
+
+
+async def test_unknown_socket_group_is_refused(state, bundle):  # noqa: F811
+    _, plan, policy = bundle
+    h = Harness(state, policy, plan.evidence_digest, socket_group="no-such-group-hx")
+    with pytest.raises(ExecutorDenied, match="does not exist"):
         await h.daemon.start()
 
 
@@ -859,6 +1024,27 @@ def test_unit_is_sandboxed():
     assert "/home/" not in d["ExecStart"][0]
     # Secrets only via LoadCredential in a drop-in, never active in the base unit.
     assert "LoadCredential" not in d
+    # Socket activation: the daemon is chown-less (~@privileged includes @chown), so
+    # the .socket unit owns the socket and its directory; no group membership needed.
+    assert d["Requires"] == ["hardshell-executor.socket"]
+    assert "hardshell-executor.socket" in d["After"]
+    assert "--require-socket-activation" in d["ExecStart"][0]
+    assert "SupplementaryGroups" not in d
+    assert "RuntimeDirectory" not in d
+    assert d["StartLimitBurst"] == ["3"]
+
+
+def test_socket_unit_sets_owner_group_mode():
+    d = _directives(SOCKET_UNIT.read_text())
+    assert d["ListenStream"] == ["/run/hardshell-executor/executor.sock"]
+    assert d["SocketUser"] == ["hardshell-exec"]
+    assert d["SocketGroup"] == ["hardshell-exec-clients"]
+    assert d["SocketMode"] == ["0660"]
+    assert d["DirectoryMode"] == ["0755"]
+    assert d["RemoveOnStop"] == ["yes"]
+    assert d["Accept"] == ["no"]
+    assert d["Service"] == ["hardshell-executor.service"]
+    assert d["WantedBy"] == ["sockets.target"]
 
 
 def test_sysusers_and_tmpfiles():
@@ -890,6 +1076,16 @@ def test_install_dry_run_changes_nothing_and_never_starts():
     assert "[dry-run] systemd-sysusers /etc/sysusers.d/hardshell-executor.conf" in out
     assert "[dry-run] chattr +a /var/log/hardshell-executor/audit.jsonl" in out
     assert "[dry-run] systemctl daemon-reload" in out
+    socket_line = (
+        f"[dry-run] install -m 0644 -o root -g root {SOCKET_UNIT} "
+        "/etc/systemd/system/hardshell-executor.socket"
+    )
+    service_line = (
+        f"[dry-run] install -m 0644 -o root -g root {UNIT} "
+        "/etc/systemd/system/hardshell-executor.service"
+    )
+    assert socket_line in out and service_line in out
+    assert out.index(socket_line) < out.index(service_line)
     for n in range(7):
         assert f"==> {n}." in out  # every step is announced
     assert "==> 3. venv: skipped" in out
@@ -970,3 +1166,56 @@ def test_cli_serve_refuses_untrusted_config(tmp_path):
     config.write_text("{}")  # owned by the test user, not root
     result = CliRunner().invoke(app, ["executor", "serve", "--config", str(config)])
     assert result.exit_code == 78
+
+
+def test_cli_serve_requires_socket_activation(monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+
+    from hardshell.cli import app
+
+    for name in ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"):
+        monkeypatch.delenv(name, raising=False)
+    result = CliRunner().invoke(
+        app,
+        ["executor", "serve", "--require-socket-activation", "--config", str(tmp_path / "x")],
+    )
+    assert result.exit_code == 78
+    assert "socket activation required" in result.output
+
+    monkeypatch.setenv("LISTEN_PID", "1")
+    monkeypatch.setenv("LISTEN_FDS", "1")
+    foreign = CliRunner().invoke(app, ["executor", "serve", "--config", str(tmp_path / "x")])
+    assert foreign.exit_code == 78
+    assert "LISTEN_PID" in foreign.output
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="unix sockets")
+def test_cli_serve_wrong_socket_group_exits_78(state, bundle, short_dir, monkeypatch):  # noqa: F811
+    # Regression for the 2026-11-29 host run: a socket with the wrong group must be a
+    # 78 (RestartPreventExitStatus) and never a crash that Restart=on-failure retries.
+    from typer.testing import CliRunner
+
+    import hardshell.executor.daemon as daemon_mod
+    from hardshell.cli import app
+
+    group = _other_group()
+    if group is None:
+        pytest.skip("no second group on this host")
+    _, plan, policy = bundle
+    path = short_dir / "cli.sock"
+    listener = _listening(path)
+    h = Harness(state, policy, plan.evidence_digest, socket_path=path, socket_group=group)
+    fd = os.dup(listener.fileno())
+    monkeypatch.setattr(daemon_mod, "inherited_listen_fds", lambda: [fd])
+    monkeypatch.setattr(daemon_mod, "load_config", lambda _path: h.config)
+    monkeypatch.setattr(daemon_mod, "build_daemon", lambda _cfg, **_kw: h.daemon)
+    try:
+        result = CliRunner().invoke(
+            app,
+            ["executor", "serve", "--require-socket-activation", "--config", str(path)],
+        )
+    finally:
+        listener.close()
+    assert result.exit_code == 78, result.output
+    assert "group gid" in result.output
+    assert not isinstance(result.exception, ExecutorDenied)
