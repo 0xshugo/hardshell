@@ -27,8 +27,11 @@ def render_markdown(result: ScanResult) -> str:
     lines.append("")
 
     if not result.findings:
-        lines.append("No findings in completed scans." if result.status == "complete"
-                     else "Evidence incomplete; zero findings does not establish safety.")
+        lines.append(
+            "No findings in completed scans."
+            if result.status == "complete"
+            else "Evidence incomplete; zero findings does not establish safety."
+        )
         return "\n".join(lines)
 
     lines.append("## Findings")

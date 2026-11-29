@@ -11,9 +11,9 @@ from hardshell.models import Severity
 
 
 class RemediationTier(StrEnum):
-    AUTO = "auto"      # Execute immediately, notify after
+    AUTO = "auto"  # Execute immediately, notify after
     PROPOSE = "propose"  # Notify + execute after maintenance window
-    ALERT = "alert"    # Notify only, human decision required
+    ALERT = "alert"  # Notify only, human decision required
 
 
 class RemediationAction(BaseModel):

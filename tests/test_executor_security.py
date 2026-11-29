@@ -38,18 +38,24 @@ def keys(tmp_path: Path) -> dict[str, tuple[str, Path]]:
         public = tmp_path / f"{role}.pub.pem"
         subprocess.run(
             ["openssl", "genpkey", "-algorithm", "Ed25519", "-out", str(private)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         subprocess.run(
             ["openssl", "pkey", "-in", str(private), "-pubout", "-out", str(public)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         found[role] = (public.read_text(), private)
     return found
 
 
 def signed_request(
-    keys: dict[str, tuple[str, Path]], plan: AuthorizedPlan, tmp_path: Path,
+    keys: dict[str, tuple[str, Path]],
+    plan: AuthorizedPlan,
+    tmp_path: Path,
 ) -> SignedExecutorPlan:
     signatures = {}
     for role in (KeyPurpose.PLAN, KeyPurpose.APPROVAL):
@@ -58,10 +64,20 @@ def signed_request(
         msg.write_bytes(signed_bytes(plan, role))
         subprocess.run(
             [
-                "openssl", "pkeyutl", "-sign", "-inkey", str(keys[role.value][1]),
-                "-rawin", "-in", str(msg), "-out", str(sig),
+                "openssl",
+                "pkeyutl",
+                "-sign",
+                "-inkey",
+                str(keys[role.value][1]),
+                "-rawin",
+                "-in",
+                str(msg),
+                "-out",
+                str(sig),
             ],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         signatures[role.value] = Signature(
             key_id=f"{role.value}-key",
@@ -80,11 +96,18 @@ def bundle(keys):
     policy_digest = "b" * 64
     observed = "a" * 64
     plan = AuthorizedPlan(
-        tenant_id="tenant-a", environment="prod", executor_id="coolify-node-1",
-        plan_id=uuid4(), nonce=uuid4(), adapter_id="coolify",
-        resource_kind="application", resource_id="postiz-only",
-        operation="coolify.deploy", parameters={"resource_type": "application"},
-        policy_digest=policy_digest, evidence_digest=observed,
+        tenant_id="tenant-a",
+        environment="prod",
+        executor_id="coolify-node-1",
+        plan_id=uuid4(),
+        nonce=uuid4(),
+        adapter_id="coolify",
+        resource_kind="application",
+        resource_id="postiz-only",
+        operation="coolify.deploy",
+        parameters={"resource_type": "application"},
+        policy_digest=policy_digest,
+        evidence_digest=observed,
         approval_id="approval-123",
         issued_at=now - timedelta(seconds=5),
         expires_at=now + timedelta(seconds=100),
@@ -92,17 +115,22 @@ def bundle(keys):
     trust = {}
     for role in (KeyPurpose.PLAN, KeyPurpose.APPROVAL):
         trust[f"{role.value}-key"] = TrustedPublicKey(
-            key_id=f"{role.value}-key", purpose=role,
+            key_id=f"{role.value}-key",
+            purpose=role,
             public_key_pem=keys[role.value][0],
             valid_from=now - timedelta(days=1),
             valid_until=now + timedelta(days=1),
         )
     policy = ExecutorLocalPolicy(
-        tenant_id="tenant-a", environment="prod", executor_id="coolify-node-1",
-        policy_digest=policy_digest, trusted_keys=trust,
+        tenant_id="tenant-a",
+        environment="prod",
+        executor_id="coolify-node-1",
+        policy_digest=policy_digest,
+        trusted_keys=trust,
         allowed_operations={
             "coolify.deploy": OperationScope(
-                adapter_id="coolify", resource_kind="application",
+                adapter_id="coolify",
+                resource_kind="application",
                 resource_ids=frozenset({"postiz-only"}),
                 permitted_parameters={"resource_type": frozenset({"application"})},
             ),
@@ -113,21 +141,27 @@ def bundle(keys):
 
 def test_valid_dual_signatures(bundle, tmp_path):
     keys, plan, policy = bundle
-    assert ExecutorVerifier(policy).authorize(
-        signed_request(keys, plan, tmp_path), plan.evidence_digest
-    ) == plan
+    assert (
+        ExecutorVerifier(policy).authorize(
+            signed_request(keys, plan, tmp_path), plan.evidence_digest
+        )
+        == plan
+    )
 
 
-@pytest.mark.parametrize("change", [
-    {"executor_id": "another-node"},
-    {"tenant_id": "attacker"},
-    {"environment": "dev"},
-    {"resource_id": "not-postiz"},
-    {"operation": "coolify.delete"},
-    {"parameters": {"resource_type": "service"}},
-    {"parameters": {"resource_type": "application", "shell": "rm -rf /"}},
-    {"policy_digest": "0" * 64},
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"executor_id": "another-node"},
+        {"tenant_id": "attacker"},
+        {"environment": "dev"},
+        {"resource_id": "not-postiz"},
+        {"operation": "coolify.delete"},
+        {"parameters": {"resource_type": "service"}},
+        {"parameters": {"resource_type": "application", "shell": "rm -rf /"}},
+        {"policy_digest": "0" * 64},
+    ],
+)
 def test_rejects_wrong_target_or_scope_even_if_signed(bundle, tmp_path, change):
     keys, plan, policy = bundle
     altered = plan.model_copy(update=change)
@@ -157,10 +191,12 @@ def test_rejects_stale_evidence_expiry_and_future(bundle, tmp_path):
     with pytest.raises(ExecutorDenied, match="expired"):
         verifier.authorize(signed_request(keys, expired, tmp_path), expired.evidence_digest)
 
-    future = plan.model_copy(update={
-        "issued_at": datetime.now(UTC) + timedelta(hours=1),
-        "expires_at": datetime.now(UTC) + timedelta(hours=1, minutes=2),
-    })
+    future = plan.model_copy(
+        update={
+            "issued_at": datetime.now(UTC) + timedelta(hours=1),
+            "expires_at": datetime.now(UTC) + timedelta(hours=1, minutes=2),
+        }
+    )
     with pytest.raises(ExecutorDenied, match="future"):
         verifier.authorize(signed_request(keys, future, tmp_path), future.evidence_digest)
 
@@ -175,9 +211,7 @@ def test_revocation_and_approval_key_separation(bundle, tmp_path):
             signed_request(keys, plan, tmp_path), plan.evidence_digest
         )
     signed = signed_request(keys, plan, tmp_path)
-    duplicate_key = signed.model_copy(update={
-        "approval_signature": signed.plan_signature
-    })
+    duplicate_key = signed.model_copy(update={"approval_signature": signed.plan_signature})
     with pytest.raises(ExecutorDenied):
         ExecutorVerifier(policy).authorize(duplicate_key, plan.evidence_digest)
 
@@ -209,8 +243,10 @@ async def test_bounded_executor_and_timeout_are_not_retried(tmp_path, bundle):
         return ["deployment-1"]
 
     executor = BoundedExecutor(
-        ExecutorVerifier(policy), PersistentReplayStore(private / "ledger.db"),
-        observe, {"coolify.deploy": deploy},
+        ExecutorVerifier(policy),
+        PersistentReplayStore(private / "ledger.db"),
+        observe,
+        {"coolify.deploy": deploy},
     )
     signed = signed_request(keys, plan, tmp_path)
     receipt = await executor.execute(signed)
@@ -255,29 +291,37 @@ def test_extra_fields_denied(bundle):
     with pytest.raises(ValidationError):
         AuthorizedPlan.model_validate(value)
 
-@pytest.mark.parametrize("url", [
-    "http://example.com/api/v1",
-    "http://10.0.0.8:8300/api/v1",
-    "http://coolify.internal/api/v1",
-    "http://8.8.8.8/api/v1",
-    "http://100.94.245.115:8300/api/v1?token=leak",
-    "https://user:password@coolify.example/api/v1",
-])
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.com/api/v1",
+        "http://10.0.0.8:8300/api/v1",
+        "http://coolify.internal/api/v1",
+        "http://8.8.8.8/api/v1",
+        "http://100.94.245.115:8300/api/v1?token=leak",
+        "https://user:password@coolify.example/api/v1",
+    ],
+)
 def test_coolify_rejects_untrusted_plaintext_or_embedded_credentials(url):
     with pytest.raises(ValueError):
         CoolifyWriteHandler(url, "test-token", allow_private_http=True)
 
 
-@pytest.mark.parametrize("url", [
-    "http://127.0.0.1:8300/api/v1",
-    "http://100.94.245.115:8300/api/v1",
-])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8300/api/v1",
+        "http://100.94.245.115:8300/api/v1",
+    ],
+)
 def test_coolify_private_transport_requires_explicit_opt_in(url):
     with pytest.raises(ValueError):
         CoolifyWriteHandler(url, "test-token")
     # Local policy must STILL prove that a tailnet endpoint is actually owned.
     handler = CoolifyWriteHandler(url, "test-token", allow_private_http=True)
     assert handler.base_url == url
+
 
 @pytest.mark.asyncio
 async def test_coolify_rejects_path_injection_shape(bundle):

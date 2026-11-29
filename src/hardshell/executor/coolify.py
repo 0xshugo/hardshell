@@ -73,9 +73,7 @@ class CoolifyWriteHandler:
             )
         else:
             async with httpx.AsyncClient(timeout=20.0) as client:
-                response = await client.post(
-                    self.base_url + path, params=params, headers=headers
-                )
+                response = await client.post(self.base_url + path, params=params, headers=headers)
         response.raise_for_status()
         payload = response.json() if response.content else {}
         if not isinstance(payload, dict):

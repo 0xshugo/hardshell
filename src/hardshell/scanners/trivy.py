@@ -83,7 +83,7 @@ def _redact_secret_fields(text: str) -> str:
         if start == len(text):
             continue
         replacement = "<REDACTED>"
-        if text[start] in '\"[{':
+        if text[start] in '"[{':
             try:
                 _, end = _JSON_DECODER.raw_decode(text, start)
                 replacement = '"<REDACTED>"'
@@ -128,8 +128,13 @@ def cache_args(cache_dir: str | None) -> list[str]:
     return ["--cache-dir", cache_dir] if cache_dir else []
 
 
-def failure_evidence(failure: str, returncode: int | None, stdout: bytes, stderr: bytes,
-                     tail_limit: int = STDERR_TAIL_BYTES) -> dict[str, object]:
+def failure_evidence(
+    failure: str,
+    returncode: int | None,
+    stdout: bytes,
+    stderr: bytes,
+    tail_limit: int = STDERR_TAIL_BYTES,
+) -> dict[str, object]:
     return {
         "failure": failure,
         "returncode": returncode,

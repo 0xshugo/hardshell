@@ -68,9 +68,7 @@ def _short(image_id: str) -> str:
     return image_id.removeprefix("sha256:")[:12]
 
 
-def build_inventory(
-    container_lines: str, image_lines: str
-) -> list[RunningImage]:
+def build_inventory(container_lines: str, image_lines: str) -> list[RunningImage]:
     """Join container → image-ID lines with image-ID → refs lines, de-duplicated by ID.
 
     ``container_lines``: ``<image id>\\t<container name>\\t<config image>`` per line
@@ -102,8 +100,10 @@ def build_inventory(
             digests = json.loads(parts[2]) or []
         except json.JSONDecodeError:
             continue
-        refs[parts[0]] = ([t for t in tags if isinstance(t, str)],
-                          [d for d in digests if isinstance(d, str)])
+        refs[parts[0]] = (
+            [t for t in tags if isinstance(t, str)],
+            [d for d in digests if isinstance(d, str)],
+        )
 
     for image_id, img in images.items():
         tags, digests = refs.get(image_id, ([], []))
@@ -249,9 +249,7 @@ class TrivyImageScanner:
                     note(img, "timeout", {"seconds": elapsed})
                     return
                 if rc != 0:
-                    ev = failure_evidence(
-                        "scanner_nonzero", rc, out, err, IMAGE_STDERR_TAIL_BYTES
-                    )
+                    ev = failure_evidence("scanner_nonzero", rc, out, err, IMAGE_STDERR_TAIL_BYTES)
                     note(img, "scanner_nonzero", {**ev, "seconds": elapsed})
                     return
                 try:

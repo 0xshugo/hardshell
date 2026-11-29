@@ -308,7 +308,7 @@ def nginx_advisories(raw: str) -> list[dict]:
         if not floors or not ranges:
             continue
         sev = NGINX_SEVERITY.search(block) or NGINX_SEVERITY.search(text)
-        severity = (sev.group(1).lower() if sev else "medium")
+        severity = sev.group(1).lower() if sev else "medium"
         title = text.strip().split("\n", 1)[0].strip()[:200]
         refs = ["https://nginx.org/en/security_advisories.html"]
         for match in re.findall(r'href="(https://(?:www\.cve\.org|my\.f5\.com)[^"]+)"', block):

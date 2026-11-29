@@ -35,7 +35,7 @@ def test_json_secret_fields_are_redacted(key, value):
         'FATAL response: {"password":"short"} permission denied',
         'FATAL response: {"credentials":{"value":"short"}} permission denied',
         '{"tokens":["short","other"]}',
-        '{"password":"escaped\\\"short"}',
+        '{"password":"escaped\\"short"}',
         "{'password': 'escaped\\'short'}",
         '{"password":"short',
         '{"credentials":{"value":"short"\nshort',

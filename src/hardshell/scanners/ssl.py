@@ -14,9 +14,12 @@ def _days_until_expiry(cert_path: Path) -> tuple[str, int] | None:
     """Return (domain, days_remaining) or None on error."""
     try:
         import subprocess
+
         result = subprocess.run(
             ["openssl", "x509", "-enddate", "-noout", "-subject", "-in", str(cert_path)],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True,
+            text=True,
+            timeout=10,
         )
         if result.returncode != 0:
             return None
@@ -48,6 +51,7 @@ class SslScanner:
     @staticmethod
     def is_available() -> bool:
         import shutil
+
         return shutil.which("openssl") is not None
 
     async def scan(self, config: ScanConfig) -> list[Finding]:

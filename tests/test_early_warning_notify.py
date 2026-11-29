@@ -147,4 +147,3 @@ async def test_php_actionable_uses_php_playbook_and_tracks_failures(tmp_path, mo
     assert sent["status"] == "sent"
     assert sent["consecutive_failures"] == 0
     assert json.loads(state.read_text())["case_ids"] == ["php-1"]
-

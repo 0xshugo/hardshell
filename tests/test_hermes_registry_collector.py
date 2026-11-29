@@ -32,7 +32,9 @@ mcp_servers:
         enabled: true
 """.strip()
     )
-    env_file.write_text("DISCORD_WEBHOOK_URL=https://discord.example/webhook\nAPI_TOKEN=super-secret\n")
+    env_file.write_text(
+        "DISCORD_WEBHOOK_URL=https://discord.example/webhook\nAPI_TOKEN=super-secret\n"
+    )
 
     registry = collect_hermes_registry(config_path=config, env_path=env_file)
     rendered = json.dumps(registry, sort_keys=True)

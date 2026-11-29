@@ -122,8 +122,7 @@ class AgentFinding(BaseModel):
 
     def to_finding(self, scanner: str) -> Finding:
         trace = (
-            f"requirement={self.requirement_id}; "
-            f"control={self.control_id}; threat={self.threat_id}"
+            f"requirement={self.requirement_id}; control={self.control_id}; threat={self.threat_id}"
         )
         description = trace if not self.description else f"{self.description}\n\n{trace}"
         return Finding(

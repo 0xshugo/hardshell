@@ -35,8 +35,6 @@ def discover_adapters() -> AdapterRegistry:
         loaded = entry_point.load()
         adapter = loaded() if callable(loaded) else loaded
         if not isinstance(adapter, ControlAdapter):
-            raise TypeError(
-                f"entry point {entry_point.name!r} did not return a ControlAdapter"
-            )
+            raise TypeError(f"entry point {entry_point.name!r} did not return a ControlAdapter")
         registry.register(adapter)
     return registry

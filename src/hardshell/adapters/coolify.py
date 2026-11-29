@@ -186,9 +186,7 @@ class CoolifyAdapter(ControlAdapter):
         )
         preconditions = []
         if intent.expected_evidence_digest:
-            preconditions.append(
-                f"evidence_digest={intent.expected_evidence_digest}"
-            )
+            preconditions.append(f"evidence_digest={intent.expected_evidence_digest}")
         if evidence:
             preconditions.append("fresh_coolify_readback")
 

@@ -196,9 +196,7 @@ def _image_nginx_metadata(image_id: str) -> dict:
             if VERSION.fullmatch(value):
                 meta["nginx_version"] = value
     if meta["nginx_version"] is None and isinstance(labels, dict):
-        meta["nginx_version"] = _label_nginx_version(
-            {str(k): str(v) for k, v in labels.items()}
-        )
+        meta["nginx_version"] = _label_nginx_version({str(k): str(v) for k, v in labels.items()})
     return meta
 
 
@@ -363,9 +361,7 @@ def _probe_nginx_container(
         return None, {"asset_id": name, "reason": "runtime_probe_timeout"}
 
 
-def _probe_php_container(
-    name: str, *, image: str | None = None, image_ref: str | None = None
-):
+def _probe_php_container(name: str, *, image: str | None = None, image_ref: str | None = None):
     image = image if image is not None else _docker_image_id(name)
     try:
         # -n skips application php.ini and auto_prepend_file. No shell, env, labels or network.
@@ -872,8 +868,14 @@ def _with_distro_evidence(asset: dict, image_scan: dict | None) -> dict:
     if asset.get("product") != "nginx" or asset.get("packaging") == "official_image":
         return asset
     packages = ((image_scan or {}).get("packages") or {}).get(asset.get("image_digest"), {})
-    for name in ("nginx", "nginx-core", "nginx-full", "nginx-light", "nginx-extras",
-                 "nginx-common"):
+    for name in (
+        "nginx",
+        "nginx-core",
+        "nginx-full",
+        "nginx-light",
+        "nginx-extras",
+        "nginx-common",
+    ):
         dpkg = distro_package_version(packages.get(name), asset.get("version"))
         if dpkg:
             asset = {**asset, "distro_package_version": dpkg}
@@ -907,8 +909,11 @@ def _distro_judgement(asset, advisory, image_scan, first_seen):
     scanned_at = _parse_stamp(image_scan.get("scanned_at"))
     seen = _parse_stamp((first_seen or {}).get(advisory["id"]))
     if scanned_at is None or seen is None or seen + DISTRO_DB_LAG > scanned_at:
-        return "unverified", {**detail, "advisory_first_seen": (first_seen or {}).get(
-            advisory["id"]), "note": "advisory_newer_than_image_scan"}
+        return "unverified", {
+            **detail,
+            "advisory_first_seen": (first_seen or {}).get(advisory["id"]),
+            "note": "advisory_newer_than_image_scan",
+        }
     return "fixed", detail
 
 
@@ -1120,9 +1125,7 @@ def build_report(intel, inventory, now=None, *, image_scan=None, advisory_first_
         if product == "php":
             cases.extend(_php_cases(asset, advisories, now))
         elif product == "nginx":
-            cases.extend(
-                _nginx_cases(asset, advisories, now, image_scan, advisory_first_seen)
-            )
+            cases.extend(_nginx_cases(asset, advisories, now, image_scan, advisory_first_seen))
             coverage_gaps.extend(_coolify_recreate_gaps(asset, advisories))
     open_cases = [c for c in cases if c.get("status") != "not_affected"]
     status = "needs_review" if open_cases else "insufficient_evidence"

@@ -159,9 +159,7 @@ def _load_alert_state(path: Path) -> set[str]:
     return {str(cid) for cid in raw_ids if isinstance(cid, str)}
 
 
-def _save_alert_state(
-    path: Path, case_ids: set[str], *, delivery: dict | None = None
-) -> None:
+def _save_alert_state(path: Path, case_ids: set[str], *, delivery: dict | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     payload: dict = {
         "updated_at": datetime.now(UTC).isoformat(),
