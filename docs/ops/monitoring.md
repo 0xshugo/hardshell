@@ -10,6 +10,7 @@ Pushgateway 127.0.0.1:9091、Grafana、cadvisor）に対する HardShell 側の�
 | `hardshell-host-health.service` / `.timer` | 上記を `User=orca-control`・ハードニング付きで 60 秒ごとに実行 |
 | `rules/hardshell-alerts.yml` | `hardshell_alerts` グループ（既存グループを置換） |
 | `rules/host-alerts.yml` | `host_health_alerts` グループ（追加） |
+| `rules/resource-alerts.yml` | `resource_alerts` グループ（aoi-system の既存グループを置換。HighMemoryUsage を working set 基準に） |
 | `rules/tests/*.test.yml` | `promtool test rules` の単体テスト |
 | `apply-monitoring.sh` | オーナーが sudo で実行するインストーラ（既定は dry-run） |
 | `merge-alert-groups.py` | `--merge` 時に aoi-system のアラートファイルへグループを統合 |
@@ -25,6 +26,8 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 
 ここにあるアラートはすべて `critical` か `warning` で、`summary` と、何をすればよいかと
 このページへのリンクを書いた `description` を持つ（`tests/test_monitoring_rules.py` で強制）。
+例外は aoi-system から無変更で引き継いだ `HighCPUUsage` で、annotation は live の文言のまま
+（テストで live と一致することを固定している）。
 
 ## 何を監視しているか
 
@@ -36,6 +39,7 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 | ホスト | `host_rootfs_used_ratio`, `host_memory_available_ratio`, `host_load1` | `host-health-push.sh`（`df`, `/proc`） |
 | systemd unit | `systemd_unit_active{unit}`（`hardshell-watch.timer`, `secfeed-monitor.timer`, `orca-server.service`, `docker.service`） | `host-health-push.sh`（`systemctl is-active`。timer は待機中も `active`） |
 | 収集器自身 | `push_time_seconds{job="host_health"}` | Pushgateway が付与 |
+| コンテナ（制限付き） | `container_memory_working_set_bytes`, `container_spec_memory_limit_bytes`, `container_cpu_usage_seconds_total` | cadvisor |
 
 ### 廃止したアラート
 
@@ -44,6 +48,15 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 1 時間ごとに Discord を鳴らすだけで情報がなかった。24 時間前より増えたときだけ鳴る
 `HardshellNewCriticalFindings` / `HardshellNewKEV` / `HardshellNewHighEPSS` に置き換えた。
 件数そのものは Grafana と週次レビュー（`weekly-ops.md`）で見る。
+
+### HighMemoryUsage の判定を working set に変更
+
+aoi-system の `resource_alerts` にあった `HighMemoryUsage` は `container_memory_usage_bytes` で
+判定していた。usage は page cache を含むため、secfeed-autonomous-shadow（上限 512 MiB）のバースト
+（working set のピーク 498 MiB、平常時は約 110 MiB）のたびに、終わった後も page cache が残って
+約 30 分発火し続けていた。page cache はカーネルが OOM kill の前に回収するので、OOM killer が見る
+`container_memory_working_set_bytes` で判定するよう `rules/resource-alerts.yml` で置き換えた
+（閾値 0.9・for 5m・warning は同じ）。`HighCPUUsage` は無変更で引き継いだ。
 
 ## アラート一覧と対応
 
@@ -67,6 +80,8 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 | HostRootDiskHigh | / 使用率 > 0.85 10m（warning）、> 0.92 5m（critical） | warning / critical |
 | HostMemoryAvailableLow | MemAvailable / MemTotal < 0.10 10m | warning |
 | SystemdUnitInactive | `systemd_unit_active == 0` 5m（service は critical、timer は warning） | critical / warning |
+| HighMemoryUsage | working set / メモリ上限 > 0.9（上限ありのコンテナのみ）5m | warning |
+| HighCPUUsage | `rate(container_cpu_usage_seconds_total[5m]) > 0.8` 5m | warning |
 
 ### HardshellWatchStale
 
@@ -189,6 +204,20 @@ anon メモリが MemoryMax の 85% を超えている。page cache は回収可
 critical、timer（`hardshell-watch.timer`, `secfeed-monitor.timer`）は warning。
 `systemctl status <unit>` と journal を見てから再起動する。timer は `systemctl list-timers` も確認する。
 
+### HighMemoryUsage
+
+メモリ上限のあるコンテナの working set（page cache を除く、OOM killer が見る値）が上限の 90% を
+5 分超えている。上限に達するとコンテナ内で OOM kill が起きる。Grafana の cadvisor ダッシュボードで
+`container_memory_working_set_bytes{name="<name>"}` の推移を見て、一時的なバーストか増加傾向かを
+判断する。恒常的なら上限の引き上げかワークロードの見直しを検討する（コンテナの再作成は
+`operations/playbooks/` 経由でオーナー承認のうえ行う）。
+
+### HighCPUUsage
+
+コンテナが 5 分平均で 0.8 コア超を 5 分以上使っている。aoi-system の live ルールを無変更で
+引き継いだもので、annotation にこのページへのリンクはない。`docker stats --no-stream <name>` と
+Grafana で継続的か一時的かを確認する。
+
 ## インストール（オーナー、本番ツリーで）
 
 ```bash
@@ -201,6 +230,8 @@ sudo operations/monitoring/apply-monitoring.sh --apply          # 3. 収集器 s
 sudo operations/monitoring/apply-monitoring.sh --merge
 sudo operations/monitoring/apply-monitoring.sh --apply --merge
 curl -s http://127.0.0.1:9099/api/v1/rules | jq -r '.data.groups[].name'   # 5. 確認
+curl -s http://127.0.0.1:9099/api/v1/rules \
+  | jq -r '.data.groups[] | select(.name=="resource_alerts") | .rules[] | "\(.name): \(.query)"'
 ```
 
 注意:
@@ -217,8 +248,11 @@ curl -s http://127.0.0.1:9099/api/v1/rules | jq -r '.data.groups[].name'   # 5. 
   CPU steal は見ていない（host-health は / の使用率、MemAvailable、load1 のみ）。`host_load1` は
   記録だけでアラートはない（コア数に依存するため閾値未定）。
 - cadvisor は `docker_only=true` なので、`orca-server.service` 以外の systemd サービスのリソースは見えない。
-- 既存の `HighMemoryUsage`（container_alerts）はメモリ制限のあるコンテナにしか効かない。本 PR では
-  aoi-system 側のグループは変更していない。
+- `HighMemoryUsage`（resource_alerts）はメモリ制限のあるコンテナにしか効かない。制限のない
+  コンテナはホスト全体の `HostMemoryAvailableLow` でしか検知できない。
+- `--merge` は aoi-system の `app_alerts` と `container_alerts` を変更しない。`resource_alerts` は
+  `rules/resource-alerts.yml` で丸ごと置き換えるので、aoi-system 側でこのグループを直接編集しても
+  次の `--merge` で上書きされる。
 - MemoryMax / TasksMax が `max`（無制限）のときは `+Inf` を push するので、比率アラートは発火しない。
 - 収集器の監視対象 unit は固定 4 つ。増やすときは `HOST_HEALTH_UNITS` を service の drop-in で設定する。
 - `HardshellNew*` は 24h 前の値と比較するので、Prometheus 再起動直後や retention（15d）外の比較はできない。

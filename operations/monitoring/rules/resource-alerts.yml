@@ -1,0 +1,42 @@
+# Container resource alert rules (Prometheus rule-file format).
+#
+# Replaces the `resource_alerts` group in
+#   /home/shugo/services/aoi-system/monitoring/prometheus-alerts.yml
+# (merge-alert-groups.py swaps the group by name and keeps every other group).
+# Metrics come from cadvisor. Install: operations/monitoring/apply-monitoring.sh.
+# Runbook: docs/ops/monitoring.md.
+#
+# HighMemoryUsage uses container_memory_working_set_bytes, not container_memory_usage_bytes:
+# usage includes page cache, which the kernel reclaims before it OOM-kills, so the old rule
+# kept firing for ~30 min after every batch burst. The working set is what the OOM killer
+# acts on.
+#
+# HighCPUUsage is carried over unchanged from the live group (expression, labels and
+# annotations), so it keeps its original Japanese annotations without a runbook link.
+# Annotations here use $value; the promtool tests pin inputs that render exact values.
+groups:
+  - name: resource_alerts
+    rules:
+      - alert: HighMemoryUsage
+        expr: >-
+          (container_memory_working_set_bytes{image!="",name=~".+"}
+          / container_spec_memory_limit_bytes{image!="",name=~".+"}) > 0.9
+          and container_spec_memory_limit_bytes{image!="",name=~".+"} > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'メモリ高負荷 (working set): {{ $labels.name }}'
+          description: >-
+            {{ $labels.name }} の working set がメモリ上限の {{ $value | humanizePercentage }}
+            (page cache を除く、OOM killer が見る値)。上限に達するとコンテナ内で OOM kill が起きる。
+            Runbook: docs/ops/monitoring.md#highmemoryusage
+
+      - alert: HighCPUUsage
+        expr: rate(container_cpu_usage_seconds_total{image!="",name=~".+"}[5m]) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'CPU高負荷: {{ $labels.name }}'
+          description: '{{ $labels.name }} の CPU 使用率が {{ $value | humanizePercentage }}'

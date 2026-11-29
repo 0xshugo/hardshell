@@ -23,7 +23,13 @@ MON = ROOT / "operations" / "monitoring"
 RULES = MON / "rules"
 HARDSHELL_RULES = RULES / "hardshell-alerts.yml"
 HOST_RULES = RULES / "host-alerts.yml"
-RULE_FILES = [HARDSHELL_RULES, HOST_RULES]
+RESOURCE_RULES = RULES / "resource-alerts.yml"
+RULE_FILES = [HARDSHELL_RULES, HOST_RULES, RESOURCE_RULES]
+# Rules carried over verbatim from aoi-system's live group: their annotations predate the
+# runbook-link convention and are pinned to the live text instead.
+CARRIED_OVER = {"HighCPUUsage"}
+# Files whose annotations may use $value (the promtool tests pin inputs that render exactly).
+VALUE_ALLOWED = {RESOURCE_RULES}
 TEST_FILES = sorted((RULES / "tests").glob("*.test.yml"))
 COLLECTOR = MON / "host-health-push.sh"
 MERGE = MON / "merge-alert-groups.py"
@@ -61,6 +67,7 @@ def _metric_names(expr: str) -> set[str]:
 def test_rule_files_have_expected_groups() -> None:
     assert [g["name"] for g in _load(HARDSHELL_RULES)["groups"]] == ["hardshell_alerts"]
     assert [g["name"] for g in _load(HOST_RULES)["groups"]] == ["host_health_alerts"]
+    assert [g["name"] for g in _load(RESOURCE_RULES)["groups"]] == ["resource_alerts"]
 
 
 @pytest.mark.parametrize("path", RULE_FILES, ids=lambda p: p.name)
@@ -74,10 +81,45 @@ def test_every_alert_has_severity_and_actionable_annotations(path: Path) -> None
         ann = rule["annotations"]
         assert ann.get("summary"), name
         desc = ann.get("description") or ""
-        anchor = f"docs/ops/monitoring.md#{name.lower()}"
-        assert anchor in desc, f"{name}: description must link {anchor}"
+        assert desc, name
         assert re.search(rf"^#+ {name}\s*$", doc, re.M), f"{name}: missing heading in {DOC.name}"
-        assert "$value" not in desc + ann["summary"], f"{name}: $value breaks promtool tests"
+        if name not in CARRIED_OVER:
+            anchor = f"docs/ops/monitoring.md#{name.lower()}"
+            assert anchor in desc, f"{name}: description must link {anchor}"
+        if path not in VALUE_ALLOWED:
+            assert "$value" not in desc + ann["summary"], f"{name}: $value breaks promtool tests"
+
+
+# Live rules in aoi-system's resource_alerts group as of 2026-11-29 (GET /api/v1/rules).
+LIVE_HIGH_CPU = {
+    "alert": "HighCPUUsage",
+    "expr": 'rate(container_cpu_usage_seconds_total{image!="",name=~".+"}[5m]) > 0.8',
+    "for": "5m",
+    "labels": {"severity": "warning"},
+    "annotations": {
+        "summary": "CPU高負荷: {{ $labels.name }}",
+        "description": "{{ $labels.name }} の CPU 使用率が {{ $value | humanizePercentage }}",
+    },
+}
+
+
+def test_resource_rules_use_working_set_and_keep_cpu_rule() -> None:
+    rules = {r["alert"]: r for r in _alerts(RESOURCE_RULES)}
+    assert set(rules) == {"HighMemoryUsage", "HighCPUUsage"}
+    assert rules["HighCPUUsage"] == LIVE_HIGH_CPU
+
+    mem = rules["HighMemoryUsage"]
+    expr = " ".join(mem["expr"].split())
+    assert expr == (
+        '(container_memory_working_set_bytes{image!="",name=~".+"}'
+        ' / container_spec_memory_limit_bytes{image!="",name=~".+"}) > 0.9'
+        ' and container_spec_memory_limit_bytes{image!="",name=~".+"} > 0'
+    )
+    assert "container_memory_usage_bytes" not in expr, "usage includes reclaimable page cache"
+    assert mem["for"] == "5m"
+    assert mem["labels"] == {"severity": "warning"}
+    for text in mem["annotations"].values():
+        assert "working set" in text
 
 
 def test_no_absolute_count_alerts_remain() -> None:
@@ -116,13 +158,27 @@ def test_hardshell_rule_metrics_are_emitted_by_hardshell() -> None:
 # --- promtool unit tests stay in sync with the rules --------------------------------------
 
 
+_VALUE_SLOT = "\x00"
+
+
 def _render(template: str, labels: dict[str, str]) -> str:
     out = re.sub(r"\{\{\s*\$labels\.(\w+)\s*\}\}", lambda m: labels.get(m.group(1), ""), template)
+    out = re.sub(r"\{\{\s*\$value[^}]*\}\}", _VALUE_SLOT, out)
     return " ".join(out.split())
 
 
+def _matches(got: str, want: str) -> bool:
+    """Compare rendered text; a $value slot in `want` matches one non-space token."""
+    pattern = r"\S+".join(re.escape(part) for part in want.split(_VALUE_SLOT))
+    return re.fullmatch(pattern, got) is not None
+
+
 def test_promtool_tests_cover_every_alert_and_match_annotations() -> None:
-    assert {p.name for p in TEST_FILES} == {"hardshell-alerts.test.yml", "host-alerts.test.yml"}
+    assert {p.name for p in TEST_FILES} == {
+        "hardshell-alerts.test.yml",
+        "host-alerts.test.yml",
+        "resource-alerts.test.yml",
+    }
     for test_path in TEST_FILES:
         data = _load(test_path)
         (rule_ref,) = data["rule_files"]
@@ -147,7 +203,11 @@ def test_promtool_tests_cover_every_alert_and_match_annotations() -> None:
                     assert candidates, f"{name}: no rule with severity {labels['severity']}"
                     want = {k: _render(v, labels) for k, v in candidates[0]["annotations"].items()}
                     got = {k: " ".join(str(v).split()) for k, v in exp["exp_annotations"].items()}
-                    assert got == want, f"{test_path.name}: {name} annotations drifted"
+                    assert set(got) == set(want), f"{test_path.name}: {name} annotation keys"
+                    for key, text in got.items():
+                        assert _matches(text, want[key]), (
+                            f"{test_path.name}: {name} {key} drifted: {text!r} vs {want[key]!r}"
+                        )
         assert tested == set(by_name), f"untested alerts: {sorted(set(by_name) - tested)}"
         assert fired == set(by_name), f"alerts never shown firing: {sorted(set(by_name) - fired)}"
 
@@ -314,6 +374,15 @@ def test_shell_scripts_parse_and_are_executable(script: Path) -> None:
     assert script.stat().st_mode & stat.S_IXUSR
 
 
+def test_apply_script_lists_every_rule_and_test_file() -> None:
+    text = APPLY.read_text()
+    rules = re.search(r"^RULE_FILES=\((.*)\)$", text, re.M)
+    tests = re.search(r"^TEST_FILES=\((.*)\)$", text, re.M)
+    assert rules and tests
+    assert set(re.findall(r'"([^"]+)"', rules.group(1))) == {p.name for p in RULE_FILES}
+    assert set(re.findall(r'"([^"]+)"', tests.group(1))) == {p.name for p in TEST_FILES}
+
+
 def test_apply_script_defaults_to_dry_run_and_avoids_secrets() -> None:
     text = APPLY.read_text()
     assert 'MODE="dry-run"' in text
@@ -343,15 +412,23 @@ groups:
         labels: {severity: critical}
   - name: resource_alerts
     rules:
-      - alert: HighCPU
-        expr: rate(container_cpu_usage_seconds_total[5m]) > 0.9
+      - alert: HighMemoryUsage
+        expr: >-
+          (container_memory_usage_bytes{image!="",name=~".+"}
+          / container_spec_memory_limit_bytes{image!="",name=~".+"}) > 0.9
+          and container_spec_memory_limit_bytes{image!="",name=~".+"} > 0
+        for: 5m
+        labels: {severity: warning}
+      - alert: HighCPUUsage
+        expr: rate(container_cpu_usage_seconds_total{image!="",name=~".+"}[5m]) > 0.8
+        for: 5m
         labels: {severity: warning}
 """
 
 
 def _merge(target: Path, out: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(MERGE), str(target), str(out), str(HARDSHELL_RULES), str(HOST_RULES)],
+        [sys.executable, str(MERGE), str(target), str(out), *map(str, RULE_FILES)],
         capture_output=True,
         text=True,
         check=False,
@@ -363,7 +440,8 @@ def test_merge_replaces_hardshell_group_and_keeps_others(tmp_path: Path) -> None
     out = tmp_path / "merged.yml"
     result = _merge(target, out)
     assert result.returncode == 0, result.stderr
-    assert "replaced: hardshell_alerts" in result.stdout
+    assert "kept: app_alerts, container_alerts" in result.stdout
+    assert "replaced: hardshell_alerts, resource_alerts" in result.stdout
     assert "appended: host_health_alerts" in result.stdout
     assert target.read_text() == AOI_FIXTURE, "target must not be modified"
     groups = _load(out)["groups"]
@@ -375,10 +453,12 @@ def test_merge_replaces_hardshell_group_and_keeps_others(tmp_path: Path) -> None
         "host_health_alerts",
     ]
     original = _load(target)["groups"]
-    for i in (0, 1, 3):
+    for i in (0, 1):
         assert groups[i] == original[i]
     assert groups[2] == _load(HARDSHELL_RULES)["groups"][0]
+    assert groups[3] == _load(RESOURCE_RULES)["groups"][0]
     assert groups[4] == _load(HOST_RULES)["groups"][0]
+    assert "container_memory_working_set_bytes" in groups[3]["rules"][0]["expr"]
 
     again = tmp_path / "merged-again.yml"
     assert _merge(out, again).returncode == 0

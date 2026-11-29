@@ -1,0 +1,82 @@
+# promtool unit tests for rules/resource-alerts.yml. Keep exp_annotations in sync with the
+# rule annotations (tests/test_monitoring_rules.py fails when they drift). Run:
+#   sudo operations/monitoring/apply-monitoring.sh --validate
+#
+# Inputs mirror secfeed-autonomous-shadow: limit 512 MiB, working set ~110 MiB at rest and
+# 498 MiB at the peak of a burst, while usage (incl. page cache) stays near the limit.
+rule_files:
+- ../resource-alerts.yml
+evaluation_interval: 1m
+tests:
+# Page-cache heavy: usage_bytes is 98% of the limit but the working set is 110 MiB (21%).
+# The old usage-based rule fired here; the working-set rule must not.
+- interval: 1m
+  input_series:
+  - series: container_memory_usage_bytes{image="secfeed:latest",name="secfeed-autonomous-shadow"}
+    values: 526133248x30
+  - series: container_memory_working_set_bytes{image="secfeed:latest",name="secfeed-autonomous-shadow"}
+    values: 115343360x30
+  - series: container_spec_memory_limit_bytes{image="secfeed:latest",name="secfeed-autonomous-shadow"}
+    values: 536870912x30
+  - series: container_cpu_usage_seconds_total{image="secfeed:latest",name="secfeed-autonomous-shadow"}
+    values: 0+6x30
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: HighMemoryUsage
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: HighMemoryUsage
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: HighCPUUsage
+    exp_alerts: []
+
+# High working set: 498 MiB of 512 MiB (97.27%) for longer than 5m must fire.
+# A container without a memory limit (limit 0) must never fire.
+- interval: 1m
+  input_series:
+  - series: container_memory_usage_bytes{image="secfeed:latest",name="secfeed-autonomous-shadow"}
+    values: 530579456x20
+  - series: container_memory_working_set_bytes{image="secfeed:latest",name="secfeed-autonomous-shadow"}
+    values: 522190848x20
+  - series: container_spec_memory_limit_bytes{image="secfeed:latest",name="secfeed-autonomous-shadow"}
+    values: 536870912x20
+  - series: container_memory_working_set_bytes{image="app:latest",name="unlimited"}
+    values: 522190848x20
+  - series: container_spec_memory_limit_bytes{image="app:latest",name="unlimited"}
+    values: 0x20
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: HighMemoryUsage
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: HighMemoryUsage
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        image: secfeed:latest
+        name: secfeed-autonomous-shadow
+      exp_annotations:
+        summary: 'メモリ高負荷 (working set): secfeed-autonomous-shadow'
+        description: 'secfeed-autonomous-shadow の working set がメモリ上限の 97.27% (page cache を除く、OOM
+          killer が見る値)。上限に達するとコンテナ内で OOM kill が起きる。 Runbook: docs/ops/monitoring.md#highmemoryusage'
+
+# HighCPUUsage is unchanged from the live rule: 0.9 cores for longer than 5m fires.
+- interval: 1m
+  input_series:
+  - series: container_cpu_usage_seconds_total{image="secfeed:latest",name="secfeed-autonomous-shadow"}
+    values: 0+54x20
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: HighCPUUsage
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: HighCPUUsage
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        image: secfeed:latest
+        name: secfeed-autonomous-shadow
+      exp_annotations:
+        summary: 'CPU高負荷: secfeed-autonomous-shadow'
+        description: secfeed-autonomous-shadow の CPU 使用率が 90%
