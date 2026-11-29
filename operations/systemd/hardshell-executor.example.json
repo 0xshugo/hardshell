@@ -1,0 +1,29 @@
+{
+  "schema_version": "hardshell.executor-daemon/v1",
+  "socket_path": "/run/hardshell-executor/executor.sock",
+  "socket_group": "hardshell-exec-clients",
+  "policy_path": "/etc/hardshell-executor/policy.json",
+  "policy_sha256": null,
+  "ledger_path": "/var/lib/hardshell-executor/ledger/replay.sqlite3",
+  "audit_log_path": "/var/log/hardshell-executor/audit.jsonl",
+  "unknown_latch_path": "/var/lib/hardshell-executor/UNKNOWN.latch",
+  "stop_files": [
+    "/etc/aoifuture/hardshell-ops.STOP",
+    "/etc/hardshell-executor/STOP"
+  ],
+  "allowed_peer_uids": [],
+  "allowed_peer_gids": [],
+  "allowed_peer_users": ["hardshell-broker"],
+  "apply_enabled": false,
+  "max_request_bytes": 16384,
+  "read_timeout_seconds": 5.0,
+  "max_connections": 4,
+  "requests_per_minute": 12,
+  "applies_per_hour": 4,
+  "applies_per_day": 12,
+  "observe_timeout_seconds": 10.0,
+  "handler_timeout_seconds": 30.0,
+  "pushgateway_url": null,
+  "coolify_base_url": null,
+  "coolify_allow_private_http": false
+}

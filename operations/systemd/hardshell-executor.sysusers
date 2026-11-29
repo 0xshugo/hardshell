@@ -1,0 +1,10 @@
+# /etc/sysusers.d/hardshell-executor.conf
+# Dedicated non-login identity for the HCAP executor and a separate client group.
+u hardshell-exec - "Hardshell HCAP executor" /var/lib/hardshell-executor /usr/sbin/nologin
+g hardshell-exec-clients -
+# Dedicated non-login broker: the ONLY identity allowed on the executor socket
+# (the daemon resolves it by name into its peer allowlist at start). Human login
+# users, including the operator account (shugo), are deliberately not members of
+# hardshell-exec-clients and are not on the allowlist; they go through the broker.
+u hardshell-broker - "Hardshell executor broker (socket client)" / /usr/sbin/nologin
+m hardshell-broker hardshell-exec-clients

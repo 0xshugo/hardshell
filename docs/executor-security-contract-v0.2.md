@@ -1,6 +1,7 @@
 # HCAP v0.2 — Executor Security Contract
 
 Status: reference verifier and bounded dispatcher implemented; not a production executor daemon.
+The G2 daemon design and first slice live in [hcap-executor-daemon.md](hcap-executor-daemon.md).
 Baseline: Hardshell Control Adapter Protocol v0.1.
 Reference deployment: Coolify-owned AOIFUTURE Postiz.
 
