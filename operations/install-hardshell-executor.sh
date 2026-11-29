@@ -147,11 +147,13 @@ fi
 
 # 1. Identity.
 step "1. identity: $EXEC_USER, hardshell-broker, group hardshell-exec-clients (member: hardshell-broker)"
+run install -d -m 0755 -o root -g root "$(dirname "$SYSUSERS")"
 run install -m 0644 -o root -g root "$SRC_SYSUSERS" "$SYSUSERS"
 run systemd-sysusers "$SYSUSERS"
 
 # 2. Directories (root-owned trust roots, daemon-owned state and logs).
 step "2. directories via tmpfiles"
+run install -d -m 0755 -o root -g root "$(dirname "$TMPFILES")"
 run install -m 0644 -o root -g root "$SRC_TMPFILES" "$TMPFILES"
 run systemd-tmpfiles --create "$TMPFILES"
 
