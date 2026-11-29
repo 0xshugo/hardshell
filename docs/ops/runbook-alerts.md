@@ -1,0 +1,613 @@
+# アラート対応ランブックとエスカレーション
+
+Discord に届く Prometheus アラートを受けたときに、誰が・何分以内に・何をするかをまとめる。
+ルールの定義と収集器は [`monitoring.md`](monitoring.md)、実行主体の境界は
+[`vps-guardian-runtime.md`](vps-guardian-runtime.md)、委任の Tier は project-scratch の
+`docs/project-control-plane/delegation-policy.md`（Tier 0 / 1 / 2）に従う。
+
+> **なぜこのページがあるか（2026-11-26〜29 インシデント）**: `HardshellWatchStale` が critical として
+> 3.5 日間・263 回 Discord に届いたが、誰も対応しなかった。検知はできていた。足りなかったのは
+> 「受けた人が何をするか」「誰も受けなかったらどうなるか」の取り決めだった。
+
+## 0. 前提
+
+### 実行主体
+
+| 主体 | できること | できないこと |
+|---|---|---|
+| **bot**（Orca の `Security check VPS`、ユーザー `orca-control`） | 下記の診断コマンド、`/var/lib/hardshell-shared/` の読み取り、Prometheus `127.0.0.1:9099` / Alertmanager `127.0.0.1:9093` の GET、`docker ps` / `inspect` / `stats`、PR 作成、Linear `AOI` / Orca Item 起票 | sudo、`journalctl`（`systemd-journal` 非所属）、`/home/shugo` の読み取り、docker recreate、Alertmanager の silence 作成 |
+| **あらもと wrapper**（`sudo /usr/local/sbin/hardshell-ops`） | `status` / `audit-fw`（read-only）、`sync-hardshell`（マージ済み `main` の fast-forward）、`reload-alerts`（promtool 合格後に HUP）、`apply-compose <secfeed-autonomous-shadow\|freshrss\|umwelt-mvp\|aoi-system>` | 任意コマンド、`systemctl restart`、上記 4 サービス以外の compose。kill switch（`/etc/aoifuture/hardshell-ops.STOP`）が ON なら書き込み系は exit 78 |
+| **Shugo sudo** | 上記以外すべて（`systemctl`、`journalctl`、cron、drop-in、Coolify、イメージ更新プレイブック） | — |
+
+### Tier（delegation-policy.md の要約）
+
+- **Tier 0**: read-only の診断・トリアージ、テスト通過済みの非破壊 PR（閾値・ルール・ランブック修正）。bot が単独で完走。
+- **Tier 1**: kill switch OFF かつ CI 通過・可逆・ロールバック手順付きの変更。`hardshell-ops sync-hardshell` / `reload-alerts` / `apply-compose`（allowlist）。事後に監査ログと Linear へ記録。
+- **Tier 2**: Shugo 専任判断。破壊的操作、セキュリティ境界の変更、wrapper に無い `sudo`、systemd ユニット・タイマー追加。bot は Orca Item（`Needs you`）で 1 クリック判断の形に整えて提示する。
+
+各アラートの **Tier** 欄は「診断 / 修正」の順に書く。診断はすべて Tier 0。
+
+### 診断の共通ヘルパ
+
+診断コマンドの `pq` は次の関数（orca-control で実行可）。先に貼り付けておく。
+
+```bash
+pq() { curl -sG http://127.0.0.1:9099/api/v1/query --data-urlencode "query=$1" | jq -c '.data.result[] | {m: .metric, v: .value[1]}'; }
+```
+
+いま発火中のアラート（Prometheus 側の `activeAt` と、Alertmanager 側の silence 状態）:
+
+```bash
+curl -s http://127.0.0.1:9099/api/v1/alerts | jq -r '.data.alerts[] | select(.state=="firing") | "\(.labels.severity)\t\(.labels.alertname)\t\(.activeAt)\t\(.labels.unit // .labels.name // .labels.mode // "")"'
+curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)\t\(.status.state)\t\(.startsAt)"'
+```
+
+`journalctl` は orca-control では読めない。ランブック中の `journalctl` 行は「Shugo に依頼する」コマンドとして書いてある。
+
+## 1. アラート一覧
+
+`operations/monitoring/rules/` の 3 グループ（`hardshell_alerts`, `host_health_alerts`, `resource_alerts`）と、
+aoi-system が管理する live の `app_alerts` / `container_alerts`（2026-11-29 に `GET /api/v1/rules` で確認）。
+後者はこのリポジトリでは変更しない（`--merge` も触らない）。
+
+| アラート | severity | グループ | 修正の実行者 | Tier（診断 / 修正） |
+|---|---|---|---|---|
+| [HardshellWatchStale](#hardshellwatchstale) | critical | hardshell_alerts | Shugo sudo | 0 / 2 |
+| [HardshellActionableCase](#hardshellactionablecase) | critical | hardshell_alerts | Shugo sudo（プレイブック） | 0 / 2 |
+| [HardshellDiscordNotifyFailing](#hardshelldiscordnotifyfailing) | warning | hardshell_alerts | Shugo sudo | 0 / 2 |
+| [HardshellFeedGaps](#hardshellfeedgaps) | warning | hardshell_alerts | bot（PR）→ あらもと | 0 / 0–1 |
+| [HardshellCoverageGapsGrowing](#hardshellcoveragegapsgrowing) | warning | hardshell_alerts | Shugo sudo（プレイブック） | 0 / 2 |
+| [HardshellScanStale](#hardshellscanstale) | warning | hardshell_alerts | Shugo sudo | 0 / 2 |
+| [HardshellNewCriticalFindings](#hardshellnewcriticalfindings) | warning | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 0–2 |
+| [HardshellNewKEV](#hardshellnewkev) | critical | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 2 |
+| [HardshellNewHighEPSS](#hardshellnewhighepss) | warning | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 0–2 |
+| [HostHealthPushStale](#hosthealthpushstale) | critical | host_health_alerts | Shugo sudo / あらもと | 0 / 1–2 |
+| [OrcaServerCgroupUnreadable](#orcaservercgroupunreadable) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
+| [OrcaServerTasksNearLimit](#orcaservertasksnearlimit) | warning / critical | host_health_alerts | Shugo sudo | 0 / 2 |
+| [OrcaServerTasksLimitHit](#orcaservertaskslimithit) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
+| [OrcaServerMemoryNearLimit](#orcaservermemorynearlimit) | warning | host_health_alerts | bot（セッション整理）/ Shugo sudo | 0 / 0–2 |
+| [OrcaServerOOMKill](#orcaserveroomkill) | critical | host_health_alerts | Shugo sudo | 0 / 2 |
+| [OrcaServerMemoryNearHigh](#orcaservermemorynearhigh) | warning | host_health_alerts | bot（セッション整理） | 0 / 0 |
+| [OrcaServerMemoryThrottled](#orcaservermemorythrottled) | warning | host_health_alerts | bot（セッション整理） | 0 / 0 |
+| [OrcaSessionsHigh](#orcasessionshigh) | warning | host_health_alerts | bot（セッション整理） | 0 / 0 |
+| [OrcaSessionReaperCloseFailures](#orcasessionreaperclosefailures) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
+| [OrcaSessionReaperStale](#orcasessionreaperstale) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
+| [HostRootDiskHigh](#hostrootdiskhigh) | warning / critical | host_health_alerts | Shugo sudo | 0 / 2 |
+| [HostMemoryAvailableLow](#hostmemoryavailablelow) | warning | host_health_alerts | あらもと / Shugo sudo | 0 / 1–2 |
+| [SystemdUnitInactive](#systemdunitinactive) | critical（service）/ warning（timer） | host_health_alerts | Shugo sudo | 0 / 2 |
+| [HighMemoryUsage](#highmemoryusage) | warning | resource_alerts | あらもと（allowlist）/ Shugo sudo | 0 / 1–2 |
+| [HighCPUUsage](#highcpuusage) | warning | resource_alerts | 観察のみ / Shugo sudo | 0 / 0–2 |
+| [ScrapeTargetDown](#scrapetargetdown) | critical | app_alerts（live） | あらもと（aoi-system）/ Shugo sudo | 0 / 1–2 |
+| [DBConnectionPoolHigh](#dbconnectionpoolhigh) | warning | app_alerts（live） | Shugo sudo | 0 / 2 |
+| [RedisMemoryHigh](#redismemoryhigh) | warning | app_alerts（live） | Shugo sudo | 0 / 2 |
+| [SlowAPIResponses](#slowapiresponses) | warning | app_alerts（live） | Shugo sudo | 0 / 2 |
+| [HighErrorRate](#higherrorrate) | critical | app_alerts（live） | あらもと（aoi-system）/ Shugo sudo | 0 / 1–2 |
+| [ContainerDown](#containerdown) | critical | container_alerts（live） | あらもと（allowlist）/ Shugo sudo | 0 / 1–2 |
+| [ContainerUnhealthy](#containerunhealthy) | warning | container_alerts（live） | あらもと（allowlist）/ Shugo sudo | 0 / 1–2 |
+
+閾値・`for`・severity を変える修正は、どのアラートでも bot が PR（Tier 0）→ マージ後に
+`hardshell-ops sync-hardshell` と `reload-alerts`（あらもと、Tier 1）で反映できる。
+live グループ（`app_alerts` / `container_alerts`）は aoi-system 側のファイルなので、その変更は aoi-system の担当範囲。
+
+## 2. アラート別
+
+### HardshellWatchStale
+
+- **意味**: `hardshell-watch` が 90 分（3 回分）以上 Pushgateway に報告していない。公式アドバイザリの照合が止まっている。
+- **診断**:
+  ```bash
+  systemctl list-timers hardshell-watch.timer --all --no-pager   # NEXT が "-" ならトリガーが消えている
+  systemctl status hardshell-watch.timer hardshell-watch.service --no-pager
+  jq '{written_at, git_commit, watch}' /var/lib/hardshell-shared/version.json
+  ```
+- **原因**: ① timer の drop-in でトリガーが消えた（11/26: 空の `OnUnitInactiveSec=` が `OnBootSec` も消し、再起動後に一度も動かなかった）② service の失敗（exit 1/3・タイムアウト。`version.json` の `watch.exit_status`）③ Pushgateway 停止で push だけ失敗 ④ 再起動後に timer が enable されていない。
+- **修正**: ① drop-in をリポジトリ（`operations/systemd/hardshell-watch.timer.d/`）で直す PR は bot、反映（`sudo systemctl daemon-reload`、`sudo systemctl restart hardshell-watch.timer`）は Shugo。② `sudo journalctl -u hardshell-watch.service -n 50` を Shugo が確認。③ Pushgateway は aoi-system の compose なので `hardshell-ops apply-compose aoi-system`（あらもと）。
+- **Tier**: 0 / 2（③ のみ 1）
+- **誤検知**: Pushgateway を再作成して永続化が無いと、次の watch 実行（最大 25 分後）まで系列が無く `absent()` で発火し得る。Prometheus の再起動直後は `for: 5m` で吸収される。
+
+### HardshellActionableCase
+
+- **意味**: 公開面の資産が、公式アドバイザリ対象のバージョンで動いている（`cases[].status=="actionable"`）。
+- **診断**:
+  ```bash
+  jq '.cases[] | select(.status=="actionable") | {asset_id, product, installed, fixed, advisory_id, priority, reason, exposure}' /var/lib/hardshell-shared/early-warning.json
+  jq '{generated_at, status, notification}' /var/lib/hardshell-shared/early-warning.json
+  docker ps --format '{{.Names}}\t{{.Image}}\t{{.Status}}'
+  ```
+- **原因**: 新しいアドバイザリの公開、Coolify の再作成で古いタグに戻った、プレイブック適用漏れ。
+- **修正**: `operations/playbooks/nginx-upgrade.md` / `php-upgrade.md` に沿って bot が承認待ちサマリ（対象・予定コマンド・ロールバック）を作り、Shugo が承認・実行する。Orca automation `hardshell-actionable-review` がこのサマリを作る。
+- **Tier**: 0 / 2（公開面の recreate は人間承認必須）
+- **誤検知**: Debian 版 nginx（`packaging=="embedded_distro"`）で trivy-image の根拠がまだ無いと、公開リスナー＋高深刻度は `actionable` のまま（reason に `distro_backport_unverified`）。次の weekly 後に `not_affected` になり得る（[`weekly-ops.md`](weekly-ops.md)）。
+
+### HardshellDiscordNotifyFailing
+
+- **意味**: watch 自身の Discord 通知（HIGH / digest）が失敗しているか webhook 未設定。Alertmanager 経由の通知は別系統で生きている。
+- **診断**:
+  ```bash
+  jq '.notification' /var/lib/hardshell-shared/early-warning.json
+  pq 'hardshell_watch_discord_failures'
+  systemctl cat hardshell-watch.service --no-pager | grep -n -i discord
+  ```
+- **原因**: webhook の失効・ローテーション、`20-discord.conf` drop-in の欠落、Discord 側のレート制限・障害。
+- **修正**: `build/state/discord.env` と drop-in の確認・再設定は Shugo（秘密情報なので bot は見ない）。
+- **Tier**: 0 / 2
+- **誤検知**: Discord の一時障害は次回 watch（25 分後）で `consecutive_failures` が 0 に戻れば解消する。
+
+### HardshellFeedGaps
+
+- **意味**: 公式ベンダーフィードの取得失敗が 1 時間続いている。そのベンダーのアドバイザリは照合されていない。
+- **診断**:
+  ```bash
+  jq '.feed_gaps' /var/lib/hardshell-shared/early-warning.json
+  jq '.source_requests' /var/lib/hardshell-shared/early-warning.json
+  pq 'hardshell_watch_feed_gaps_total'
+  ```
+- **原因**: ベンダー側の障害・URL/形式変更、送信元 IP のレート制限、VPS の外向き通信障害。
+- **修正**: 形式・URL 変更ならパーサ修正 PR（bot）→ マージ後 `hardshell-ops sync-hardshell`（あらもと）。一時障害なら待つ。
+- **Tier**: 0 / 0–1
+- **誤検知**: ベンダーの短時間メンテナンス（`for: 1h` で大半は吸収）。
+
+### HardshellCoverageGapsGrowing
+
+- **意味**: 検証できない資産が 24 時間前より増えた。
+- **診断**:
+  ```bash
+  jq '.coverage_gaps[] | {asset_id, reason, priority, blocks_status}' /var/lib/hardshell-shared/early-warning.json
+  jq '[.coverage_gaps[] | .reason] | group_by(.) | map({reason: .[0], n: length})' /var/lib/hardshell-shared/early-warning.json
+  pq 'hardshell_watch_coverage_gaps_total - hardshell_watch_coverage_gaps_total offset 1d'
+  ```
+- **原因**: Coolify 再作成で nginx が古いタグに戻った（`coolify_recreate_*`）、新しいコンテナの追加（PHP シグナルがあるのに `php` が応答しない等）。
+- **修正**: `weekly-ops.md` の残債レビュー手順でトリアージ（bot）。タグ固定は `nginx-upgrade.md#coolify-pin`（Shugo、Coolify UI）。誤判定なら config の除外を PR（bot）。
+- **Tier**: 0 / 0–2
+- **誤検知**: 新しい内部専用コンテナの追加（`priority:"low"`, `blocks_status:false`）でも件数は増える。
+
+### HardshellScanStale
+
+- **意味**: daily（26h 超）または weekly（8 日超）のスキャン結果が Pushgateway に届いていない。ラベル `mode` でどちらか分かる。
+- **診断**:
+  ```bash
+  jq '{shared_files, report_sources, share_results}' /var/lib/hardshell-shared/version.json
+  jq '{timestamp, status, scanner_status}' /var/lib/hardshell-shared/daily-latest.json
+  pq 'time() - hardshell_scan_timestamp'
+  ```
+- **原因**: root cron の `bin/scan.sh` エントリ欠落・失敗、スキャン中の `/tmp` 枯渇（trivy-image）、`bin/metrics.sh` の push 失敗。
+- **修正**: `sudo crontab -l` と `bin/scan.sh` の再実行は Shugo。
+- **Tier**: 0 / 2
+- **誤検知**: weekly の初回実行前（系列が無いと発火しない）。手動の `hardshell scan` は push しないので解消しない。
+
+### HardshellNewCriticalFindings
+
+- **意味**: daily スキャンの critical が 24 時間前より 10 件を超えて増えた。
+- **診断**:
+  ```bash
+  pq 'hardshell_findings_total{mode="daily",severity="critical"} - hardshell_findings_total{mode="daily",severity="critical"} offset 1d'
+  jq -r '.findings[] | select(.severity=="critical") | [.id, .affected, .scanner, .location] | @tsv' /var/lib/hardshell-shared/daily-latest.json | sort | head -50
+  jq '{timestamp, summary}' /var/lib/hardshell-shared/daily-latest.json
+  ```
+- **原因**: 新しいイメージ・パッケージの導入、CVE の一括公開、スキャナ DB の更新。
+- **修正**: bot がトリアージし、Linear `AOI` に記録。修正（イメージ更新・パッケージ更新）はプレイブック経由で Shugo。
+- **Tier**: 0 / 0–2
+- **誤検知**: スキャナ DB の一括更新（実害の増加ではない）。前日がスキャナ部分失敗（`status=="partial"`）だと翌日に見かけ上増える。
+
+### HardshellNewKEV
+
+- **意味**: CISA KEV（悪用確認済み）に該当する finding が前日より増えた。最優先。
+- **診断**:
+  ```bash
+  jq '.findings[] | select(.in_cisa_kev) | {id, affected, current_version, fixed_version, location, scanner}' /var/lib/hardshell-shared/daily-latest.json
+  pq 'hardshell_kev_count{mode="daily"} - hardshell_kev_count{mode="daily"} offset 1d'
+  jq '.cases[] | select(.status=="actionable" or .status=="potentially_affected") | {asset_id, advisory_id}' /var/lib/hardshell-shared/early-warning.json
+  ```
+- **原因**: KEV カタログへの追加（既存 CVE の格上げ）、新規パッケージの導入。
+- **修正**: bot が公開面かどうか・修正版の有無を整理し、承認待ちサマリを Orca Item（`Needs you`）に出す。適用は Shugo（プレイブック）。
+- **Tier**: 0 / 2
+- **誤検知**: 前日スキャンが部分失敗で件数が少なかった場合。公開面に無いパッケージ（ビルド時のみ等）は実リスクが低いが、アラートは区別しない。
+
+### HardshellNewHighEPSS
+
+- **意味**: EPSS >= 0.7 の finding が前日より増えた。
+- **診断**:
+  ```bash
+  jq '.findings[] | select((.epss_score // 0) >= 0.7) | {id, affected, epss_score, location}' /var/lib/hardshell-shared/daily-latest.json
+  pq 'hardshell_epss_high_count{mode="daily"} - hardshell_epss_high_count{mode="daily"} offset 1d'
+  jq '{timestamp, status}' /var/lib/hardshell-shared/daily-latest.json
+  ```
+- **原因**: EPSS スコアの日次更新、新規 finding。
+- **修正**: bot がトリアージして Linear へ記録。修正はプレイブック経由で Shugo。
+- **Tier**: 0 / 0–2
+- **誤検知**: EPSS は毎日変動するので、0.7 前後を行き来する CVE で鳴る。
+
+### HostHealthPushStale
+
+- **意味**: host-health 収集器が 5 分以上 push していない。`host_health_alerts` の他のアラートはすべて盲目。
+- **診断**:
+  ```bash
+  systemctl list-timers hardshell-host-health.timer --all --no-pager
+  systemctl status hardshell-host-health.timer hardshell-host-health.service --no-pager
+  curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9091/-/healthy
+  ```
+- **原因**: timer 停止、Pushgateway 停止（`push to ... failed`）、スクリプトの root 所有コピーの欠落。
+- **修正**: Pushgateway なら `hardshell-ops apply-compose aoi-system`（あらもと）。timer / コピーは `sudo systemctl restart hardshell-host-health.timer` か `apply-monitoring.sh --apply`（Shugo）。
+- **Tier**: 0 / 1–2
+- **誤検知**: Pushgateway 再作成直後（次の 60 秒周期で解消、`for: 2m`）。
+
+### OrcaServerCgroupUnreadable
+
+- **意味**: 収集器が `orca-server.service` の cgroup を読めず、`OrcaServer*` が発火できない。
+- **診断**:
+  ```bash
+  systemctl status orca-server.service --no-pager
+  ls /sys/fs/cgroup/system.slice/orca-server.service/ | head
+  pq 'systemd_unit_active{unit="orca-server.service"}'
+  ```
+- **原因**: orca-server.service の停止（`SystemdUnitInactive` も出る）、cgroup パスの変更（unit 名・slice の変更）。
+- **修正**: service 停止なら [SystemdUnitInactive](#systemdunitinactive)。パス変更なら収集器の `HOST_HEALTH_CGROUP_DIR` を PR（bot）→ 反映は Shugo。
+- **Tier**: 0 / 2
+- **誤検知**: orca-server の再起動中（`for: 10m` で通常は吸収）。
+
+### OrcaServerTasksNearLimit
+
+- **意味**: orca-server.service のタスク数が TasksMax の 80%（warning）/ 95%（critical）を超えた。上限で fork/clone が EAGAIN になる。
+- **診断**:
+  ```bash
+  pq 'orca_server_pids_current / orca_server_pids_max'
+  systemctl status orca-server.service --no-pager | head -40
+  systemctl show orca-server.service -p TasksCurrent -p TasksMax
+  ```
+- **原因**: 暴走したエージェント（ループでの子プロセス生成）、閉じられないターミナルの蓄積、正当な並列負荷の増加。
+- **修正**: 不要なセッションを Orca で閉じる（bot）。TasksMax の引き上げ（drop-in）は Shugo。
+- **Tier**: 0 / 0–2
+- **誤検知**: 大規模ワークフローの一時的な並列実行（`for: 5m` を超えて続く場合は本物）。
+
+### OrcaServerTasksLimitHit
+
+- **意味**: 直近 10 分に TasksMax で fork/clone が実際に拒否された。
+- **診断**:
+  ```bash
+  pq 'increase(orca_server_pids_events_max_total[1h])'
+  systemctl show orca-server.service -p TasksCurrent -p TasksMax
+  systemctl status orca-server.service --no-pager | head -40
+  ```
+- **原因**: [OrcaServerTasksNearLimit](#orcaservertasksnearlimit) と同じ。
+- **修正**: 同上。TasksMax の引き上げは Shugo。
+- **Tier**: 0 / 2
+- **誤検知**: なし（カウンタが実際に増えたときだけ鳴る）。
+
+### OrcaServerMemoryNearLimit
+
+- **意味**: anon メモリが MemoryMax の 85% を超えた。MemoryMax でサービス内 OOM kill が起きる。
+- **診断**:
+  ```bash
+  pq 'orca_server_memory_anon_bytes / orca_server_memory_max_bytes'
+  systemctl show orca-server.service -p MemoryCurrent -p MemoryHigh -p MemoryMax
+  ps -o pid,rss,etime,args --sort=-rss -u orca-control | head -15
+  ```
+- **原因**: 開きっぱなしの Orca ターミナル、巨大なエージェントプロセス、メモリリーク。
+- **修正**: アイドルなセッションを閉じる（bot）。MemoryMax の引き上げは Shugo。
+- **Tier**: 0 / 0–2
+- **誤検知**: MemoryMax が `max` のときは `+Inf` なので発火しない（逆に検知漏れになる）。
+
+### OrcaServerOOMKill
+
+- **意味**: カーネルが orca-server.service 内のプロセスを OOM kill した。
+- **診断**:
+  ```bash
+  pq 'increase(orca_server_memory_events_oom_kill_total[1h])'
+  systemctl status orca-server.service --no-pager | head -20
+  ps -o pid,rss,etime,args --sort=-rss -u orca-control | head -15
+  ```
+- **原因**: MemoryMax 到達（[OrcaServerMemoryNearLimit](#orcaservermemorynearlimit) の先）。
+- **修正**: `sudo journalctl -k | grep -i oom` で kill されたプロセスを特定（Shugo）。MemoryMax の見直しは Shugo、セッション整理は bot。
+- **Tier**: 0 / 2
+- **誤検知**: なし。
+
+### OrcaServerMemoryNearHigh
+
+- **意味**: anon メモリが MemoryHigh の 90% を超えた。超えるとカーネルがサービス内でスロットリングを始める。
+- **診断**:
+  ```bash
+  pq 'orca_server_memory_anon_bytes / orca_server_memory_high_bytes'
+  pq 'orca_session_reaper_terminals'
+  ps -o pid,rss,etime,args --sort=-rss -u orca-control | head -15
+  ```
+- **原因**: 開きっぱなしの Orca ターミナル（主因）、reaper の停止。
+- **修正**: 不要なセッションを閉じる（bot）。reaper 停止なら [OrcaSessionReaperStale](#orcasessionreaperstale)。
+- **Tier**: 0 / 0
+- **誤検知**: 大きなビルド・テストの一時的な実行（`for: 10m`）。
+
+### OrcaServerMemoryThrottled
+
+- **意味**: 直近 10 分に MemoryHigh でスロットリングされた。
+- **診断**:
+  ```bash
+  pq 'increase(orca_server_memory_events_high_total[1h])'
+  pq 'orca_server_memory_anon_bytes / orca_server_memory_high_bytes'
+  pq 'orca_session_reaper_terminals'
+  ```
+- **原因**: [OrcaServerMemoryNearHigh](#orcaservermemorynearhigh) と同じ。
+- **修正**: 同上（bot がセッション整理）。
+- **Tier**: 0 / 0
+- **誤検知**: 短いバーストでも 1 回カウンタが増えれば鳴る。繰り返さなければ様子見でよい。
+
+### OrcaSessionsHigh
+
+- **意味**: reaper 実行後も 12 を超えるターミナルが 30 分残っている。
+- **診断**:
+  ```bash
+  pq 'orca_session_reaper_terminals'
+  pq 'orca_session_reaper_close_failures'
+  pq 'orca_session_reaper_oldest_age_seconds'
+  ```
+- **原因**: 保護対象（`security-check-vps`、`aoi-broadcasting`）のターミナルが多い、close の失敗、並列ワーカーの多用。
+- **修正**: 不要なワーカー・ターミナルを閉じる（bot）。reaper の設定変更は orca-fleet 側の PR。
+- **Tier**: 0 / 0
+- **誤検知**: 意図的な多数並列実行（ワークフロー中）。
+
+### OrcaSessionReaperCloseFailures
+
+- **意味**: 直近の reaper 実行で close に失敗したターミナルがある。
+- **診断**:
+  ```bash
+  pq 'orca_session_reaper_close_failures'
+  systemctl status orca-session-reaper.service orca-server.service --no-pager
+  pq 'orca_session_reaper_terminals'
+  ```
+- **原因**: orca-server の API 応答不良、ターミナルの状態不整合。
+- **修正**: `sudo journalctl -u orca-session-reaper.service -n 50` で理由を確認（Shugo）。
+- **Tier**: 0 / 2
+- **誤検知**: orca-server の再起動と重なった 1 回限りの失敗。
+
+### OrcaSessionReaperStale
+
+- **意味**: reaper が 1 時間以上 push していない。古いセッションが閉じられずメモリが増え続ける。
+- **診断**:
+  ```bash
+  systemctl list-timers orca-session-reaper.timer --all --no-pager
+  systemctl status orca-session-reaper.timer orca-session-reaper.service --no-pager
+  pq 'time() - orca_session_reaper_last_run_timestamp_seconds'
+  ```
+- **原因**: timer 停止、Pushgateway 停止、reaper の起動失敗。
+- **修正**: timer の再起動・修正は Shugo。Pushgateway は `apply-compose aoi-system`（あらもと）。
+- **Tier**: 0 / 1–2
+- **誤検知**: Pushgateway 再作成で系列が消えた直後（次の reaper 実行 = 最大 15 分で解消）。
+
+### HostRootDiskHigh
+
+- **意味**: / の使用率が 85%（warning）/ 92%（critical）を超えた。埋まると Docker・Prometheus・journald が止まる。
+- **診断**:
+  ```bash
+  df -h /
+  docker system df
+  pq 'host_rootfs_used_ratio'
+  ```
+- **原因**: Docker イメージ・ビルドキャッシュの蓄積、`/home/shugo/hardshell/reports` の古いレポート（daily 約 27 MB/日）、journal の肥大、trivy-image の一時 tar（`/tmp`、最大約 5 GB）。
+- **修正**: `docker image prune` / `docker builder prune`、古いレポート削除、`journalctl --vacuum-size` はいずれも Shugo（削除は破壊的操作）。
+- **Tier**: 0 / 2
+- **誤検知**: weekly の trivy-image 実行中の一時 tar（スキャン終了で戻る）。
+
+### HostMemoryAvailableLow
+
+- **意味**: ホスト全体の MemAvailable が 10% 未満。グローバル OOM killer が近い。
+- **診断**:
+  ```bash
+  free -h
+  docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}' | sort -k2 -h -r | head -15
+  systemd-cgtop -m -n 1 --raw | head -20
+  ```
+- **原因**: メモリ制限の無いコンテナの増加、orca-server のセッション蓄積、Ollama などの大きなモデルのロード。
+- **修正**: allowlist のサービス（`secfeed-autonomous-shadow` / `freshrss` / `umwelt-mvp` / `aoi-system`）の `mem_limit` 設定は PR → `apply-compose`（あらもと）。それ以外の停止・制限は Shugo。
+- **Tier**: 0 / 1–2
+- **誤検知**: 一時的なバッチ（`for: 10m`）。
+
+### SystemdUnitInactive
+
+- **意味**: 監視対象 unit（`orca-server.service`, `docker.service`, `hardshell-watch.timer`, `secfeed-monitor.timer`）が 5 分 active でない。ラベル `unit` を見る。
+- **診断**:
+  ```bash
+  systemctl status <unit> --no-pager
+  systemctl list-timers --all --no-pager | grep -E 'hardshell|secfeed'
+  systemctl is-enabled <unit>
+  ```
+- **原因**: 再起動後に enable されていない、起動失敗（設定・依存）、手動停止のまま。
+- **修正**: `sudo journalctl -u <unit> -n 50` で理由を確認し、`sudo systemctl start <unit>`（Shugo）。
+- **Tier**: 0 / 2
+- **誤検知**: 計画メンテナンス中の手動停止（silence を付ける）。
+
+### HighMemoryUsage
+
+- **意味**: メモリ上限のあるコンテナの working set が上限の 90% を 5 分超えた。
+- **診断**:
+  ```bash
+  pq 'container_memory_working_set_bytes{name=~".+"} / container_spec_memory_limit_bytes{name=~".+"} > 0.7'
+  docker stats --no-stream <name>
+  docker inspect -f '{{.HostConfig.Memory}} {{.State.OOMKilled}} {{.RestartCount}}' <name>
+  ```
+- **原因**: バッチのバースト、上限が実需に対して小さい、リーク。
+- **修正**: allowlist のサービスなら `mem_limit` を上げる PR → `hardshell-ops apply-compose <svc>`（あらもと）。それ以外のコンテナは Shugo（プレイブック経由）。
+- **Tier**: 0 / 1–2
+- **誤検知**: secfeed-autonomous-shadow のようなバッチの定期的なピーク（working set 基準に変えて大きく減った）。
+
+### HighCPUUsage
+
+- **意味**: コンテナが 5 分平均 0.8 コア超を 5 分以上使っている。aoi-system から無変更で引き継いだルール（annotation にランブックへのリンクは無い）。
+- **診断**:
+  ```bash
+  pq 'rate(container_cpu_usage_seconds_total{name=~".+"}[5m]) > 0.5'
+  docker stats --no-stream <name>
+  docker inspect -f '{{.Config.Image}} {{.State.StartedAt}}' <name>
+  ```
+- **原因**: スキャン（trivy-image・lynis）、LLM 推論、ビルド、暴走プロセス。
+- **修正**: 一時的なら観察のみ。恒常的なら CPU 制限の設定（allowlist は `apply-compose`、他は Shugo）。
+- **Tier**: 0 / 0–2
+- **誤検知**: weekly スキャン中や Ollama の推論中は正常でも鳴る。
+
+### ScrapeTargetDown
+
+- **意味**: Prometheus のスクレイプ対象（`aoi-orchestrator`, `cadvisor`, `prometheus`, `pushgateway`, `task-api`）が 2 分応答しない。ラベル `job` / `instance` を見る。
+- **診断**:
+  ```bash
+  curl -s http://127.0.0.1:9099/api/v1/targets?state=active | jq -r '.data.activeTargets[] | "\(.labels.job)\t\(.health)\t\(.lastError)"'
+  docker ps -a --format '{{.Names}}\t{{.Status}}' | grep -E 'orchestrator|cadvisor|pushgateway|task-api|prometheus'
+  docker inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}' <container>
+  ```
+- **原因**: コンテナの停止・再起動ループ、Docker ネットワークの変更。
+- **修正**: aoi-system のコンテナなら `hardshell-ops apply-compose aoi-system`（あらもと）。それ以外は Shugo。
+- **Tier**: 0 / 1–2
+- **誤検知**: `pushgateway` / `cadvisor` が落ちると、それに依存する他のアラート（`HardshellWatchStale` など）も連鎖して鳴る。まずこれを直す。
+
+### DBConnectionPoolHigh
+
+- **意味**: PostgreSQL の接続数が 80 を超えた（上限 100）。
+- **診断**:
+  ```bash
+  pq 'pg_stat_database_numbackends'
+  curl -s http://127.0.0.1:9099/api/v1/targets?state=active | jq -r '.data.activeTargets[].labels.job'
+  docker ps --format '{{.Names}}\t{{.Image}}' | grep -i postgres
+  ```
+- **原因**: アプリの接続リーク、プール設定。
+- **修正**: アプリ側の担当（Shugo）。
+- **Tier**: 0 / 2
+- **誤検知**: **現在は発火し得ない**: 2026-11-29 時点で `pg_stat_database_numbackends` を出す postgres_exporter がスクレイプ対象に無い。ルールを残すか消すかは aoi-system 側で判断する。
+
+### RedisMemoryHigh
+
+- **意味**: Redis のメモリ使用率が `maxmemory` の 90% を超えた。
+- **診断**:
+  ```bash
+  pq 'redis_memory_used_bytes / redis_memory_max_bytes'
+  docker ps --format '{{.Names}}\t{{.Image}}' | grep -i redis
+  docker stats --no-stream task-redis
+  ```
+- **原因**: キーの TTL 漏れ、キャッシュ肥大。
+- **修正**: アプリ側の担当（Shugo）。
+- **Tier**: 0 / 2
+- **誤検知**: **現在は発火し得ない**: redis_exporter がスクレイプ対象に無い（2026-11-29）。`maxmemory` 未設定だと分母が 0 になり、exporter を足しても意味を持たない。
+
+### SlowAPIResponses
+
+- **意味**: `http_request_duration_seconds` の P95 が 2 秒を超えた（現状 `task-api` のみが出している）。
+- **診断**:
+  ```bash
+  pq 'histogram_quantile(0.95, sum by (le, job) (rate(http_request_duration_seconds_bucket[5m])))'
+  pq 'sum by (job) (rate(http_requests_total[5m]))'
+  docker stats --no-stream task-api
+  ```
+- **原因**: DB の遅延、CPU 飽和、外部 API の遅延。
+- **修正**: アプリ側の担当（Shugo）。
+- **Tier**: 0 / 2
+- **誤検知**: リクエストがほぼ無いときは少数の遅いリクエストで P95 が跳ねる。ルールは `job` で集約していないので、ラベルごとに別アラートになる。
+
+### HighErrorRate
+
+- **意味**: 5xx の割合が 5% を超えた（`task-api`）。
+- **診断**:
+  ```bash
+  pq 'sum by (job) (rate(http_requests_total{status_code=~"5.."}[5m])) / sum by (job) (rate(http_requests_total[5m]))'
+  docker ps --format '{{.Names}}\t{{.Status}}' | grep task-api
+  docker logs --since 15m --tail 50 task-api
+  ```
+- **原因**: デプロイ不良、DB / 依存サービスの停止。
+- **修正**: aoi-system のコンテナ再作成は `hardshell-ops apply-compose aoi-system`（あらもと）。アプリ修正は担当者。
+- **Tier**: 0 / 1–2
+- **誤検知**: 低トラフィック時の少数エラー（1 件/数件でも 5% を超える）。
+
+### ContainerDown
+
+- **意味**: cadvisor が 60 秒以上見ていないコンテナがある（2 分継続）。ラベル `name` を見る。
+- **診断**:
+  ```bash
+  docker ps -a --filter name=<name> --format '{{.Names}}\t{{.Status}}\t{{.Image}}'
+  docker inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.RestartCount}}' <name>
+  docker logs --tail 50 <name>
+  ```
+- **原因**: クラッシュ、OOM kill、手動停止、再作成（コンテナ ID が変わる）。
+- **修正**: allowlist のサービスなら `hardshell-ops apply-compose <svc>`（あらもと）。それ以外・公開面は Shugo（プレイブック経由）。
+- **Tier**: 0 / 1–2
+- **誤検知**: 再作成・削除したコンテナは、古い系列が消える（staleness 5 分）まで発火し得る。一度きりのジョブコンテナ（`docker run --rm`）も同様。
+
+### ContainerUnhealthy
+
+- **意味**: Docker の healthcheck が unhealthy のコンテナがある（3 分継続）。
+- **診断**:
+  ```bash
+  docker ps --filter health=unhealthy --format '{{.Names}}\t{{.Status}}'
+  docker inspect -f '{{json .State.Health}}' <name> | jq '.Log[-3:]'
+  pq 'container_health_status'
+  ```
+- **原因**: アプリの異常、healthcheck コマンド自体の不備。
+- **修正**: allowlist は `apply-compose`（あらもと）、他は Shugo。
+- **Tier**: 0 / 1–2
+- **誤検知**: **現在は発火し得ない**: cadvisor は `container_health_status` を出していない（2026-11-29）。unhealthy は `docker ps --filter health=unhealthy` でしか見えない。
+
+## 3. エスカレーション
+
+> **PROPOSED – needs Shugo approval（Tier 2）**: 以下の SLA と通知先は提案。承認されるまで現行の
+> Alertmanager 設定（critical → `discord-critical` 1 時間ごと、warning → `discord-warning` 4 時間ごと）は変えない。
+
+### 定義
+
+- **ack（受領）**: 対応者が「見た・誰が持つ」を残すこと。Discord の該当通知へのリアクション（👀）＋一言、
+  または Orca Item / Linear `AOI` へのコメント。bot が ack した場合も、修正に Tier 2 が要るなら Shugo への Item が必要。
+- **resolve（解消）**: アラートが resolved になる、または原因が分かっていて期限付き silence（コメントに Item / Issue の URL）を付けた状態。
+
+### critical
+
+| 時点（発火から） | 起きること | 担当 |
+|---|---|---|
+| 0 | Discord `discord-critical`（以後 1 時間ごとに再通知。現行どおり） | Alertmanager |
+| 〜15 分 | bot が診断コマンドを実行し、結果とランブックの節を Orca Item（`Needs you`）に添える | bot（Tier 0） |
+| **2 時間** | **ack の期限**（起床時間帯 08:00–23:00 JST。夜間の発火は翌 10:00 まで） | Shugo（Tier 2 が要る場合）/ bot（Tier 0–1 で直せる場合） |
+| **6 時間** | **未 ack なら Shugo の DM に自動エスカレーション**（通知先は下記の決定事項） | 自動チェック |
+| **24 時間** | **resolve の期限**。過ぎたら「直す」か「ルール・閾値を直す PR」のどちらかを Shugo が選ぶ Tier 2 Item にする | bot が起票 |
+
+### warning
+
+- **毎日のレビュー（提案: 09:00 JST）** で、発火中の warning を一覧し、Linear `AOI` に記録する。bot が Tier 0–1 で直せるものはその日のうちに直す。
+- 24 時間以上鳴り続ける warning は `weekly-ops.md` の「アラート健全性」の対象。**72 時間を超えたら** critical と同じく「直す / ルールを直す」の Tier 2 Item にする。
+
+### 誰も ack しない場合
+
+1. 発火から 2 時間: Orca Item が `Needs you` のまま残る（bot が作る）。
+2. 発火から 6 時間: Shugo の DM へ 1 回だけエスカレーション。以後 Discord の再通知は続くが DM は 24 時間ごと。
+3. 24 時間: Item に「慢性化」タグを付け、ルール見直し（閾値・`for`・severity の変更、または廃止）の PR を bot が用意する。鳴り続けるアラートは誰も読まなくなるので、放置は許さない。
+4. silence は Shugo が Alertmanager UI で付ける（期限 24 時間以内・コメント必須）。bot は silence を作らない。
+
+11/26 のインシデントにこれを当てはめると、発火から 6 時間（11/26 の昼ごろ）で Shugo の DM に届き、
+24 時間でルール・drop-in の見直し Item ができていたことになる。
+
+### Shugo が決めること（Tier 2）
+
+1. エスカレーションの通知先: Shugo の Discord DM（Alertmanager に新しい receiver を足すか、bot が DM を送るか）／ Orca Item のみ／両方。
+2. critical の ack 期限（提案 2 時間、起床時間帯 08:00–23:00 JST）と夜間の扱い（提案: 翌 10:00）。
+3. 未 ack の自動エスカレーションまでの時間（提案 6 時間）。
+4. critical の resolve 期限（提案 24 時間）と warning の慢性化しきい値（提案 72 時間）。
+5. warning の日次レビュー時刻（提案 09:00 JST）と担当（bot が一覧・Shugo が判断）。
+6. 下記「自動チェック」を導入するか（新しい定期実行の追加）。
+
+## 4. オーナーシップ
+
+### いまの状態
+
+- アラートを受けているのは Discord チャンネルだけで、**誰も持ち主になっていない**。
+- bot（`Security check VPS`）は Discord を読まない。見えるのは `GET http://127.0.0.1:9099/api/v1/alerts`（Prometheus、`activeAt` 付き）と
+  `GET http://127.0.0.1:9093/api/v2/alerts`（Alertmanager、silence / inhibit の状態付き）だけで、聞かれたときにしか見ていない。
+- 既存の Orca automation（`hardshell-actionable-review`、`hardshell-ops-monitor`）は early-warning と watch の健全性を見るが、
+  Prometheus のアラートは見ていない。そのため 11/26 の `HardshellWatchStale` は bot から見えていなかった。
+
+### 提案: 自動アラートチェック（説明のみ。未実装）
+
+> **PROPOSED – needs Shugo approval（Tier 2）**
+
+- **名前（案）**: Orca automation `hardshell-alert-triage`。
+- **起動**: 30 分ごと。LLM を起動する前に、`precheck-actionable.sh` と同じ形の安価な precheck（shell）で
+  `GET /api/v1/alerts` を読み、「critical が 15 分以上 firing」か「warning が 24 時間以上 firing」か「Alertmanager で silence されていない」
+  ものが 1 件も無ければ exit 1 でスキップする。Prometheus に届かないときは exit 0（「監視が見えない」こと自体を報告させる）。
+- **実行**: Sonnet が、発火中のアラートごとにこのページの該当節の診断コマンド（read-only）を実行し、
+  結果・推定原因・修正の実行者と Tier を書く。
+- **出力**:
+  - アラート（`alertname` + ラベルの fingerprint）ごとに Orca Item（`Needs you`）を 1 つ作るか、既存の Item を更新する（重複起票しない）。
+  - Tier 0–1 で直せるものは「bot / あらもと が直す」と書いて Linear `AOI` に記録し、Item は情報扱いにする。
+  - 発火から 6 時間未 ack の critical は、決定事項 1 の通知先へエスカレーションする。
+  - アラートが resolved になったら Item を閉じる。
+- **しないこと**: 修復、silence の作成、Alertmanager 設定の変更、`/home/shugo` の読み取り。
+- **検証**: 導入時に `HardshellWatchStale` を promtool のテスト入力で再現し、precheck が exit 0 になることを確認する。
