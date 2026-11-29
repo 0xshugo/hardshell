@@ -2,8 +2,9 @@
 # rule annotations (tests/test_monitoring_rules.py fails when they drift). Run:
 #   sudo operations/monitoring/apply-monitoring.sh --validate
 #
-# All three rules are carried over unchanged from the live app_alerts group; these tests
-# pin their behaviour so a later edit is visible.
+# ScrapeTargetDown and SlowAPIResponses are carried over unchanged from the live app_alerts
+# group; HighErrorRate was fixed to aggregate per job. These tests pin their behaviour so a
+# later edit is visible.
 rule_files:
 - ../app-alerts.yml
 evaluation_interval: 30s
@@ -56,14 +57,24 @@ tests:
         summary: API レスポンス遅延
         description: P95 レイテンシ 3s
 
-# HighErrorRate: the live expression divides series with identical labels, so a 5xx
-# series is compared with itself (ratio 1 = 100%). Carried over as is.
+# HighErrorRate: the ratio is aggregated per job (5xx / all requests).
+# - ok-api:   1 of 100 requests fail (1%, 10 req/s)          -> does not fire
+# - task-api: 10% fail (1 of 10 req/s)                        -> fires after 5m
+# - idle-api: 1 of 3 requests fail but only 0.05 req/s total  -> traffic guard, does not fire
 - interval: 1m
   input_series:
+  - series: http_requests_total{job="ok-api",status_code="500"}
+    values: 0+6x20
+  - series: http_requests_total{job="ok-api",status_code="200"}
+    values: 0+594x20
   - series: http_requests_total{job="task-api",status_code="500"}
     values: 0+60x20
   - series: http_requests_total{job="task-api",status_code="200"}
-    values: 0+600x20
+    values: 0+540x20
+  - series: http_requests_total{job="idle-api",status_code="500"}
+    values: 0+1x20
+  - series: http_requests_total{job="idle-api",status_code="200"}
+    values: 0+2x20
   alert_rule_test:
   - eval_time: 4m
     alertname: HighErrorRate
@@ -74,7 +85,9 @@ tests:
     - exp_labels:
         severity: critical
         job: task-api
-        status_code: "500"
       exp_annotations:
         summary: エラー率が高い
-        description: 5xx エラー率 100%
+        description: >-
+          task-api の 5xx エラー率 10%
+          （job 単位で 5xx / 全リクエストを集約。0.1 req/s 未満の低トラフィックでは判定しない）。
+          Runbook: docs/ops/monitoring.md#higherrorrate

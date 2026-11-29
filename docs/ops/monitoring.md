@@ -32,7 +32,7 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 ここにあるアラートはすべて `critical` か `warning` で、`summary` と、何をすればよいかと
 このページへのリンクを書いた `description` を持つ（`tests/test_monitoring_rules.py` で強制）。
 例外は aoi-system から無変更で引き継いだ `HighCPUUsage` / `ContainerDown` / `ScrapeTargetDown` /
-`SlowAPIResponses` / `HighErrorRate` で、annotation は live の文言のまま（テストで live と一致することを固定している）。
+`SlowAPIResponses` で、annotation は live の文言のまま（テストで live と一致することを固定している）。
 
 ## 何を監視しているか
 
@@ -71,7 +71,8 @@ aoi-system の `resource_alerts` にあった `HighMemoryUsage` は `container_m
 aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ対象も出していないメトリクスを使う
 ルールが 3 つあった（2026-11-29）。両グループを `rules/app-alerts.yml` / `rules/container-alerts.yml` に
 移して丸ごと置き換え、残りのルール（`ScrapeTargetDown`, `SlowAPIResponses`, `HighErrorRate`,
-`ContainerDown`）は式・`for`・ラベル・annotation・グループの `interval: 30s` まで無変更で引き継いだ。
+`ContainerDown`）は式・`for`・ラベル・annotation・グループの `interval: 30s` まで無変更で引き継いだ
+（`HighErrorRate` の式はその後 job 単位の集約に修正した。下の [HighErrorRate](#higherrorrate)）。
 
 - `ContainerUnhealthy`: cadvisor は `container_health_status` を出さない。`host-health-push.sh` が
   `docker inspect` の `.State.Health.Status` を `host_container_health{name,status}` として push し、
@@ -116,7 +117,7 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | ContainerUnhealthy | `host_container_health{status="unhealthy"} == 1` 3m | warning |
 | ScrapeTargetDown | `up == 0` 2m | critical |
 | SlowAPIResponses | `http_request_duration_seconds` の P95 > 2s 5m | warning |
-| HighErrorRate | 5xx の割合 > 5% 5m | critical |
+| HighErrorRate | job 単位の 5xx の割合 > 5%（0.1 req/s 以上の job のみ）5m | critical |
 
 ### HardshellWatchStale
 
@@ -312,8 +313,10 @@ Prometheus のスクレイプ対象が 2 分応答しない。live ルールを�
 
 ### HighErrorRate
 
-5xx の割合が 5% を超えた。live ルールを無変更で引き継いだ（式は同じラベルの系列同士を割るので、
-5xx の系列があると 100% になる。挙動の修正は別途）。対応は
+job 単位で集約した 5xx の割合（`sum by (job)` の 5xx / 全リクエスト）が 5% を超えた。
+リクエストが 0.1 req/s（5 分で 30 件）未満の job は、1 件の失敗で鳴らないよう判定しない。
+live から引き継いだ式は同じラベル（`status_code` を含む）の系列同士を割っていて、5xx が 1 件でも
+あれば 100% になっていたので修正した（`for: 5m`・severity・summary は live のまま）。対応は
 [`runbook-alerts.md`](runbook-alerts.md#higherrorrate)。
 
 ## インストール（オーナー、本番ツリーで）

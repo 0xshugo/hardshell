@@ -488,7 +488,8 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 
 ### HighErrorRate
 
-- **意味**: 5xx の割合が 5% を超えた（`task-api`）。
+- **意味**: job 単位で集約した 5xx の割合（5xx / 全リクエスト、5 分平均）が 5% を超えた（現状 `task-api`）。
+  リクエストが 0.1 req/s（5 分で 30 件）未満の job は判定しない。
 - **診断**:
   ```bash
   pq 'sum by (job) (rate(http_requests_total{status_code=~"5.."}[5m])) / sum by (job) (rate(http_requests_total[5m]))'
@@ -498,7 +499,8 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **原因**: デプロイ不良、DB / 依存サービスの停止。
 - **修正**: aoi-system のコンテナ再作成は `hardshell-ops apply-compose aoi-system`（あらもと）。アプリ修正は担当者。
 - **Tier**: 0 / 1–2
-- **誤検知**: 式は同じラベル（`status_code` を含む）の系列同士を割るので、5xx の系列は自分自身と比べられて 100% になる。実質「直近 5 分に 5xx が 1 件でもあれば鳴る」。2026-11-29 に live から無変更で引き継いだ（`sum by (job)` で集約する修正は別 PR）。
+- **誤検知**: 低トラフィックの job では数件の 5xx でも割合が跳ねるので、0.1 req/s 未満は判定しない（その間の 5xx は鳴らない。`docker logs` で見る）。
+  2026-11-29 までの live の式は同じラベル（`status_code` を含む）の系列同士を割っていたため、5xx が 1 件でもあれば 100% になっていた。`sum by (job)` で集約する形に修正済み。
 
 ### ContainerDown
 
