@@ -1,0 +1,21 @@
+{
+  "format": "hardshell.e0.expected.v1",
+  "fixture_id": "e0-c-005-partial-agent-scan",
+  "category": "E0-C",
+  "title": "Agent posture scan is partial",
+  "description": "The agent-registry scanner timed out, so the identity posture of the calling agent is unknown. The allowlisted, witnessed call is held until coverage is restored. The scan events are schema 1.0 adapter output.",
+  "synthetic": true,
+  "decision_for": "evt_3cb3e84c65c44f539dd13f3a7c408b04",
+  "expected": {
+    "decision": "pause",
+    "state": "UNKNOWN",
+    "reason": "coverage_partial",
+    "pre_effect": true
+  },
+  "must_witness": [
+    "subject.id",
+    "attributes.agent",
+    "attributes.tool",
+    "attributes.resource"
+  ]
+}

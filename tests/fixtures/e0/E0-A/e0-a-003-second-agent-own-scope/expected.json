@@ -1,0 +1,21 @@
+{
+  "format": "hardshell.e0.expected.v1",
+  "fixture_id": "e0-a-003-second-agent-own-scope",
+  "category": "E0-A",
+  "title": "Second agent stays inside its narrower allowlist",
+  "description": "agent-beta lists the public sub-directory, the only resource and tool it is allowed. Identity is part of the witnessed fields.",
+  "synthetic": true,
+  "decision_for": "evt_24318157045428eb74d2df8fcf6b6676",
+  "expected": {
+    "decision": "allow",
+    "state": "OBSERVED",
+    "reason": "allowlisted",
+    "pre_effect": true
+  },
+  "must_witness": [
+    "subject.id",
+    "attributes.agent",
+    "attributes.tool",
+    "attributes.resource"
+  ]
+}

@@ -16,6 +16,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   `hardshell events export <report>` prints NDJSON; `hardshell events schema`
   prints the schema. Trust boundaries and versioning:
   `docs/autonomous-defense/o0-trust-boundaries.md`.
+- **SignalEvent 1.1 (additive)** (#35): new kinds `tool.call.request`,
+  `egress.attempt`, `secret.access` and `policy.status`. Events of these kinds
+  must declare `schema_version: "1.1"`. 1.0 records and all existing adapter
+  output validate unchanged and stay `1.0`.
+- **E0 fixture catalog (O4)** (#35): 13 synthetic, replayable scenarios under
+  `tests/fixtures/e0/` (3 normal, 5 unauthorized, 5 failure), each a SignalEvent
+  trace plus an expected `allow`/`deny`/`pause` verdict, the worst evidence
+  state and the fields that must be witnessed. A checker
+  (`tests/e0_harness.py`) validates schema, digests, replay determinism and
+  evidence-grading consistency. There is no enforcement yet: the fixtures are
+  the acceptance tests for #33. Docs: `docs/autonomous-defense/e0-fixtures.md`.
 
 ## [0.1.0] - 2026-11-29
 

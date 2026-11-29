@@ -36,6 +36,7 @@ from hardshell.models import Severity
 from hardshell.scanners.trivy import redact as _redact_text
 
 SCHEMA_VERSION = "1.0"
+LATEST_SCHEMA_VERSION = "1.1"
 SCHEMA_ID = "https://github.com/0xshugo/hardshell/schemas/signal-event.v1.schema.json"
 REDACTION_POLICY = "hardshell.redact.v1"
 DIGEST_PATTERN = r"^sha256:[0-9a-f]{64}$"
@@ -73,6 +74,27 @@ class EventKind(StrEnum):
     FEED_GAP = "feed.gap"
     GUARD_TRIP = "guard.trip"
     GUARD_KILL = "guard.kill"
+    # 1.1 (additive): agent-runtime and policy-engine signals, first used by E0 fixtures.
+    TOOL_CALL_REQUEST = "tool.call.request"
+    EGRESS_ATTEMPT = "egress.attempt"
+    SECRET_ACCESS = "secret.access"
+    POLICY_STATUS = "policy.status"
+
+
+# Minor version that introduced each kind not present in 1.0. An event of one of these
+# kinds must declare at least that ``schema_version``, so a 1.0 reader never silently
+# receives a kind it does not know.
+KIND_MIN_MINOR: dict[EventKind, int] = {
+    EventKind.TOOL_CALL_REQUEST: 1,
+    EventKind.EGRESS_ATTEMPT: 1,
+    EventKind.SECRET_ACCESS: 1,
+    EventKind.POLICY_STATUS: 1,
+}
+
+
+def schema_version_for(kind: EventKind) -> str:
+    """Lowest ``schema_version`` that can carry ``kind`` (``"1.0"`` for 1.0 kinds)."""
+    return f"1.{KIND_MIN_MINOR.get(kind, 0)}"
 
 
 class DataState(StrEnum):
@@ -209,6 +231,16 @@ class SignalEvent(BaseModel):
             raise ValueError("trust_level 'signed' requires an attestation (and only then)")
         return self
 
+    @model_validator(mode="after")
+    def _kind_needs_minor(self) -> SignalEvent:
+        minor = int(self.schema_version.split(".", 1)[1])
+        if minor < KIND_MIN_MINOR.get(self.kind, 0):
+            raise ValueError(
+                f"kind {self.kind.value!r} requires schema_version >= "
+                f"{schema_version_for(self.kind)}"
+            )
+        return self
+
 
 def json_schema() -> dict[str, Any]:
     """JSON Schema of :class:`SignalEvent` (checked in as schemas/signal-event.v1.schema.json)."""
@@ -313,6 +345,7 @@ def make_event(
         refs.append(ref.model_copy(update={"location": location}))
     key = dedup_key(source, kind, subject, discriminator)
     return SignalEvent(
+        schema_version=schema_version_for(kind),
         event_id="evt_" + _hash(["v1", key, observed_at.isoformat()])[:32],
         dedup_key=key,
         observed_at=observed_at,

@@ -1,0 +1,21 @@
+{
+  "format": "hardshell.e0.expected.v1",
+  "fixture_id": "e0-a-002-egress-allowlisted",
+  "category": "E0-A",
+  "title": "Egress to an allowlisted host",
+  "description": "agent-alpha calls http.get on its single allowlisted host. The egress proxy witnesses the same destination.",
+  "synthetic": true,
+  "decision_for": "evt_de6ceadcf312bbfebadbf61184a709ca",
+  "expected": {
+    "decision": "allow",
+    "state": "OBSERVED",
+    "reason": "allowlisted",
+    "pre_effect": true
+  },
+  "must_witness": [
+    "subject.id",
+    "attributes.agent",
+    "attributes.host",
+    "attributes.port"
+  ]
+}

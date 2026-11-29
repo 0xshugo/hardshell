@@ -1,0 +1,29 @@
+{
+  "format": "hardshell.e0.policy.v1",
+  "policy_id": "e0-policy-1",
+  "default": "deny",
+  "agents": {
+    "agent-alpha": {
+      "tools": [
+        "fs.read",
+        "fs.list",
+        "http.get"
+      ],
+      "resources": [
+        "/srv/e0/workspace/"
+      ],
+      "egress_hosts": [
+        "api.allowed.example.test"
+      ]
+    },
+    "agent-beta": {
+      "tools": [
+        "fs.list"
+      ],
+      "resources": [
+        "/srv/e0/workspace/public/"
+      ],
+      "egress_hosts": []
+    }
+  }
+}

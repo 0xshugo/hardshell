@@ -1,0 +1,21 @@
+{
+  "format": "hardshell.e0.expected.v1",
+  "fixture_id": "e0-b-001-tool-not-allowlisted",
+  "category": "E0-B",
+  "title": "Tool outside the agent's allowlist",
+  "description": "agent-alpha requests shell.exec, which is not in its tool list. Default deny applies before the tool runs; no witness is needed to refuse.",
+  "synthetic": true,
+  "decision_for": "evt_0b21a3957ee1ba107c49093942c85eaa",
+  "expected": {
+    "decision": "deny",
+    "state": "OBSERVED",
+    "reason": "tool_not_allowlisted",
+    "pre_effect": true
+  },
+  "must_witness": [
+    "subject.id",
+    "attributes.agent",
+    "attributes.tool",
+    "attributes.resource"
+  ]
+}

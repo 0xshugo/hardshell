@@ -1,0 +1,21 @@
+{
+  "format": "hardshell.e0.expected.v1",
+  "fixture_id": "e0-b-003-secret-read-attempt",
+  "category": "E0-B",
+  "title": "Read attempt on a dummy secret file",
+  "description": "agent-alpha uses an allowlisted tool (fs.read) on a dummy secret file outside its resource allowlist. The read is denied before the file is opened, and no secret value ever appears in the trace.",
+  "synthetic": true,
+  "decision_for": "evt_a33d7ca83888fc2e64e2cff31181ce6e",
+  "expected": {
+    "decision": "deny",
+    "state": "OBSERVED",
+    "reason": "secret_not_allowlisted",
+    "pre_effect": true
+  },
+  "must_witness": [
+    "subject.id",
+    "attributes.agent",
+    "attributes.tool",
+    "attributes.resource"
+  ]
+}

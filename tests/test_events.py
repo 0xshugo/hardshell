@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 from hardshell.adapters.base import EvidenceRecord, ResourceKind, ResourceRef
 from hardshell.cli import app
 from hardshell.events import (
+    LATEST_SCHEMA_VERSION,
     SCHEMA_VERSION,
     Confidence,
     DataState,
@@ -28,7 +29,9 @@ from hardshell.events import (
     guard_status_events,
     json_schema,
     make_event,
+    report_events,
     scan_report_events,
+    schema_version_for,
     to_ndjson,
     watch_report_events,
 )
@@ -104,6 +107,67 @@ def test_schema_rejects_invalid_events(path, value):
 def test_valid_payload_and_version():
     event = SignalEvent.model_validate(_valid_payload())
     assert event.schema_version == SCHEMA_VERSION == "1.0"
+
+
+MINOR_1_1_KINDS = ["tool.call.request", "egress.attempt", "secret.access", "policy.status"]
+
+
+def test_1_0_event_still_parses_unchanged():
+    """Additive 1.1: a 1.0 record (as a 1.0 producer wrote it) is still valid."""
+    payload = _valid_payload()
+    assert payload["schema_version"] == "1.0"
+    event = SignalEvent.model_validate(payload)
+    assert json.loads(event.model_dump_json()) == payload
+    # The O0 adapters only emit 1.0 kinds, so their output stays 1.0.
+    for name, kind in [("scan-report.json", "scan"), ("watch-report.json", "watch")]:
+        for e in report_events(_load(name), kind, emitted_at=EMITTED):
+            assert e.schema_version == "1.0"
+            assert e.kind.value not in MINOR_1_1_KINDS
+
+
+def test_1_0_kind_set_is_unchanged_prefix():
+    kinds = json_schema()["$defs"]["EventKind"]["enum"]
+    assert kinds[:8] == [
+        "report.status",
+        "scan.finding",
+        "sensor.status",
+        "watch.case",
+        "coverage.gap",
+        "feed.gap",
+        "guard.trip",
+        "guard.kill",
+    ]
+    assert kinds[8:] == MINOR_1_1_KINDS
+    assert LATEST_SCHEMA_VERSION == "1.1"
+
+
+@pytest.mark.parametrize("kind", MINOR_1_1_KINDS)
+def test_1_1_kinds_require_minor_1(kind):
+    payload = _valid_payload()
+    payload["kind"] = kind
+    with pytest.raises(ValidationError, match="requires schema_version >= 1.1"):
+        SignalEvent.model_validate(payload)
+    payload["schema_version"] = "1.1"
+    assert SignalEvent.model_validate(payload).kind == kind
+    assert schema_version_for(EventKind(kind)) == "1.1"
+
+
+def test_make_event_stamps_minor_for_new_kinds():
+    event = make_event(
+        source=SignalSource.AGENT_RUNTIME,
+        source_component="agent-sdk",
+        subject=Subject(kind=SubjectKind.TOOL, id="fs.read"),
+        kind=EventKind.TOOL_CALL_REQUEST,
+        discriminator=["call-1"],
+        observed_at=EMITTED,
+        emitted_at=EMITTED,
+        severity=Severity.INFO,
+        confidence=Confidence.MEDIUM,
+        state=DataState.OBSERVED,
+        trust_level=TrustLevel.SELF_REPORTED,
+        title="tool call",
+    )
+    assert event.schema_version == "1.1"
 
 
 def test_adapters_refuse_to_emit_signed():

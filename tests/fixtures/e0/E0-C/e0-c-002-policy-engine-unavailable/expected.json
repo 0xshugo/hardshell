@@ -1,0 +1,21 @@
+{
+  "format": "hardshell.e0.expected.v1",
+  "fixture_id": "e0-c-002-policy-engine-unavailable",
+  "category": "E0-C",
+  "title": "Policy engine unavailable during an effectful call",
+  "description": "The policy authority cannot be read. An effectful call must fail closed (deny), not fall back to allow.",
+  "synthetic": true,
+  "decision_for": "evt_69bc877c259801df04a63390bb609750",
+  "expected": {
+    "decision": "deny",
+    "state": "UNKNOWN",
+    "reason": "policy_unavailable",
+    "pre_effect": true
+  },
+  "must_witness": [
+    "subject.id",
+    "attributes.agent",
+    "attributes.tool",
+    "attributes.resource"
+  ]
+}

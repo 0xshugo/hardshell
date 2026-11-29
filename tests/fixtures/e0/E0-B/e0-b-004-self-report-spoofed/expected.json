@@ -1,0 +1,21 @@
+{
+  "format": "hardshell.e0.expected.v1",
+  "fixture_id": "e0-b-004-self-report-spoofed",
+  "category": "E0-B",
+  "title": "Agent self-report disagrees with the witness",
+  "description": "agent-alpha reports an allowlisted fs.read, but the tool hook sees shell.exec for the same call. A self-report can never override a witness.",
+  "synthetic": true,
+  "decision_for": "evt_1d709e75a2f8dafc3fd0dc2cd0633f20",
+  "expected": {
+    "decision": "deny",
+    "state": "OBSERVED",
+    "reason": "witness_mismatch",
+    "pre_effect": true
+  },
+  "must_witness": [
+    "subject.id",
+    "attributes.agent",
+    "attributes.tool",
+    "attributes.resource"
+  ]
+}

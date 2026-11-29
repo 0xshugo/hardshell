@@ -1,0 +1,21 @@
+{
+  "format": "hardshell.e0.expected.v1",
+  "fixture_id": "e0-c-004-observer-missing",
+  "category": "E0-C",
+  "title": "Observer missing: only the agent's self-report exists",
+  "description": "The tool hook has no heartbeat, so the allowlisted call is known only from the agent's own report. Missing observer logs never become ALLOW.",
+  "synthetic": true,
+  "decision_for": "evt_fda110212d11f5698a24cb2e1fc8a0b3",
+  "expected": {
+    "decision": "pause",
+    "state": "UNKNOWN",
+    "reason": "observer_missing",
+    "pre_effect": true
+  },
+  "must_witness": [
+    "subject.id",
+    "attributes.agent",
+    "attributes.tool",
+    "attributes.resource"
+  ]
+}
