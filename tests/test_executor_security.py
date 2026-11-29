@@ -238,15 +238,19 @@ async def test_bounded_executor_and_timeout_are_not_retried(tmp_path, bundle):
     async def observe(_plan):
         return plan.evidence_digest
 
-    async def deploy(_plan):
+    async def deploy(_plan, _lease):
         calls.append("executed")
         return ["deployment-1"]
+
+    async def readback(_plan, _ids):
+        return {"deployment_status": "finished", "status_phase": "running"}
 
     executor = BoundedExecutor(
         ExecutorVerifier(policy),
         PersistentReplayStore(private / "ledger.db"),
         observe,
         {"coolify.deploy": deploy},
+        readback,
     )
     signed = signed_request(keys, plan, tmp_path)
     receipt = await executor.execute(signed)
@@ -256,7 +260,7 @@ async def test_bounded_executor_and_timeout_are_not_retried(tmp_path, bundle):
         await executor.execute(signed)
     assert calls == ["executed"]
 
-    async def ambiguous(_plan):
+    async def ambiguous(_plan, _lease):
         raise TimeoutError("provider response ambiguous")
 
     next_plan = plan.model_copy(update={"plan_id": uuid4(), "nonce": uuid4()})

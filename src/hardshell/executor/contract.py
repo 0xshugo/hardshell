@@ -23,6 +23,7 @@ PLAN_DOMAIN = b"HCAP-v0.2/plan\x00"
 APPROVAL_DOMAIN = b"HCAP-v0.2/approval\x00"
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _OPERATION = re.compile(r"^[a-z][a-z0-9_.-]{2,95}$")
+_POST_STATE_KEY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
 class KeyPurpose(StrEnum):
@@ -51,6 +52,27 @@ class AuthorizedPlan(BaseModel):
     approval_id: str = Field(min_length=1, max_length=128)
     issued_at: datetime
     expires_at: datetime
+    # Facts the executor must read back after the effect before it releases the
+    # resource lease (#26). None means the adapter's default for the operation.
+    # Omitted from the signed bytes when None, so plans signed before this field
+    # existed keep verifying.
+    expected_post_state: dict[str, str | int | bool] | None = None
+
+    @field_validator("expected_post_state")
+    @classmethod
+    def validate_post_state(
+        cls, value: dict[str, str | int | bool] | None
+    ) -> dict[str, str | int | bool] | None:
+        if value is None:
+            return value
+        if not value or len(value) > 16:
+            raise ValueError("expected_post_state must have 1..16 facts")
+        for key, item in value.items():
+            if not _POST_STATE_KEY.fullmatch(key):
+                raise ValueError("invalid expected_post_state key")
+            if isinstance(item, str) and len(item) > 256:
+                raise ValueError("expected_post_state value too long")
+        return value
 
     @field_validator("policy_digest", "evidence_digest")
     @classmethod
@@ -78,6 +100,8 @@ class AuthorizedPlan(BaseModel):
 def payload_bytes(plan: AuthorizedPlan) -> bytes:
     """Versioned, deterministic wire encoding; reject NaN and non-JSON data."""
     data = plan.model_dump(mode="json")
+    if data.get("expected_post_state") is None:
+        data.pop("expected_post_state", None)
     return json.dumps(
         data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")

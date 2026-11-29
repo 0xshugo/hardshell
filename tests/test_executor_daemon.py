@@ -107,12 +107,26 @@ class Harness:
             self.observed += 1
             return self.evidence
 
-        async def deploy(_plan):
+        async def deploy(_plan, lease=None):
             self.calls.append("deploy")
+            self.fences.append(lease.fence if lease else None)
             return ["deployment-1"]
 
+        # Post-effect readback (#26): matches the default coolify.deploy expectation.
+        self.post_state = {"deployment_status": "finished", "status_phase": "running"}
+
+        async def readback(_plan, _change_ids):
+            self.readbacks += 1
+            return dict(self.post_state)
+
+        self.fences: list[int | None] = []
+        self.readbacks = 0
         self.executor = BoundedExecutor(
-            ExecutorVerifier(policy), self.replay, observe, {"coolify.deploy": deploy}
+            ExecutorVerifier(policy),
+            self.replay,
+            observe,
+            {"coolify.deploy": deploy},
+            readback,
         )
         self.pushed: list[str] = []
 
@@ -720,7 +734,7 @@ async def test_audit_failure_downgrades_dry_run(harness, bundle, tmp_path, monke
 async def test_unexpected_observer_error_is_denied(harness, bundle, tmp_path):  # noqa: F811
     keys_, plan, _ = bundle
 
-    async def crash(_plan):
+    async def crash(_plan, *_args):
         raise RuntimeError("bug with secret-ish detail")
 
     harness.set_observer(crash)
@@ -744,7 +758,7 @@ async def test_ledger_unavailable_denies_apply(apply_harness, bundle, tmp_path):
 async def test_handler_error_is_unknown_and_latches(apply_harness, bundle, tmp_path):  # noqa: F811
     keys_, plan, _ = bundle
 
-    async def explode(_plan):
+    async def explode(_plan, *_args):
         raise RuntimeError("provider returned garbage")
 
     apply_harness.set_handler(explode)
@@ -760,9 +774,10 @@ async def test_handler_error_is_unknown_and_latches(apply_harness, bundle, tmp_p
         envelope(signed_request(keys_, nxt, tmp_path), "apply"), ME
     )
     assert blocked["reason"] == "unknown_outcome_latched"
-    # Dry runs stay available for diagnosis.
+    # Dry runs are still evaluated, and report that the resource lease is latched (#26).
     dry = await apply_harness.daemon.handle(envelope(signed_request(keys_, nxt, tmp_path)), ME)
-    assert dry["decision"] == DRY_RUN_OK
+    assert dry["decision"] == DENIED
+    assert dry["reason"] == "resource_locked"
 
 
 async def test_ledger_failure_after_effect_is_unknown(apply_harness, bundle, tmp_path, monkeypatch):  # noqa: F811
@@ -778,7 +793,8 @@ async def test_ledger_failure_after_effect_is_unknown(apply_harness, bundle, tmp
     assert response["decision"] == UNKNOWN
     assert response["receipt"]["error_code"] == "ledger_record_failed"
     assert apply_harness.calls == ["deploy"]
-    assert apply_harness.status_of(plan) == "claimed"
+    # The plan is latched UNKNOWN together with its resource lease (#26).
+    assert apply_harness.status_of(plan) == "unknown"
 
 
 # --------------------------------------------------------- network partition
@@ -790,7 +806,7 @@ async def test_partition_during_observe_denies_without_claim(state, bundle, tmp_
         state, policy, plan.evidence_digest, apply_enabled=True, observe_timeout_seconds=0.05
     )
 
-    async def hang(_plan):
+    async def hang(_plan, *_args):
         await asyncio.sleep(5)
         return plan.evidence_digest
 
@@ -810,7 +826,7 @@ async def test_partition_during_write_is_unknown_never_success(state, bundle, tm
         state, policy, plan.evidence_digest, apply_enabled=True, handler_timeout_seconds=0.05
     )
 
-    async def hang(_plan):
+    async def hang(_plan, *_args):
         await asyncio.sleep(5)
         return ["never"]
 

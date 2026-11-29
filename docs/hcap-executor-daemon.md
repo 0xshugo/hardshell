@@ -1,7 +1,8 @@
 # HCAP G2 — Hardened Executor Daemon
 
-Status: design + slice 1 (daemon skeleton, dry-run only). Refs #23 (with #25 folded in).
-Related: #26 (resource leases / TOCTOU), #27 (independent attestation).
+Status: design + slice 1 (daemon skeleton, dry-run only) + #26 resource leases
+(§5a). Refs #23 (with #25 folded in).
+Related: #26 (resource leases / TOCTOU, landed in §5a), #27 (independent attestation).
 Builds on: [executor-security-contract-v0.2.md](executor-security-contract-v0.2.md),
 [control-adapter-protocol.md](control-adapter-protocol.md).
 
@@ -33,10 +34,11 @@ manages.
 | Disk full / ledger or audit unavailable | I/O errors | Ledger error before the claim means deny. Audit failure before the effect means deny. Ledger or audit failure after the effect means UNKNOWN plus `audit_degraded`. |
 | Operator wants everything to stop now | — | Kill switch: `hardshell-ops.STOP` or the executor's own `STOP` denies every request, checked on arrival and again under the execution lock. |
 | Root / Docker daemon compromise | Full host | **Out of scope.** Root can subvert any local verifier. Independent attestation is #27, and off-host audit (§6) limits silent rewriting. |
+| Two different valid plans for the same app, or a stale holder | Both signed and approved; a slow or paused executor process | Durable per-resource lease with a fencing token, taken in the claim transaction; the second plan is denied `resource_locked`; the commit is a compare-and-set on the token; the lease is released only after a matching readback (§5a). |
 
-Non-goals for G2: serialization of *different* plans on the same resource across
-nodes (#26), TPM/IMA attestation (#27), rollback (Coolify adapter has
-`supports_rollback=False`).
+Non-goals for G2: serialization across *nodes* (the lease lives in the node-local
+ledger; one VPS, one executor), TPM/IMA attestation (#27), rollback (Coolify
+adapter has `supports_rollback=False`).
 
 ## 2. Process model
 
@@ -131,8 +133,11 @@ roots or credentials, and never sets `apply_enabled`.
 
 Evaluation order (`ExecutorDaemon.handle`): peer → kill switch → size → request
 rate → parse → apply flag → [execution lock] → (apply) kill switch again, UNKNOWN
-latch, durable quota, replay pre-check, audit intent → `BoundedExecutor` (observe
-fresh evidence → verify → claim → handler) → receipt.
+latch, durable quota, audit intent, replay pre-check, resource-lease pre-check →
+`BoundedExecutor` (observe fresh evidence → verify → claim + lease in one
+transaction → handler with fencing token → fenced commit → post-effect readback →
+release or latch) → receipt. A dry run runs the same checks up to the lease
+pre-check and never claims.
 
 ## 4. Trust bootstrap and key custody
 
@@ -174,7 +179,101 @@ fresh evidence → verify → claim → handler) → receipt.
 - `claims_since()` for the **durable apply quota** (default 4/hour, 12/day), which
   survives restarts.
 
+- the `leases` and `lease_fence` tables of §5a (same file, same permissions).
+
 The `UNKNOWN.latch` file sits next to it in `/var/lib/hardshell-executor`.
+
+## 5a. Resource leases, fencing and readback (#26)
+
+The replay barrier stops the *same* plan from running twice. Leases stop two
+*different* valid plans from acting on the same provider resource, and stop a slow
+or paused holder from committing after it lost the resource.
+
+- **Key:** `(adapter_id, resource_kind, resource_id)`, one row in `leases` per
+  locked resource, in the replay database (WAL, `synchronous=FULL`, 0600).
+- **Acquire:** inside the replay claim's `BEGIN IMMEDIATE` transaction. The claim
+  row is inserted first (a duplicate plan is denied as before); then, if any lease
+  row exists for the resource (held, UNKNOWN or expired), the whole transaction
+  rolls back and the plan is denied with reason **`resource_locked`**. Nothing is
+  consumed, so the plan can be resubmitted once the resource is free. The daemon
+  also checks read-only before the claim, for apply and dry run.
+- **Lease row:** fencing token (`fence`, from a single counter in `lease_fence`
+  that only ever increases, even when rows are deleted), `plan_id`, holder pid,
+  `acquired_at`, `expires_at` (wall clock, so it survives restarts), `state`
+  (`held` or `unknown`) and `reason`.
+- **TTL:** `handler_timeout_seconds + readback_timeout_seconds +
+  lease_margin_seconds` (defaults 30 + 120 + 30 = 180 s), i.e. the longest a plan
+  can legitimately run plus a margin.
+- **No blind TTL reuse:** an expired lease still blocks the resource. Expiry only
+  means its holder can no longer commit; an operator must reconcile it.
+- **Fencing:** the handler is called as `handler(plan, lease)`.
+  `CoolifyWriteHandler` sends the token as `X-Hardshell-Fencing-Token` and refuses a
+  lease that does not cover the plan. Coolify has no compare-and-swap, so it
+  ignores the header; the token is enforced on our side: the commit
+  (`record_outcome`) is a compare-and-set that requires the row to still carry the
+  holder's fence and plan id, be `held` and be unexpired. A stale holder gets
+  `fencing_token_stale`, its plan becomes UNKNOWN and it cannot release the lease.
+- **Post-effect readback:** after an accepted effect the executor re-observes the
+  resource (`CoolifyReadback`, read token only: waits for the queued deployment to
+  reach a terminal state, then reads the application status) and compares it with
+  the plan's expected post-state. The expectation is the signed
+  `expected_post_state` of the plan if present, otherwise the adapter default:
+  `coolify.deploy` → `{"deployment_status": "finished", "status_phase": "running"}`,
+  `coolify.restart` → `{"status_phase": "running"}`. Every expected fact must be
+  present and equal. `expected_post_state` is omitted from the signed bytes when
+  unset, so plans signed before it existed still verify.
+- **Release:** only when the readback matches, by a compare-and-delete on the
+  fence. A mismatch (`readback_mismatch`), a timeout (`readback_timeout`), an
+  error or no configured readback (`readback_unavailable`), a release that lost
+  the race with expiry (`lease_release_failed`) or any handler UNKNOWN marks the
+  lease **and** the plan UNKNOWN and keeps the lease latched. The daemon's global
+  `UNKNOWN.latch` is set as before.
+- **Receipt and audit:** the receipt carries two evidence records,
+  `hardshell.executor.readback` (expected, observed, verdict) and
+  `hardshell.executor.lease` (fence, state, expiry); the daemon copies both into the
+  `request.decision` audit record. The status is still `accepted` at best.
+- **Crash:** a process that dies while holding a lease leaves the row (`held`, then
+  expired) and the claim `claimed`. A restarted daemon sees it and keeps denying
+  the resource. `TimeoutStopSec=45s` is shorter than the default readback window,
+  so a stop during readback can also leave a lease behind, which is the safe
+  direction.
+- **Audit log, two writers:** `AuditLog.append` now takes an exclusive `flock` and
+  re-reads the chain tail before each record, so the daemon and `reconcile` can
+  both append without breaking the hash chain.
+
+### Reconciliation: `hardshell executor reconcile`
+
+```sh
+# list UNKNOWN and expired leases (read-only apart from an audit record)
+sudo -u hardshell-exec hardshell executor reconcile
+# clear one, after checking the app in Coolify
+echo <plan-id> | sudo tee /etc/hardshell-executor/reconcile.ack   # root-owned, 0644
+sudo -u hardshell-exec hardshell executor reconcile --plan-id <plan-id>
+# or, as root, with an operator acknowledgement
+sudo hardshell executor reconcile --plan-id <plan-id> --operator shugo
+```
+
+Fail closed:
+
+- Listing shows only UNKNOWN and expired leases and writes a `reconcile.list`
+  record.
+- Clearing needs `--plan-id` (a canonical UUID) **and** either `--operator NAME`
+  with euid 0, or an acknowledgement file (default
+  `/etc/hardshell-executor/reconcile.ack`, `--ack-file` to change) that is a regular
+  file, not a symlink, owned by root, not group- or world-writable, and lists that
+  plan id on its own line. Anything else is refused (exit 8).
+- Only an UNKNOWN or expired lease can be cleared; a live lease is refused because
+  its holder may still commit.
+- Every action is audited: `reconcile.denied` for each refusal, `reconcile.intent`
+  before the change (if that write fails, nothing is cleared) and
+  `reconcile.cleared` after it. Clearing deletes the lease row and marks the claim
+  `reconciled`; the fence counter keeps increasing, so the old holder's token can
+  never become current again.
+- Run as root, reconcile hands any `-wal`/`-shm` files back to the ledger owner so
+  the daemon can still open its ledger.
+- Clearing records the operator's judgement; it does not verify the provider
+  itself. Remove the daemon's `UNKNOWN.latch` separately once every UNKNOWN is
+  reconciled.
 
 ## 6. Audit forwarding
 
@@ -207,8 +306,11 @@ The `UNKNOWN.latch` file sits next to it in `/var/lib/hardshell-executor`.
 | Requests (all modes) | 12/min | in-memory sliding window, so floods can't burn CPU on `openssl` |
 | Applies | 4/hour, 12/day | durable, counted from the ledger |
 | In-flight executions | 1 | asyncio lock (node-local serialization) |
+| Resource leases | 1 plan per resource | durable, fenced, in the ledger (§5a) |
 | Observe timeout | 10 s | deny, no claim |
 | Handler timeout | 30 s | UNKNOWN |
+| Readback timeout | 120 s (poll 5 s) | UNKNOWN, lease latched |
+| Lease TTL | handler + readback + 30 s margin | expired holder cannot commit |
 
 **Kill switch:** `stop_files` defaults to `/etc/aoifuture/hardshell-ops.STOP` and
 `/etc/hardshell-executor/STOP`. If any exists (including a dangling symlink), every
@@ -230,8 +332,11 @@ readback and deletes the file. Dry runs stay available.
 | Observe | timeout, HTTP error, no evidence source | `denied` (`evidence_unavailable` or the reason) |
 | Verify | signature, keys, scope, expiry, evidence drift | `denied` |
 | Pre-claim | ledger unreadable, quota, audit intent write | `denied` |
+| Claim | another plan holds, latched or left an expired lease on the resource | `denied` (`resource_locked`), nothing consumed |
 | Handler | timeout, connect/reset, 5xx, bad JSON, any exception | `unknown` + latch |
 | Post-handler | ledger record fails | `unknown` (`error_code=ledger_record_failed`) + latch |
+| Post-handler | lease expired or replaced before commit | `unknown` (`fencing_token_stale`) + latch |
+| Readback | mismatch, timeout, error, none configured | `unknown` (`readback_*`), lease and plan UNKNOWN + latch |
 | Post-handler | audit write fails | the true decision + `;audit_degraded` |
 | Unexpected exception anywhere | | `denied` if the ledger shows no claim, otherwise `unknown` |
 
@@ -290,15 +395,16 @@ monitoring, fail-closed mutation).
    `apply_enabled` false, both STOP paths configured, root-controlled and not hidden
    by `InaccessiblePaths=`, the main process running as `hardshell-exec`, and
    `hardshell-broker` as the only client. Exit 6 if any check fails.
-3. Reconciliation tooling: `hardshell executor reconcile <plan_id>` does the Coolify
-   readback, moves the ledger from unknown to verified or failed, and clears the latch
-   with an audit record.
+3. Reconciliation tooling: **partly landed with #26** (`hardshell executor reconcile`,
+   §5a: list, fail-closed clear, audit). Still open: an automatic Coolify readback
+   inside reconcile, and clearing the global `UNKNOWN.latch` with an audit record.
 4. In-process Ed25519 (drop the `openssl` fork) → `NoExecPaths=/` lockdown; pinned
    dependency hashes (`pip --require-hashes`) for the venv.
 5. Off-host audit shipping + Prometheus alert rules for executor metrics.
 6. Solo Guardian broker integration (approval signing, policy bundle delivery,
    revocation feed).
-7. #26 resource-scoped leases; #27 attestation gate before `apply_enabled`.
+7. ~~#26 resource-scoped leases~~ (landed, §5a); #27 attestation gate before
+   `apply_enabled`.
 8. Go-live gate: enable apply for one enrolled app (Postiz canary) after a security
    review, a failure-injection drill (kill switch, partition, revocation) on the host,
    and Shugo's sign-off.
