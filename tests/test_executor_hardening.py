@@ -22,6 +22,7 @@ from hardshell.executor.hardening import (
     RECEIPT_SCHEMA,
     Identity,
     build_receipt,
+    check_service_user,
     parse_exposure,
     write_receipt,
 )
@@ -112,8 +113,27 @@ def identity(members: list[str] | None = None) -> Identity:
     )
 
 
-def receipt_for(host, systemd: FakeSystemd, *, members=None, **config) -> dict:
+class FakeClock:
+    """Monotonic clock that only moves when the code under test sleeps."""
+
+    def __init__(self, on_sleep=None) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+        self.on_sleep = on_sleep
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+        if self.on_sleep is not None:
+            self.on_sleep(len(self.sleeps))
+
+
+def receipt_for(host, systemd: FakeSystemd, *, members=None, clock=None, **config) -> dict:
     root, sock_path, proc = host
+    clock = clock or FakeClock()
     if not systemd.socket_props["Listen"]:
         systemd.socket_props["Listen"] = f"{config.get('socket_path', sock_path)} (Stream)"
     return build_receipt(
@@ -125,6 +145,8 @@ def receipt_for(host, systemd: FakeSystemd, *, members=None, **config) -> dict:
         trusted_uids=(os.getuid(),),
         proc=proc,
         now=datetime(2026, 11, 30, tzinfo=UTC),
+        sleep=clock.sleep,
+        clock=clock,
     )
 
 
@@ -268,7 +290,63 @@ def test_service_not_running_or_wrong_user_fails(host):
     assert statuses(receipt_for(host, systemd))["service_user"] == "fail"
     _, _, proc = host
     (proc / "4242" / "status").write_text("Uid:\t0\t0\t0\t0\n")
-    assert statuses(receipt_for(host, FakeSystemd(pid=4242)))["service_user"] == "fail"
+    clock = FakeClock()
+    receipt = receipt_for(host, FakeSystemd(pid=4242), clock=clock)
+    check = next(c for c in receipt["checks"] if c["name"] == "service_user")
+    assert check["status"] == "fail"
+    # Retried for about 10 s, then gave up.
+    assert check["observed"]["retries"] == len(clock.sleeps) == 20
+    assert 9.5 <= clock.now <= 10.0
+
+
+def test_service_user_waits_for_setuid_after_restart(host):
+    # Right after `systemctl restart`, a Type=simple MainPID can still be uid 0.
+    _, _, proc = host
+    status = proc / "4242" / "status"
+    status.write_text("Name:\thardshell\nUid:\t0\t0\t0\t0\n")
+    want = os.getuid()  # the fake maps hardshell-exec to the test uid (977 on the host)
+
+    def flip(n_sleeps: int) -> None:
+        if n_sleeps == 3:
+            status.write_text(f"Name:\thardshell\nUid:\t{want}\t{want}\t{want}\t{want}\n")
+
+    clock = FakeClock(on_sleep=flip)
+    receipt = receipt_for(host, FakeSystemd(pid=4242), clock=clock)
+    check = next(c for c in receipt["checks"] if c["name"] == "service_user")
+    assert check["status"] == "pass", check
+    assert check["observed"]["retries"] == 3
+    assert check["observed"]["uids"] == [str(want)] * 4
+
+
+def test_service_user_flips_from_root_to_977(host):
+    _, _, proc = host
+    status = proc / "4242" / "status"
+    status.write_text("Uid:\t0\t0\t0\t0\n")
+
+    def flip(n_sleeps: int) -> None:
+        status.write_text("Uid:\t977\t977\t977\t977\n")
+
+    ident = Identity(
+        uid_of={EXEC_USER: 977}.__getitem__,
+        gid_of=lambda name: os.getgid(),
+        group_members=lambda name: [],
+    )
+    clock = FakeClock(on_sleep=flip)
+    check = check_service_user(
+        UNIT, ident, FakeSystemd(pid=4242), proc, sleep=clock.sleep, clock=clock
+    )
+    assert check.ok and check.observed["retries"] == 1
+    assert check.observed["uids"] == ["977"] * 4
+
+
+def test_wrong_unit_user_is_not_retried(host):
+    systemd = FakeSystemd(pid=4242)
+    systemd.props["User"] = "root"
+    clock = FakeClock()
+    receipt = receipt_for(host, systemd, clock=clock)
+    check = next(c for c in receipt["checks"] if c["name"] == "service_user")
+    assert check["status"] == "fail" and check["observed"]["retries"] == 0
+    assert clock.sleeps == []
 
 
 def test_login_user_in_client_group_fails(host):

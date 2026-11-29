@@ -1,0 +1,13 @@
+# /etc/tmpfiles.d/hardshell-drop.conf
+# Installed ONLY by `install-hardshell-broker.sh --enable-drop` (docs/hcap-broker.md §4).
+#
+# sshd ChrootDirectory for hardshell-drop: root-owned, not group/other writable.
+# Its only entry is the mount point /var/lib/hardshell-drop/inbox, created by the
+# bind mount unit (var-lib-hardshell\x2ddrop-inbox.mount). The mount point is
+# deliberately NOT listed here: a "d" line would chown/chmod whatever is mounted
+# there, i.e. the real broker inbox.
+d /var/lib/hardshell-drop                     0755 root root -
+# Root-owned key file (sshd AuthorizedKeysFile). "f" creates it EMPTY and never
+# truncates it: with no key nobody can log in, so the account stays inert.
+d /etc/ssh/hardshell-drop                     0755 root root -
+f /etc/ssh/hardshell-drop/authorized_keys     0644 root root -

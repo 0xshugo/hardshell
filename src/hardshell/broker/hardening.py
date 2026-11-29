@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from hardshell.broker.drop import DropHost, check_retention, drop_checks
 from hardshell.broker.inbox import (
     BROKER_USER,
     DEFAULT_CONFIG_PATH,
@@ -217,8 +218,15 @@ def build_receipt(
     identity: Identity | None = None,
     trusted_uids: Sequence[int] = (0,),
     now: datetime | None = None,
+    drop: bool = False,
+    drop_host: DropHost | None = None,
 ) -> dict[str, Any]:
+    """``drop`` = the operator enabled the hardshell-drop sftp account (--enable-drop).
+
+    Without it the receipt asserts the drop account is fully absent (inert).
+    """
     ident = identity or Identity.system()
+    host = drop_host or DropHost()
     checks = [
         check_systemd_analyze(unit, threshold, runner),
         check_service_identity(unit, ident, runner),
@@ -235,7 +243,10 @@ def build_receipt(
             check_drop_identity(config, ident),
             check_mode(config),
             check_stop_paths(config, unit, runner),
+            check_retention(config.spool_dir, host, runner),
         ]
+        inbox = host.spool_inbox or config.dir("inbox")
+        checks += drop_checks(inbox, host, runner, enabled=drop)
     ok = all(c.ok for c in checks)
     return {
         "schema_version": RECEIPT_SCHEMA,
@@ -244,6 +255,7 @@ def build_receipt(
         "unit": unit,
         "path_unit": path_unit,
         "config_path": str(config_path),
+        "drop_enabled": drop,
         "result": "pass" if ok else "fail",
         "checks": [c.as_dict() for c in checks],
     }

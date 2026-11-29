@@ -1,0 +1,27 @@
+# Bind the broker inbox into the hardshell-drop sftp chroot.
+# Installed ONLY by `install-hardshell-broker.sh --enable-drop`, under the escaped
+# name /etc/systemd/system/var-lib-hardshell\x2ddrop-inbox.mount
+# (systemd-escape --path --suffix=mount /var/lib/hardshell-drop/inbox).
+#
+# sshd needs a root-owned chroot, and the broker's spool root is broker-owned, so
+# the inbox is shown inside the chroot by a bind mount. The broker never uses this
+# path: it claims files by renaming them from /var/spool/hardshell-broker/inbox to
+# .../work on the spool's own mount, so a rename never crosses mounts.
+# If the mount is absent, the chroot shows an empty root-owned 0755 directory and
+# uploads fail (fail closed).
+[Unit]
+Description=Hardshell drop chroot: bind-mount the broker inbox
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/hcap-broker.md
+ConditionPathIsDirectory=/var/spool/hardshell-broker/inbox
+RequiresMountsFor=/var/spool/hardshell-broker/inbox
+After=systemd-tmpfiles-setup.service
+
+[Mount]
+What=/var/spool/hardshell-broker/inbox
+Where=/var/lib/hardshell-drop/inbox
+Type=none
+Options=bind,nosuid,nodev,noexec
+DirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

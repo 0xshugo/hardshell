@@ -14,6 +14,7 @@ import re
 import socket
 import stat
 import subprocess
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -246,7 +247,14 @@ def _show(unit: str, prop: str, runner: Runner) -> str | None:
     return out.strip() if rc == 0 else None
 
 
-def check_service_user(unit: str, ident: Identity, runner: Runner, proc: Path) -> Check:
+SERVICE_USER_RETRY_SECONDS = 10.0
+SERVICE_USER_RETRY_INTERVAL = 0.5
+
+
+def _service_user_once(
+    unit: str, ident: Identity, runner: Runner, proc: Path
+) -> tuple[Check, bool]:
+    """One look at the unit and its MainPID. The flag says whether a retry may help."""
     user = _show(unit, "User", runner)
     pid_text = _show(unit, "MainPID", runner)
     observed: dict[str, Any] = {"User": user, "MainPID": pid_text}
@@ -256,23 +264,60 @@ def check_service_user(unit: str, ident: Identity, runner: Runner, proc: Path) -
     try:
         want_uid = ident.uid_of(EXEC_USER)
     except KeyError:
-        return Check("service_user", False, f"user {EXEC_USER} does not exist", observed)
+        return Check("service_user", False, f"user {EXEC_USER} does not exist", observed), False
+    # Only process-level problems can clear on their own: right after a restart a
+    # Type=simple service briefly runs as root before systemd drops to User=.
+    transient = False
     pid = int(pid_text) if pid_text and pid_text.isdigit() else 0
     if pid <= 0:
         problems.append("service is not running")
+        transient = True
     else:
         try:
             status = (proc / str(pid) / "status").read_text()
         except OSError as exc:
             problems.append(f"cannot read process status ({type(exc).__name__})")
+            transient = True
         else:
             uids = next((ln.split()[1:] for ln in status.splitlines() if ln.startswith("Uid:")), [])
             observed["uids"] = uids
             if not uids or any(int(u) != want_uid for u in uids):
                 problems.append(f"process uids {uids} != {want_uid}")
-    return Check(
+                transient = True
+    if user != EXEC_USER:
+        transient = False
+    check = Check(
         "service_user", not problems, "; ".join(problems) or f"runs as {EXEC_USER}", observed
     )
+    return check, transient
+
+
+def check_service_user(
+    unit: str,
+    ident: Identity,
+    runner: Runner,
+    proc: Path,
+    *,
+    retry_seconds: float = SERVICE_USER_RETRY_SECONDS,
+    interval: float = SERVICE_USER_RETRY_INTERVAL,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> Check:
+    """Check MainPID's uids, retrying process-level failures for up to ``retry_seconds``.
+
+    A unit restarted just before ``--verify`` can still be between fork and setuid.
+    The number of retries is recorded in ``observed["retries"]``.
+    """
+    deadline = clock() + retry_seconds
+    retries = 0
+    while True:
+        check, transient = _service_user_once(unit, ident, runner, proc)
+        if check.ok or not transient or clock() + interval > deadline:
+            break
+        sleep(interval)
+        retries += 1
+    check.observed["retries"] = retries
+    return check
 
 
 def check_client_group(config: ExecutorDaemonConfig, ident: Identity) -> Check:
@@ -317,6 +362,9 @@ def build_receipt(
     trusted_uids: Sequence[int] = (0,),
     proc: Path = Path("/proc"),
     now: datetime | None = None,
+    retry_seconds: float = SERVICE_USER_RETRY_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     ident = identity or Identity.system()
     checks = [check_systemd_analyze(unit, threshold, runner)]
@@ -333,7 +381,11 @@ def build_receipt(
             check_stop_paths(config, unit, runner),
             check_client_group(config, ident),
         ]
-    checks.append(check_service_user(unit, ident, runner, proc))
+    checks.append(
+        check_service_user(
+            unit, ident, runner, proc, retry_seconds=retry_seconds, sleep=sleep, clock=clock
+        )
+    )
     ok = all(c.ok for c in checks)
     return {
         "schema_version": RECEIPT_SCHEMA,

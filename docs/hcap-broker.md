@@ -1,6 +1,7 @@
 # HCAP broker
 
-Status: slice 1 (module, units, installer, receipt). Not installed. Refs #23.
+Status: slice 2 (sftp delivery account `hardshell-drop`, 90-day retention, receipt
+checks for both). Not installed. Refs #23.
 Builds on: [hcap-executor-daemon.md](hcap-executor-daemon.md) (§2 and §3 define the
 broker as the only executor client), [control-adapter-protocol.md](control-adapter-protocol.md),
 [executor-security-contract-v0.2.md](executor-security-contract-v0.2.md).
@@ -51,6 +52,22 @@ Threat notes:
 | `…/rejected` | `hardshell-broker` | 0700 | Content failed the pre-check |
 | `…/quarantine` | `hardshell-broker` | 0700 | Anything odd at the file level |
 | `/var/log/hardshell-broker/broker.jsonl` | `hardshell-broker` | 0640, `chattr +a` | Hash-chained log |
+
+Delivery side (only after `--enable-drop`, §4):
+
+| Path | Owner | Mode | Purpose |
+| --- | --- | --- | --- |
+| `/var/lib/hardshell-drop` | `root:root` | 0755 | sshd `ChrootDirectory` for `hardshell-drop`. sshd requires it and every parent to be root-owned and not group/other writable, which the broker-owned spool root is not |
+| `/var/lib/hardshell-drop/inbox` | (the inbox) | (1730) | Bind mount of `/var/spool/hardshell-broker/inbox` (`var-lib-hardshell\x2ddrop-inbox.mount`, `nosuid,nodev,noexec`). The chroot's only entry; the sftp session starts here (`-d /inbox`) |
+| `/etc/ssh/hardshell-drop/authorized_keys` | `root:root` | 0644 | `AuthorizedKeysFile` for the account; created empty |
+| `/etc/ssh/sshd_config.d/60-hardshell-drop.conf` | `root:root` | 0644 | `Match User hardshell-drop` drop-in |
+
+The broker never uses the chroot path. It claims files by renaming
+`/var/spool/hardshell-broker/inbox/<name>` to `/var/spool/hardshell-broker/work/…`,
+both on the spool's own mount, so the bind mount never puts a rename across two
+mounts (which would fail with `EXDEV`). The `.path` unit's inotify watch is on the
+inode, so uploads through the bind mount trigger it. If the mount is missing, the
+chroot shows an empty root-owned 0755 directory and uploads fail (fail closed).
 
 The task brief suggested an inbox owned `hardshell-broker:hardshell-broker 0770`.
 This design uses a separate drop group with 1730 instead. With group
@@ -111,14 +128,15 @@ the run stops with exit 7.
 
 ## 4. Delivery and ownership policy
 
-**Ownership (decided here, Shugo to confirm):** an inbox file is accepted only if
+**Ownership (decided by Shugo, 2026-11-30):** an inbox file is accepted only if
 its owner uid is on the broker allowlist (`allowed_owner_users`, default
 `["hardshell-drop"]`, plus `allowed_owner_uids`) **and** is a system account
 (1 ≤ uid ≤ `owner_uid_max`, default 999). Root and login users (uid ≥ 1000, so
 `shugo`) are never accepted, even if listed. Root is also refused at config
 validation. A file that fails this check goes to `quarantine/` with
 `owner_not_allowed`. Until the `hardshell-drop` account exists, nothing is
-accepted (fail closed).
+accepted (fail closed). `hardshell-drop` is a sysusers system account (uid < 1000)
+and is on the default allowlist, so its uploads pass this rule unchanged.
 
 **Delivery contract:** write the bundle under a dot-name in the inbox, then rename it
 to `<something>.json` (for example sftp `put plan.json .plan.json.part` followed by
@@ -126,20 +144,58 @@ to `<something>.json` (for example sftp `put plan.json .plan.json.part` followed
 the path unit could fire on a half-written file. That file would be rejected as
 `invalid_json`, never forwarded.
 
-**Channel options (open question for Shugo):**
+**Channel (decided by Shugo, 2026-11-30): SSH push to the sftp-only system
+account `hardshell-drop`.** Installed only by
+`install-hardshell-broker.sh --enable-drop`; the default install creates none of it.
 
-1. *Push over SSH (simplest):* a dedicated system account `hardshell-drop`
-   (uid < 1000, member of `hardshell-broker-drop` only). Its `authorized_keys` holds
-   only the relay's key, with `restrict,command="internal-sftp"`. sshd uses
-   `Match User hardshell-drop` → `ForceCommand internal-sftp`, no TTY or
-   forwarding. The relay (Solo Guardian, or Shugo's laptop for the canary) uploads
-   with the rename convention above. A chroot is optional: the account can't read
-   anything useful, and the drop group grants no listing.
-2. *Pull over HTTPS (later):* a small `hardshell-drop` timer service fetches signed
-   bundles from the Solo Guardian relay over Tailscale and writes them with the same
-   rename convention. This keeps inbound SSH out of the picture but adds an egress
-   allowance and a relay credential on the host.
+- **Account** (`operations/systemd/hardshell-drop.sysusers`): system uid, shell
+  `/usr/sbin/nologin`, home `/`, no password (sysusers writes a locked `!*`), its
+  own private primary group, and `hardshell-broker-drop` as its only supplementary
+  group. `internal-sftp` runs inside sshd, so the nologin shell is never executed.
+- **sshd** (`operations/ssh/sshd_config.d/60-hardshell-drop.conf`, generated from
+  `hardshell.broker.drop.render_sshd_dropin`, a test keeps them equal):
+  `Match User hardshell-drop` with `ForceCommand internal-sftp -u 0033 -l INFO -d /inbox`,
+  `ChrootDirectory /var/lib/hardshell-drop`,
+  `AuthorizedKeysFile /etc/ssh/hardshell-drop/authorized_keys`,
+  `AuthorizedKeysCommand none`, `AuthenticationMethods publickey`,
+  `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `PermitTTY no`,
+  `PermitTunnel no`, `PermitUserRC no`, `X11Forwarding no`, `AllowTcpForwarding no`,
+  `AllowAgentForwarding no`, `AllowStreamLocalForwarding no`, `GatewayPorts no`,
+  `DisableForwarding yes`, then `Match all` so the block cannot leak into anything
+  included later. Checked against OpenSSH 9.6p1 with `sshd -T`.
+- **Why umask 0033, not 0007:** the broker owns the inbox directory but not the
+  uploaded file, and it is in neither of `hardshell-drop`'s groups, so it reads
+  uploads through the *other* bits. `0007` would strip `o+r` and every delivery
+  would be quarantined as `unreadable`. `0033` turns a 0644/0666 upload into 0644
+  and removes every write and exec bit for group and other. Nobody else can reach
+  the file anyway: the spool root is 0710 and the inbox 1730, so only the broker
+  and the drop group can traverse them.
+- **Keys:** one line per relay key in the root-owned key file, each restricted and
+  pinned to the relay's address:
 
+  ```
+  restrict,from="100.101.102.103" ssh-ed25519 AAAA... solo-guardian-relay
+  ```
+
+  `restrict` turns off every forwarding, the pty and `~/.ssh/rc` even if sshd
+  allowed them; `from=` limits where the key works (the Tailscale address of the
+  relay, or Shugo's laptop for the canary). The file ships empty, so the account
+  stays inert until root adds a key. `--verify` fails on a key without `restrict`
+  or `from=`.
+- **Upload:** `sftp -i <key> hardshell-drop@<host>`, then
+  `put plan.json .plan.json.part`, `chmod 644 .plan.json.part` (only needed if the
+  local file is not world-readable), `rename .plan.json.part plan.json`. The session
+  cannot list the inbox, read back other files or leave the chroot.
+- **Residual risk:** an sftp handle stays open after the broker claims the file, so
+  the courier could still change bytes it wrote. It gains nothing: the broker reads
+  the file once, and the executor verifies both signatures on what was read.
+- **Host prerequisites:** `/etc/ssh/sshd_config` must `Include
+  /etc/ssh/sshd_config.d/*.conf` (the installer refuses otherwise). If the host
+  restricts logins with `AllowUsers`/`AllowGroups`, `hardshell-drop` must be added
+  there by hand; `--verify` reports it. A locked password (`!…`) needs `UsePAM yes`
+  (the Ubuntu default) for public-key login.
+
+A later HTTPS pull from the relay remains possible with the same rename convention.
 Either way the delivery agent is only a courier: it never holds signing keys, and
 a stolen courier credential gives no ability to sign.
 
@@ -160,6 +216,14 @@ a stolen courier credential gives no ability to sign.
   `hardshell_broker_last_run_timestamp`. Best effort, never a gate. Suggested
   alerts (follow-up): any `quarantined` increase, `unknown` increase, and
   `inbox_pending > 0` for more than 15 minutes.
+- **Retention (decided by Shugo, 2026-11-30): 90 days** for `done/`, `rejected/`
+  and `quarantine/` (files and their `.result.json` sidecars), never for `inbox/`,
+  `work/` or `deferred/`. It is a tmpfiles.d age (`90d` on those three `d` lines in
+  `hardshell-broker.tmpfiles`) applied by `systemd-tmpfiles-clean.timer`, not an
+  in-process prune, so nothing is written to `broker.jsonl` when a file ages out.
+  The log keeps every file's sha256, outcome and ids for good, so an aged-out file
+  stays traceable. Age counts from the newest of atime, mtime and ctime; the rename
+  into the outcome directory sets ctime, so a file lives 90 days after it settled.
 
 ## 6. Units and hardening
 
@@ -191,14 +255,27 @@ sudo operations/install-hardshell-broker.sh --dry-run    # prints every step
 sudo operations/install-hardshell-broker.sh              # inert install
 sudo systemctl enable --now hardshell-broker.path hardshell-broker.timer
 sudo operations/install-hardshell-broker.sh --verify     # receipt
+
+# delivery account, only when Shugo's relay key is ready to enrol:
+sudo operations/install-hardshell-broker.sh --enable-drop --dry-run
+sudo operations/install-hardshell-broker.sh --enable-drop
+sudo operations/install-hardshell-broker.sh --enable-drop --verify
 ```
+
+`--enable-drop` adds steps 6–9: the sysusers account, the chroot and the empty
+root-owned key file (tmpfiles), the bind mount (enabled and started), and the sshd
+drop-in. The drop-in is installed, then `sshd -t` must pass; if it fails the
+previous file is restored (or the new one removed) and sshd is not reloaded.
+Otherwise `systemctl try-reload-or-restart ssh.service` (`--sshd-unit` to change).
+It never writes a key.
 
 The executor must be installed first: it provides the `hardshell-broker` user, its
 membership in `hardshell-exec-clients`, and the venv. The installer creates the
 empty drop group, the spool and log directories, the example config (`dry_run`,
 only if absent) and the append-only log. It installs the three units and never
-enables or starts them, creates the delivery account, or adds anyone (and never
-`shugo`) to any group.
+enables or starts them. Without `--enable-drop` it creates no delivery account and
+touches no sshd config. It never adds a login user (`shugo`) to any group and never
+writes a key.
 
 `--verify` writes `/var/lib/hardshell-broker/hardening-receipt.json` and exits 6
 on any failure. It checks: systemd-analyze ≤ 2.0 SAFE/OK; oneshot as
@@ -206,20 +283,41 @@ on any failure. It checks: systemd-analyze ≤ 2.0 SAFE/OK; oneshot as
 active and watching the inbox; spool and log owners and modes; the drop group
 holding only allow-listed system accounts (no root, no login user) with
 `owner_uid_max` ≤ 999; mode `dry_run`; and both STOP paths configured,
-root-controlled and not hidden by `InaccessiblePaths=`.
+root-controlled and not hidden by `InaccessiblePaths=`; and the retention rule
+(`90d` on `done/rejected/quarantine`, `-` on `inbox/work/deferred`,
+`systemd-tmpfiles-clean.timer` active). Without `--enable-drop` it also checks that
+nothing of the drop account exists (no user, no sysusers file, no mount unit, no
+sshd drop-in), so a half install fails. With `--enable-drop` (`--drop` on
+`hardshell broker hardening-receipt`) it checks instead: `drop_account` (system uid,
+nologin shell, `/etc/shadow` field locked with no hash, groups exactly
+`hardshell-broker-drop` plus its private group), `drop_sshd` (`sshd -T -C
+user=hardshell-drop` prints the expected `forcecommand`, `chrootdirectory`,
+`authorizedkeysfile`, `authenticationmethods publickey`, `passwordauthentication no`
+and every forwarding/TTY/tunnel setting `no`, and `AllowUsers`/`AllowGroups`/
+`DenyUsers` do not lock the account out), `drop_chroot` (chroot and parents
+root-owned, not group/other writable, only `inbox` inside, and that entry is the
+same inode as the spool inbox, i.e. the bind mount is live) and
+`drop_authorized_keys` (root-owned file and directory; every key has `restrict`
+and `from=`; zero keys passes as inert). The receipt records `drop_enabled`.
 
-## 8. Open questions for Shugo
+## 8. Decisions (Shugo, 2026-11-30) and open questions
 
-1. **Delivery channel** from Solo Guardian / Business: SSH push to a restricted
-   `hardshell-drop` sftp account (recommended for the canary), or an HTTPS pull
-   from the relay? (§4)
-2. **Inbox ownership:** confirm the drop-group design (1730,
-   `hardshell-broker-drop`) instead of `hardshell-broker:hardshell-broker 0770`,
-   and the rule that only allow-listed system accounts may own inbox files, so
+Decided:
+
+1. **Delivery channel:** SSH push to the sftp-only system account
+   `hardshell-drop` (chrooted `internal-sftp`, public key only, no forwarding).
+   Installed only with `--enable-drop`; inert until root enrols the relay key. (§4)
+2. **Inbox ownership:** `1730 hardshell-broker:hardshell-broker-drop` (write-only
+   drop group), and inbox files are accepted only from allow-listed system accounts;
    `shugo` and other login users are always quarantined. (§2, §4)
-3. **Mode for the canary:** the broker forwards `dry_run` until its config says
+3. **Retention:** 90 days for `done/`, `rejected/` and `quarantine/` through
+   tmpfiles.d; `inbox/`, `work/` and `deferred/` never age out. (§5)
+
+Still open:
+
+4. **Mode for the canary:** the broker forwards `dry_run` until its config says
    `apply`, and that config change is a second root step next to the executor's
    `apply_enabled`. Keep both, or drop the broker-side switch?
-4. **Retention:** `done/`, `rejected/` and `quarantine/` grow without limit. Should
-   tmpfiles age them out (e.g. 90 days), or should the off-host witness ship them
-   first?
+5. **Relay address for `from=`** on the first key (Solo Guardian relay or Shugo's
+   laptop for the canary), and whether the off-host witness should ship outcome
+   files before the 90-day cleanup.
