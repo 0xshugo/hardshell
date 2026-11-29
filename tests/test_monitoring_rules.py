@@ -34,7 +34,6 @@ CARRIED_OVER = {
     "ContainerDown",
     "ScrapeTargetDown",
     "SlowAPIResponses",
-    "HighErrorRate",
 }
 # Files whose annotations may use $value (the promtool tests pin inputs that render exactly).
 VALUE_ALLOWED = {RESOURCE_RULES, CONTAINER_RULES, APP_RULES}
@@ -178,17 +177,6 @@ LIVE_CARRIED = {
             "description": "P95 レイテンシ {{ $value }}s",
         },
     },
-    "HighErrorRate": {
-        "alert": "HighErrorRate",
-        "expr": 'rate(http_requests_total{status_code=~"5.."}[5m]) / rate(http_requests_total[5m])'
-        " > 0.05",
-        "for": "5m",
-        "labels": {"severity": "critical"},
-        "annotations": {
-            "summary": "エラー率が高い",
-            "description": "5xx エラー率 {{ $value | humanizePercentage }}",
-        },
-    },
 }
 # No scrape target exports these metrics (no postgres_exporter / redis_exporter).
 REMOVED_DEAD_RULES = {"DBConnectionPoolHigh", "RedisMemoryHigh"}
@@ -213,8 +201,8 @@ def test_app_rules_drop_dead_rules_and_keep_the_rest_unchanged() -> None:
     assert group["interval"] == "30s"
     rules = {r["alert"]: r for r in _alerts(APP_RULES)}
     assert set(rules) == {"ScrapeTargetDown", "SlowAPIResponses", "HighErrorRate"}
-    for name, rule in rules.items():
-        assert rule == LIVE_CARRIED[name], name
+    for name in ("ScrapeTargetDown", "SlowAPIResponses"):
+        assert rules[name] == LIVE_CARRIED[name], name
     used: set[str] = set()
     for path in RULE_FILES:
         for rule in _alerts(path):
@@ -226,6 +214,23 @@ def test_app_rules_drop_dead_rules_and_keep_the_rest_unchanged() -> None:
         "redis_memory_max_bytes",
     ):
         assert metric not in used, f"{metric}: nothing exports it"
+
+
+def test_high_error_rate_aggregates_per_job_with_traffic_guard() -> None:
+    rule = next(r for r in _alerts(APP_RULES) if r["alert"] == "HighErrorRate")
+    expr = " ".join(rule["expr"].split())
+    assert expr == (
+        'sum by (job) (rate(http_requests_total{status_code=~"5.."}[5m]))'
+        " / sum by (job) (rate(http_requests_total[5m])) > 0.05"
+        " and sum by (job) (rate(http_requests_total[5m])) > 0.1"
+    )
+    # for / labels / summary are kept from the live rule.
+    assert rule["for"] == "5m"
+    assert rule["labels"] == {"severity": "critical"}
+    assert rule["annotations"]["summary"] == "エラー率が高い"
+    desc = rule["annotations"]["description"]
+    assert "{{ $value | humanizePercentage }}" in desc
+    assert "job 単位" in desc and "0.1 req/s" in desc
 
 
 def test_no_absolute_count_alerts_remain() -> None:

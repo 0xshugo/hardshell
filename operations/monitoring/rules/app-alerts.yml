@@ -5,9 +5,10 @@
 # (merge-alert-groups.py swaps the group by name and keeps every other group).
 # Install: operations/monitoring/apply-monitoring.sh. Runbook: docs/ops/runbook-alerts.md.
 #
-# ScrapeTargetDown, SlowAPIResponses and HighErrorRate are carried over unchanged from the
-# live group (expression, for, labels, annotations and the 30s group interval as of
-# 2026-11-29, GET /api/v1/rules).
+# ScrapeTargetDown and SlowAPIResponses are carried over unchanged from the live group
+# (expression, for, labels, annotations and the 30s group interval as of 2026-11-29,
+# GET /api/v1/rules). HighErrorRate keeps the live for/labels/summary but its expression
+# was fixed to aggregate per job (see the comment on the rule).
 #
 # Removed (2026-11-29): DBConnectionPoolHigh (pg_stat_database_numbackends) and
 # RedisMemoryHigh (redis_memory_used_bytes / redis_memory_max_bytes). No scrape target
@@ -37,11 +38,20 @@ groups:
           summary: API レスポンス遅延
           description: 'P95 レイテンシ {{ $value }}s'
 
+      # Error ratio per scrape job. The live rule divided each 5xx series by itself (same
+      # labels incl. status_code), so any single 5xx read as 100%. The traffic guard
+      # (> 0.1 req/s = 30 requests per 5m) keeps one failed request on an idle job from paging.
       - alert: HighErrorRate
-        expr: rate(http_requests_total{status_code=~"5.."}[5m]) / rate(http_requests_total[5m]) > 0.05
+        expr: >-
+          sum by (job) (rate(http_requests_total{status_code=~"5.."}[5m]))
+          / sum by (job) (rate(http_requests_total[5m])) > 0.05
+          and sum by (job) (rate(http_requests_total[5m])) > 0.1
         for: 5m
         labels:
           severity: critical
         annotations:
           summary: エラー率が高い
-          description: '5xx エラー率 {{ $value | humanizePercentage }}'
+          description: >-
+            {{ $labels.job }} の 5xx エラー率 {{ $value | humanizePercentage }}
+            （job 単位で 5xx / 全リクエストを集約。0.1 req/s 未満の低トラフィックでは判定しない）。
+            Runbook: docs/ops/monitoring.md#higherrorrate
