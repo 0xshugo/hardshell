@@ -194,8 +194,8 @@ def test_nuclei_build_cmd_filters_invalid_targets():
     args = scanner._build_cmd(["https://example.com", "file:///etc/passwd", "not-a-url"])
 
     assert args[:2] == ["nuclei", "-jsonl"]
-    assert "-u" in args
-    assert "https://example.com" in args
+    targets = [args[i + 1] for i, arg in enumerate(args) if arg == "-u"]
+    assert targets == ["https://example.com"]
     assert "file:///etc/passwd" not in args
 
 
