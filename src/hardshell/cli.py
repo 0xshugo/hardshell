@@ -646,6 +646,59 @@ def executor_audit_verify_command(
     typer.echo(f"audit chain ok: {count} records")
 
 
+@executor_app.command(name="reconcile")
+def executor_reconcile_command(
+    plan_id: Annotated[
+        str | None,
+        typer.Option("--plan-id", help="Clear the UNKNOWN/expired lease of this plan"),
+    ] = None,
+    operator: Annotated[
+        str | None,
+        typer.Option("--operator", help="Operator acknowledgement (root only)"),
+    ] = None,
+    ack_file: Annotated[
+        Path,
+        typer.Option("--ack-file", help="Root-owned file listing plan ids root allows clearing"),
+    ] = Path("/etc/hardshell-executor/reconcile.ack"),
+    config: Annotated[
+        Path, typer.Option("--config", "-c", help="Root-owned daemon config JSON")
+    ] = _EXECUTOR_CONFIG,
+    ledger: Annotated[
+        Path | None, typer.Option("--ledger", help="Override the config's ledger path")
+    ] = None,
+    audit_log: Annotated[
+        Path | None, typer.Option("--audit-log", help="Override the config's audit log")
+    ] = None,
+) -> None:
+    """List UNKNOWN/expired resource leases, or clear one (fail closed, audited).
+
+    Without --plan-id: list only. With --plan-id: also needs --operator (as root) or a
+    root-owned --ack-file naming the plan. Exit 8 when refused.
+    """
+    from hardshell.executor.daemon import AuditLog, AuditUnavailable, load_config
+    from hardshell.executor.reconcile import ReconcileRefused, clear_lease, list_leases
+    from hardshell.executor.replay import PersistentReplayStore
+    from hardshell.executor.verify import ExecutorDenied
+
+    try:
+        if ledger is None or audit_log is None:
+            cfg = load_config(config)
+            ledger = ledger or cfg.ledger_path
+            audit_log = audit_log or cfg.audit_log_path
+        store = PersistentReplayStore(ledger)
+        audit = AuditLog(audit_log)
+        if plan_id is None:
+            if operator is not None:
+                raise ReconcileRefused("--operator needs --plan-id")
+            result: object = {"leases": list_leases(store, audit)}
+        else:
+            result = clear_lease(store, audit, plan_id, operator=operator, ack_file=ack_file)
+    except (ReconcileRefused, ExecutorDenied, AuditUnavailable, ValueError) as exc:
+        typer.echo(json.dumps({"result": "refused", "reason": str(exc)}))
+        raise typer.Exit(8) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 @executor_app.command(name="hardening-receipt")
 def executor_hardening_receipt_command(
     config: Annotated[

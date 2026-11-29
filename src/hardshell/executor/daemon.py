@@ -103,6 +103,11 @@ class ExecutorDaemonConfig(BaseModel):
     applies_per_day: int = Field(default=12, ge=0, le=500)
     observe_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
     handler_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
+    # Post-effect readback before the resource lease is released (#26).
+    readback_timeout_seconds: float = Field(default=120.0, gt=0, le=900)
+    readback_poll_seconds: float = Field(default=5.0, gt=0, le=60)
+    # Lease TTL = handler timeout + readback timeout + this margin.
+    lease_margin_seconds: float = Field(default=30.0, ge=5, le=600)
     pushgateway_url: str | None = None
     coolify_base_url: str | None = None
     coolify_allow_private_http: bool = False
@@ -327,12 +332,16 @@ class AuditLog:
             return GENESIS_HASH
         try:
             with open(self.path, "rb") as handle:
-                handle.seek(0, os.SEEK_END)
-                size = handle.tell()
-                handle.seek(max(0, size - 65_536))
-                lines = [line for line in handle.read().splitlines() if line.strip()]
+                return self._tail_hash(handle.fileno())
         except OSError as exc:
             raise AuditUnavailable("audit log unreadable") from exc
+
+    @staticmethod
+    def _tail_hash(fd: int) -> str:
+        size = os.fstat(fd).st_size
+        start = max(0, size - 65_536)
+        data = os.pread(fd, size - start, start)
+        lines = [line for line in data.splitlines() if line.strip()]
         if not lines:
             return GENESIS_HASH
         try:
@@ -345,18 +354,30 @@ class AuditLog:
         return value
 
     def append(self, event: str, **fields: Any) -> str:
-        record = {"at": self.clock().isoformat(), "event": event, **fields, "prev": self._prev}
-        digest = hashlib.sha256(_canonical(record)).hexdigest()
-        line = json.dumps({**record, "hash": digest}, ensure_ascii=False, sort_keys=True) + "\n"
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        """Append one record under an exclusive flock, chained to the CURRENT tail.
+
+        The daemon and `hardshell executor reconcile` may both write; re-reading the
+        tail under the lock keeps the chain intact with more than one writer.
+        """
+        import fcntl
+
+        flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         flags |= getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open(self.path, flags, 0o640)
             try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                prev = self._tail_hash(fd)
+                record = {"at": self.clock().isoformat(), "event": event, **fields, "prev": prev}
+                digest = hashlib.sha256(_canonical(record)).hexdigest()
+                line = (
+                    json.dumps({**record, "hash": digest}, ensure_ascii=False, sort_keys=True)
+                    + "\n"
+                )
                 os.write(fd, line.encode("utf-8"))
                 os.fsync(fd)
             finally:
-                os.close(fd)
+                os.close(fd)  # also drops the flock
         except (OSError, ValueError) as exc:
             raise AuditUnavailable("audit log write failed") from exc
         self._prev = digest
@@ -445,12 +466,21 @@ async def push_executor_metrics(text: str, pushgateway_url: str, *, timeout: flo
 
 
 def _with_timeout(
-    fn: Callable[[AuthorizedPlan], Awaitable[Any]], seconds: float
-) -> Callable[[AuthorizedPlan], Awaitable[Any]]:
-    async def bounded(plan: AuthorizedPlan) -> Any:
-        return await asyncio.wait_for(fn(plan), timeout=seconds)
+    fn: Callable[..., Awaitable[Any]], seconds: float
+) -> Callable[..., Awaitable[Any]]:
+    async def bounded(*args: Any) -> Any:
+        return await asyncio.wait_for(fn(*args), timeout=seconds)
 
     return bounded
+
+
+def lease_ttl_seconds(config: ExecutorDaemonConfig) -> float:
+    """The longest a plan may legitimately hold its resource lease."""
+    return (
+        config.handler_timeout_seconds
+        + config.readback_timeout_seconds
+        + config.lease_margin_seconds
+    )
 
 
 class ExecutorDaemon:
@@ -494,6 +524,8 @@ class ExecutorDaemon:
             name: _with_timeout(handler, config.handler_timeout_seconds)
             for name, handler in executor.handlers.items()
         }
+        executor.readback_timeout_seconds = config.readback_timeout_seconds
+        executor.lease_ttl_seconds = lease_ttl_seconds(config)
 
     # ----------------------------------------------------------------- state
     def peer_allowed(self, peer: PeerCredentials) -> bool:
@@ -561,6 +593,12 @@ class ExecutorDaemon:
                 "external_change_ids": receipt.get("external_change_ids"),
                 "error_code": receipt.get("error_code"),
             }
+            for item in receipt.get("evidence") or ():
+                source = item.get("source") if isinstance(item, dict) else None
+                if source == "hardshell.executor.lease":
+                    audit_fields["lease"] = item.get("facts")
+                elif source == "hardshell.executor.readback":
+                    audit_fields["readback"] = item.get("facts")
         try:
             self.audit.append("request.decision", **audit_fields)
         except AuditUnavailable:
@@ -646,6 +684,10 @@ class ExecutorDaemon:
             return self._respond(
                 request_id, peer, DENIED, "duplicate plan or nonce", mode=mode, request=signed
             )
+        try:
+            self.executor.check_resource_free(plan)
+        except ExecutorDenied as exc:
+            return self._respond(request_id, peer, DENIED, str(exc), mode=mode, request=signed)
         return self._respond(
             request_id,
             peer,
@@ -692,6 +734,11 @@ class ExecutorDaemon:
 
         if self.executor.replay.is_consumed(signed.plan):
             return deny("duplicate plan or nonce")
+        try:
+            # A different plan may hold the lease on this resource (#26).
+            self.executor.check_resource_free(signed.plan)
+        except ExecutorDenied as exc:
+            return deny(str(exc))
         try:
             receipt = await self.executor.execute(signed)
         except ExecutorDenied as exc:
@@ -1007,7 +1054,7 @@ def build_daemon(
     from hardshell.adapters.base import ResourceKind, ResourceRef
     from hardshell.adapters.coolify import CoolifyAdapter
     from hardshell.executor.contract import ExecutorLocalPolicy, evidence_digest
-    from hardshell.executor.coolify import CoolifyWriteHandler
+    from hardshell.executor.coolify import CoolifyReadback, CoolifyWriteHandler
     from hardshell.executor.replay import PersistentReplayStore
     from hardshell.executor.verify import ExecutorVerifier
 
@@ -1019,7 +1066,13 @@ def build_daemon(
     replay = PersistentReplayStore(config.ledger_path)
 
     read_token = read_credential("coolify-read-token", credentials_dir)
+    readback = None
     if config.coolify_base_url and read_token:
+        readback = CoolifyReadback(
+            config.coolify_base_url,
+            read_token,
+            poll_interval_seconds=config.readback_poll_seconds,
+        )
         observer_adapter = CoolifyAdapter(config.coolify_base_url, read_token)
 
         async def observe(plan: AuthorizedPlan) -> str:
@@ -1052,7 +1105,7 @@ def build_daemon(
         )
         handlers = {"coolify.deploy": handler, "coolify.restart": handler}
 
-    executor = BoundedExecutor(ExecutorVerifier(policy), replay, observe, handlers)
+    executor = BoundedExecutor(ExecutorVerifier(policy), replay, observe, handlers, readback)
     return ExecutorDaemon(config, executor, audit=AuditLog(config.audit_log_path))
 
 
