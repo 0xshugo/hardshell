@@ -37,7 +37,7 @@ class ScanConfig(BaseModel):
         default_factory=lambda: ["system"],
         description=(
             "Scanners to run (system, ssl, agent-registry, tool-mcp, "
-            "secret-config, trivy, grype, lynis, nuclei)"
+            "secret-config, trivy, trivy-image, grype, lynis, nuclei)"
         ),
     )
     enrich: bool = Field(default=False)
@@ -46,6 +46,25 @@ class ScanConfig(BaseModel):
     output: str | None = Field(default=None)
 
     trivy_target: str = Field(default="/")
+    trivy_cache_dir: str | None = Field(
+        default=None,
+        description="Shared trivy --cache-dir for the trivy and trivy-image scanners "
+        "(default: trivy's own, i.e. $HOME/.cache/trivy of the scanning user)",
+    )
+    trivy_image_timeout_seconds: int = Field(
+        default=600, ge=30, description="Per-image trivy image timeout"
+    )
+    trivy_image_budget_seconds: int = Field(
+        default=2700,
+        ge=60,
+        description="Overall wall-clock budget for trivy-image; unscanned images are skipped",
+    )
+    trivy_image_parallelism: int = Field(
+        default=1,
+        ge=1,
+        le=2,
+        description="Concurrent trivy image processes (1-2; small VPS)",
+    )
     nuclei_targets: list[str] = Field(default_factory=list)
     ssl_cert_paths: list[str] = Field(
         default_factory=list,

@@ -7,6 +7,25 @@
    cd /home/shugo/hardshell
    ./bin/scan.sh --enrich
    ```
+   - weekly は daily のスキャナに加えて `trivy-image`（稼働中コンテナのイメージ CVE）、`grype`、`lynis` を回す。
+     host の `trivy`（rootfs）は `/var/lib/docker` を除外しているので、**コンテナ内の CVE は `trivy-image` でしか見えない**。
+   - `trivy-image` の対象: `docker ps` に出る稼働コンテナのイメージを image ID で重複排除（2026-11 時点で約 53 コンテナ / 約 50 イメージ）。
+     trivy はローカル Docker デーモンからのみ読む（`--image-src docker`、レジストリから pull しない）。逐次実行、1 イメージ 10 分で打ち切り、全体 45 分予算。
+   - 所要時間の目安（見積もり。本番での実測は初回 weekly の `elapsed_seconds` で確認する）:
+     レイヤーキャッシュ（trivy の cache dir。root cron なので `/root/.cache/trivy`、rootfs スキャンと共有）が温まった 2 回目以降は
+     1 イメージ数秒〜20 秒、合計 5〜15 分。初回は稼働イメージ合計約 25 GB を Docker から書き出して解析するため、
+     大きいイメージ（ollama 約 5 GB、dify-worker / dify-api 約 3 GB）は 1 つ 2〜5 分、合計 15〜40 分。予算 45 分を超えた分は `budget_exhausted` で次週に回る。
+     trivy はイメージを一時 tar に書き出すので `/tmp` に最大イメージ分（約 5 GB）の空きが要る。
+   - カバレッジ確認（timeout / 予算切れ / 失敗したイメージ）:
+     ```bash
+     jq '.scanner_evidence["trivy-image"] | {coverage, images_total, images_scanned, images_skipped, images_failed, elapsed_seconds, skipped, failures: [.failures[] | {image_ref, reason}]}' reports/weekly-<date>.json
+     ```
+   - イメージ別の critical / KEV（どのコンテナが使っているか付き）と、ホスト側 finding の場所（`location` = trivy の PkgPath / Target）:
+     ```bash
+     jq -r '.findings[] | select(.scanner=="trivy-image" and (.severity=="critical" or .in_cisa_kev)) | [.id, .metadata.image_ref, (.metadata.containers|join(",")), .affected, .current_version, (.fixed_version//"-"), .location] | @tsv' reports/weekly-<date>.json
+     jq -r '.findings[] | select(.scanner=="trivy") | [.id, .affected, .location] | @tsv' reports/weekly-<date>.json
+     ```
+     イメージの CVE は再ビルド / 上流タグ更新で直す（`operations/playbooks/` の承認付き手順で。ここから docker recreate はしない）。
 2. **Discord weekly** — `bin/discord-status.sh build/reports/<latest>.json weekly`
 3. **early-warning / Discord 通知健全性**
    ```bash

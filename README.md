@@ -26,6 +26,8 @@ Third-party Python packages can register adapters through the `hardshell.adapter
 - **MCP/tool posture scanner** — Network egress allowlists and audit logging for MCP servers
 - **Secret config scanner** — Plaintext and unscoped credential metadata checks
 - **External scanner wrappers** — Trivy, Grype, Lynis, Nuclei (auto-detected, graceful skip if missing)
+- **Container image CVE scan** — `trivy-image` scans the images of running containers (read-only, local Docker daemon only, de-duplicated by image ID, per-image timeout + overall budget); findings carry image ref/ID, container names and the in-image path
+- **Traceable findings** — trivy findings keep the package path / Target (`location`) so a host or image CVE can be traced to the file or venv it lives in
 - **Safer scanner execution** — Argument-based subprocess execution to reduce command injection risk from scan targets
 - **Input hardening for web scans** — Nuclei targets are validated (`http/https`) before execution
 - **Resilient AI analysis** — LLM (`claude -p`) analysis has a timeout to avoid long hangs on low-resource VPS
@@ -110,6 +112,12 @@ format = "terminal"
 # Optional AI-agent registry manifests for read-only posture checks.
 # Run with: hardshell scan --scanner agent-registry,tool-mcp,secret-config --config hardshell.toml
 agent_registry_paths = ["./examples/mythos-agent-registry.json"]
+
+# trivy / trivy-image (all optional; defaults shown)
+# trivy_cache_dir = "/var/cache/trivy"   # shared --cache-dir; default is trivy's own
+trivy_image_timeout_seconds = 600        # per image; timed-out images are skipped
+trivy_image_budget_seconds = 2700        # whole trivy-image run; the rest is skipped
+trivy_image_parallelism = 1              # 1-2 concurrent trivy processes
 ```
 
 Minimal agent registry format (see [`docs/agent-registry-schema.md`](docs/agent-registry-schema.md) and [`docs/mythos-agent-security-template.md`](docs/mythos-agent-security-template.md) for the full Mythos-era posture workflow):
@@ -174,7 +182,8 @@ docker run --rm -v /var/run/docker.sock:/var/run/docker.sock hardshell scan
 | agent-registry | Built-in | JSON registry path in config |
 | tool-mcp | Built-in | JSON registry path in config |
 | secret-config | Built-in | JSON registry path in config |
-| trivy | Wrapper | `trivy` binary |
+| trivy | Wrapper | `trivy` binary (host rootfs; skips `/var/lib/docker`) |
+| trivy-image | Wrapper | `trivy` + `docker` CLI with daemon access (images of running containers) |
 | grype | Wrapper | `grype` binary |
 | lynis | Wrapper | `lynis` binary |
 | nuclei | Wrapper | `nuclei` binary + target URLs |

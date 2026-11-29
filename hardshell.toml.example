@@ -17,6 +17,13 @@ format = "terminal"
 # Trivy scan target (rootfs path or container image)
 trivy_target = "/"
 
+# Shared trivy --cache-dir for trivy and trivy-image (default: trivy's own)
+# trivy_cache_dir = "/var/cache/trivy"
+# trivy-image: images of running containers (read-only, local Docker daemon only)
+trivy_image_timeout_seconds = 600   # per image; timed-out images are skipped
+trivy_image_budget_seconds = 2700   # whole run; images not started in time are skipped
+trivy_image_parallelism = 1         # 1-2 concurrent trivy processes
+
 # Nuclei scan targets (URLs)
 nuclei_targets = []
 

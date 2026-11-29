@@ -26,10 +26,23 @@ else
   STATUS=0
 fi
 
+# Every scanner that ran gets a series (0 when it found nothing), so e.g.
+# hardshell_scanner_findings_total{scanner="trivy-image"} exists after a clean run.
 SCANNER_METRICS=$(jq -r '
-  [.findings[].scanner] | group_by(.) | map({ scanner: .[0], count: length })[] |
-  "hardshell_scanner_findings_total{scanner=\"\(.scanner)\"} \(.count)"
+  ([.findings[].scanner] | group_by(.) | map({ key: .[0], value: length }) | from_entries) as $c
+  | ((.scanners_used // []) + ($c | keys) | unique)[]
+  | "hardshell_scanner_findings_total{scanner=\"\(.)\"} \($c[.] // 0)"
 ' "$JSON_FILE")
+
+# trivy-image coverage (images scanned / skipped on timeout or budget / failed)
+IMAGE_METRICS=$(jq -r '
+  (.scanner_evidence["trivy-image"] // {}) as $e
+  | select($e | has("images_total"))
+  | "hardshell_trivy_image_images{state=\"total\"} \($e.images_total)",
+    "hardshell_trivy_image_images{state=\"scanned\"} \($e.images_scanned)",
+    "hardshell_trivy_image_images{state=\"skipped\"} \($e.images_skipped)",
+    "hardshell_trivy_image_images{state=\"failed\"} \($e.images_failed)"
+' "$JSON_FILE" 2>/dev/null || true)
 
 SCAN_TS=$(jq -r '.timestamp' "$JSON_FILE" | xargs -I{} date -d {} +%s 2>/dev/null || date +%s)
 
@@ -70,6 +83,12 @@ SCAN_TS=$(jq -r '.timestamp' "$JSON_FILE" | xargs -I{} date -d {} +%s 2>/dev/nul
   echo "# HELP hardshell_scanner_findings_total Findings by scanner"
   echo "# TYPE hardshell_scanner_findings_total gauge"
   echo "$SCANNER_METRICS"
+
+  if [[ -n "$IMAGE_METRICS" ]]; then
+    echo "# HELP hardshell_trivy_image_images Running-container images by trivy-image scan state"
+    echo "# TYPE hardshell_trivy_image_images gauge"
+    echo "$IMAGE_METRICS"
+  fi
 
   # Scan timestamp
   echo "# HELP hardshell_scan_timestamp Unix timestamp of last scan"
