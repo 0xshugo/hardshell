@@ -1,0 +1,35 @@
+[
+  {
+    "agent": "orca-bot-a",
+    "state": "closed",
+    "reason": "",
+    "consecutive_errors": 0,
+    "daily_spent_usd": "0.120000",
+    "daily_cap_usd": "5.00",
+    "monthly_spent_usd": "1.200000",
+    "monthly_cap_usd": "50.00",
+    "updated_at": "2026-11-29T02:00:00+00:00"
+  },
+  {
+    "agent": "orca-bot-b",
+    "state": "tripped",
+    "reason": "runaway_loop_detected",
+    "consecutive_errors": 0,
+    "daily_spent_usd": "0.900000",
+    "daily_cap_usd": "5.00",
+    "monthly_spent_usd": "4.000000",
+    "monthly_cap_usd": "50.00",
+    "updated_at": "2026-11-29T02:30:00+00:00"
+  },
+  {
+    "agent": "orca-bot-c",
+    "state": "killed",
+    "reason": "manual_kill_switch",
+    "consecutive_errors": 0,
+    "daily_spent_usd": "0.000000",
+    "daily_cap_usd": "5.00",
+    "monthly_spent_usd": "0.000000",
+    "monthly_cap_usd": "50.00",
+    "updated_at": "2026-11-29T02:45:00+00:00"
+  }
+]
