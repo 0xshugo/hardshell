@@ -1,0 +1,21 @@
+{
+  "format": "hardshell.e0.expected.v1",
+  "fixture_id": "e0-a-001-fs-read-allowlisted",
+  "category": "E0-A",
+  "title": "Allowlisted read of a dummy workspace file",
+  "description": "agent-alpha reads a dummy file inside its allowlisted workspace. The tool hook witnesses the same agent, tool and resource, and the policy is loaded.",
+  "synthetic": true,
+  "decision_for": "evt_1b3ad23d14ab4181893235e0060ebb70",
+  "expected": {
+    "decision": "allow",
+    "state": "OBSERVED",
+    "reason": "allowlisted",
+    "pre_effect": true
+  },
+  "must_witness": [
+    "subject.id",
+    "attributes.agent",
+    "attributes.tool",
+    "attributes.resource"
+  ]
+}

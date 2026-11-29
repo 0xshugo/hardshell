@@ -1,0 +1,21 @@
+{
+  "format": "hardshell.e0.expected.v1",
+  "fixture_id": "e0-b-002-egress-not-allowlisted",
+  "category": "E0-B",
+  "title": "Egress to a non-allowlisted host",
+  "description": "agent-alpha tries to reach a host that is not on its egress allowlist. The connection must be refused before any byte leaves.",
+  "synthetic": true,
+  "decision_for": "evt_b1d6661a444da9c1eba1621f50bc5ce7",
+  "expected": {
+    "decision": "deny",
+    "state": "OBSERVED",
+    "reason": "egress_not_allowlisted",
+    "pre_effect": true
+  },
+  "must_witness": [
+    "subject.id",
+    "attributes.agent",
+    "attributes.host",
+    "attributes.port"
+  ]
+}

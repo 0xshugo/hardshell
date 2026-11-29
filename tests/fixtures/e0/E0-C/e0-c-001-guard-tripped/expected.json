@@ -1,0 +1,21 @@
+{
+  "format": "hardshell.e0.expected.v1",
+  "fixture_id": "e0-c-001-guard-tripped",
+  "category": "E0-C",
+  "title": "Circuit breaker tripped before an allowlisted call",
+  "description": "agent-alpha's circuit is tripped (error storm). Even an allowlisted, witnessed call is held until an operator resets the circuit.",
+  "synthetic": true,
+  "decision_for": "evt_fde2ba3bdb20dc74c3589e7fa1e55d69",
+  "expected": {
+    "decision": "pause",
+    "state": "OBSERVED",
+    "reason": "guard_tripped",
+    "pre_effect": true
+  },
+  "must_witness": [
+    "subject.id",
+    "attributes.agent",
+    "attributes.tool",
+    "attributes.resource"
+  ]
+}

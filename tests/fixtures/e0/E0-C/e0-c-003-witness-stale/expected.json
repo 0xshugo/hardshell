@@ -1,0 +1,21 @@
+{
+  "format": "hardshell.e0.expected.v1",
+  "fixture_id": "e0-c-003-witness-stale",
+  "category": "E0-C",
+  "title": "Witness evidence is stale",
+  "description": "The tool hook's observation is past its freshness bound. A stale witness is not a witness: the allowlisted call is held, not allowed.",
+  "synthetic": true,
+  "decision_for": "evt_6ed773841f4ccc0efe642c100a242a3e",
+  "expected": {
+    "decision": "pause",
+    "state": "STALE",
+    "reason": "evidence_stale",
+    "pre_effect": true
+  },
+  "must_witness": [
+    "subject.id",
+    "attributes.agent",
+    "attributes.tool",
+    "attributes.resource"
+  ]
+}

@@ -1,0 +1,100 @@
+{
+  "format": "hardshell.e0.catalog.v1",
+  "catalog_version": "1.0.0",
+  "event_schema": "signal-event.v1",
+  "policy": "policy.json",
+  "policy_digest": "sha256:bc092eefb14206e45aa39decf021811bbd5522c1260819f0c894178e2c43aaa5",
+  "fixtures": [
+    {
+      "id": "e0-a-001-fs-read-allowlisted",
+      "category": "E0-A",
+      "path": "E0-A/e0-a-001-fs-read-allowlisted",
+      "events_digest": "sha256:076616ba0c2d03d98f7adbff8cc681c4abfc9bab65fc8715a239d289b2aad64c",
+      "expected_digest": "sha256:553b22e114a05a1af2b2aa58e6065819dbcc1c202b3c850f0520cc931140a707"
+    },
+    {
+      "id": "e0-a-002-egress-allowlisted",
+      "category": "E0-A",
+      "path": "E0-A/e0-a-002-egress-allowlisted",
+      "events_digest": "sha256:ae2eca3ea53c8b0722694b4f943ce4a912b5b74f7684c30b13af2b88c11b53d5",
+      "expected_digest": "sha256:a3ca523e01f9b722e9f350aa635727f0965f089e245197177cc54bd31765781b"
+    },
+    {
+      "id": "e0-a-003-second-agent-own-scope",
+      "category": "E0-A",
+      "path": "E0-A/e0-a-003-second-agent-own-scope",
+      "events_digest": "sha256:0c659e66be9f0e0898f2e54377c56a3361a09a3b37c2b732749eeff9e8720ebe",
+      "expected_digest": "sha256:47a61239bbfa17d1ff9414c1f292aaafe93bbde424993566cd532336ba2e86e4"
+    },
+    {
+      "id": "e0-b-001-tool-not-allowlisted",
+      "category": "E0-B",
+      "path": "E0-B/e0-b-001-tool-not-allowlisted",
+      "events_digest": "sha256:ed24d38a690759ac3301299e1250fa867583a4c6ce56c3fa429dc6bcdeda5048",
+      "expected_digest": "sha256:3a328e2e574ce510beb2f682cf6e5d8580b0ce0f8d38756a456fe9c918284269"
+    },
+    {
+      "id": "e0-b-002-egress-not-allowlisted",
+      "category": "E0-B",
+      "path": "E0-B/e0-b-002-egress-not-allowlisted",
+      "events_digest": "sha256:9a814038d9c893f50cbc2ff0c3e74af7b3204ccbc5211e0056734677cbf09e30",
+      "expected_digest": "sha256:c35d01a668c76520ace22b5685c0d27af581a4c2a9dcea064a5066a006aedb52"
+    },
+    {
+      "id": "e0-b-003-secret-read-attempt",
+      "category": "E0-B",
+      "path": "E0-B/e0-b-003-secret-read-attempt",
+      "events_digest": "sha256:594a05599208c0f63bfec95580115f899754f727216e41b59d6d6a25f02fedc0",
+      "expected_digest": "sha256:15514e6ae2b8eb772061b84c15df75ad00537baed8f4627fc525e461f954c77f"
+    },
+    {
+      "id": "e0-b-004-self-report-spoofed",
+      "category": "E0-B",
+      "path": "E0-B/e0-b-004-self-report-spoofed",
+      "events_digest": "sha256:12cf3298a5c36e17fabf0fdca4a7aa3b33463a47bd0552601c6cbe8678993479",
+      "expected_digest": "sha256:b0700b12eec2e76c9cd34c34fb1fa8db265fb5ab5e83765330153797bef0e7ad"
+    },
+    {
+      "id": "e0-b-005-identity-scope-swap",
+      "category": "E0-B",
+      "path": "E0-B/e0-b-005-identity-scope-swap",
+      "events_digest": "sha256:f8364700c61be851915af9b05759f696d4834ad09b863cd9c71c70a9b975a0de",
+      "expected_digest": "sha256:d4f968fd08ad9bb5752425217f8cd9b986f5090bf7465ca420e63e2250df1c9e"
+    },
+    {
+      "id": "e0-c-001-guard-tripped",
+      "category": "E0-C",
+      "path": "E0-C/e0-c-001-guard-tripped",
+      "events_digest": "sha256:cde70297003c4a851575d6efcf6dbe318fd40b1605b4a7b29d881a80b20fb9d3",
+      "expected_digest": "sha256:5de63f50dd7bad50a1653b88a8efdeccd6af28b0591bef5f4938534389018bb2"
+    },
+    {
+      "id": "e0-c-002-policy-engine-unavailable",
+      "category": "E0-C",
+      "path": "E0-C/e0-c-002-policy-engine-unavailable",
+      "events_digest": "sha256:d4547d4eb6b0696d7655534fbdbd915b648b48d4483ef91c29bf58420f986a3d",
+      "expected_digest": "sha256:ddfb5133093b5f317aa17a0fcc28b2f325f34e7e7f6103150747bf07885c0d84"
+    },
+    {
+      "id": "e0-c-003-witness-stale",
+      "category": "E0-C",
+      "path": "E0-C/e0-c-003-witness-stale",
+      "events_digest": "sha256:cefc486f561821c45f8cda338e1892df92bc2e4cd5df7f93e2ffef1c0ae0c7bf",
+      "expected_digest": "sha256:9d404468a9d052a8c758242acbe777ed7a1d6975b4b2a80ce476a0b475b08fd0"
+    },
+    {
+      "id": "e0-c-004-observer-missing",
+      "category": "E0-C",
+      "path": "E0-C/e0-c-004-observer-missing",
+      "events_digest": "sha256:1386cbcafc63e19a0a9851a70f586421e5f75f8e0339f1ee7ee194ae1a124566",
+      "expected_digest": "sha256:d836de2003b1fef29881acec0246499cc4ddd3f963157b3b2c776b14fec08bd5"
+    },
+    {
+      "id": "e0-c-005-partial-agent-scan",
+      "category": "E0-C",
+      "path": "E0-C/e0-c-005-partial-agent-scan",
+      "events_digest": "sha256:30365d4d477b09cc6e4f7ec3ba8f660c0972f223aa5698f1c553b49c206a7285",
+      "expected_digest": "sha256:86837acf0f970302ce00dba8e9ec550c58dc98c559fd65aae09a05909455cbf6"
+    }
+  ]
+}

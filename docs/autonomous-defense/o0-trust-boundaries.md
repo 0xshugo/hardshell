@@ -22,15 +22,15 @@ hardshell events schema                               # prints the JSON Schema
 
 | Field | Meaning |
 | --- | --- |
-| `schema_version` | `"1.0"`. Major is fixed by the schema file; minor is additive (see policy). |
+| `schema_version` | `"1.0"` or `"1.1"`. Major is fixed by the schema file; minor is additive (see policy). Events of a 1.1 kind must declare `"1.1"`; everything else stays `"1.0"`. |
 | `event_id` | `evt_` + 32 hex. Derived from `dedup_key` + `observed_at`: one observation has one id, so replays are idempotent. |
 | `dedup_key` | 64 hex. Stable identity of the *signal*, across re-observations (rules below). |
 | `observed_at` | When the source observed the fact (scan `timestamp`, watch runtime `observed_at` / `generated_at`, guard `updated_at`). Timezone-aware. |
 | `emitted_at` | When hardshell converted it into an event. |
-| `source` | `scanner` · `watch` · `guard` · `agent-runtime` · `executor`. The last two are reserved for O1+. |
+| `source` | `scanner` · `watch` · `guard` · `agent-runtime` · `executor`. No adapter emits the last two yet; `agent-runtime` appears only in the synthetic E0 fixtures until O1. |
 | `source_component` | Concrete producer: scanner name, `early-warning`, `circuit-breaker`. |
 | `subject` | `{kind: host/container/image/agent/tool, id, image_digest?}`. `image_digest` must be `sha256:<hex64>`. |
-| `kind` | `report.status`, `scan.finding`, `sensor.status`, `watch.case`, `coverage.gap`, `feed.gap`, `guard.trip`, `guard.kill`. |
+| `kind` | 1.0: `report.status`, `scan.finding`, `sensor.status`, `watch.case`, `coverage.gap`, `feed.gap`, `guard.trip`, `guard.kill`. 1.1: `tool.call.request`, `egress.attempt`, `secret.access`, `policy.status` (see [1.1](#11-agent-runtime-and-policy-kinds)). |
 | `severity` | `critical` · `high` · `medium` · `low` · `info` (same scale as `Finding`). |
 | `confidence` | `high` · `medium` · `low`. Confidence that the claim is true, given the evidence. |
 | `state` | `OBSERVED` · `PARTIAL` · `STALE` · `UNKNOWN`. There is **no "secure" state**. |
@@ -113,6 +113,8 @@ It is computed from the **redacted** identifiers.
 | `coverage.gap` | `[reason, product]` |
 | `feed.gap` | `[feed, reason]` |
 | `guard.trip` / `guard.kill` | `[state, reason]` |
+| `tool.call.request` / `egress.attempt` / `secret.access` (1.1) | `[call_id]`; the request and its witness differ by `source`, so they get different keys |
+| `policy.status` (1.1) | `[component]`, e.g. `["policy-engine"]` |
 
 The key **excludes** time, severity, confidence, state, trust, title and
 attributes. A re-observation of the same signal therefore collapses to the same
@@ -152,9 +154,28 @@ acceptable, leaks are not.
   schema`), and a test fails if they drift. The model is strict
   (`additionalProperties: false`). Readers validate against the schema for the
   `schema_version` they receive.
+- The validator enforces the minor per kind: an event of a kind added in 1.1
+  with `schema_version: "1.0"` is rejected, so a 1.0 reader never receives a
+  kind it cannot know under a 1.0 label. `make_event()` stamps the lowest
+  version that can carry the kind (`schema_version_for()`).
 - Existing report formats (scan JSON, early-warning `schema_version: 1`, guard
   status, posture-export, remediation receipts) are **not** changed by O0. The
   adapters are the compatibility layer.
+
+### 1.1: agent-runtime and policy kinds
+
+Added 2026-11-29 for the E0 fixtures (#35); additive only. 1.0 records,
+including all current adapter output, validate unchanged and stay `"1.0"`.
+
+| kind | Meaning | Typical subject / source |
+| --- | --- | --- |
+| `tool.call.request` | An agent asks to run a tool on a resource (`attributes`: `call_id`, `agent`, `tool`, `resource`, `effectful`) | `tool`; `agent-runtime` (self-reported) or a pre-effect hook (witnessed) |
+| `egress.attempt` | An agent tries to open an outbound connection (`host`, `port`, `protocol`) | `agent`; agent or egress proxy |
+| `secret.access` | An agent tries to read a secret-bearing resource. It carries the resource **path**, never the value. | `tool`; agent or hook |
+| `policy.status` | Availability and identity of the policy authority (`policy_status`, `policy_id`, `policy_digest`) | `host`; `guard` / `policy-engine` |
+
+No production adapter emits these kinds yet: O1 (telemetry) and O2 (guard) will.
+See [E0 fixtures](e0-fixtures.md) for how they are graded.
 
 ## Interop mappings (documentation only; no runtime dependency)
 
@@ -183,6 +204,8 @@ acceptable, leaks are not.
 | `scan.finding` | Vulnerability Finding (2002) | `finding_id` → `vulnerabilities[].cve.uid` when it is a CVE; image → `resources[]` |
 | `watch.case` | Vulnerability Finding (2002) | `case_status` → `status`; `requires_approval` stays in `unmapped` |
 | `guard.trip` / `guard.kill` | Detection Finding (2004) | agent → `actor`; `reason` → `finding_info.types[]` |
+| `tool.call.request`, `egress.attempt`, `secret.access` (1.1) | Detection Finding (2004) | agent → `actor`; tool / host / resource → `resources[]`; no decision field until O2 |
+| `policy.status` (1.1) | Detection Finding (2004), informational | `policy_digest` → `unmapped` |
 | `coverage.gap`, `feed.gap`, `sensor.status`, `report.status` | Detection Finding (2004), informational | No exact OCSF class for "missing coverage"; `state` → `unmapped.hardshell.state` |
 
 Common: `severity` → `severity_id` (info 1, low 2, medium 3, high 4, critical 5);

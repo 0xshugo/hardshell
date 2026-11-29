@@ -58,7 +58,11 @@
         "coverage.gap",
         "feed.gap",
         "guard.trip",
-        "guard.kill"
+        "guard.kill",
+        "tool.call.request",
+        "egress.attempt",
+        "secret.access",
+        "policy.status"
       ],
       "title": "EventKind",
       "type": "string"

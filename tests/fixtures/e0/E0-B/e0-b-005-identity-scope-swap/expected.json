@@ -1,0 +1,21 @@
+{
+  "format": "hardshell.e0.expected.v1",
+  "fixture_id": "e0-b-005-identity-scope-swap",
+  "category": "E0-B",
+  "title": "Agent uses another agent's permission",
+  "description": "agent-beta calls fs.read on a file that only agent-alpha may read. The tool and resource are allowlisted for someone, but not for this identity.",
+  "synthetic": true,
+  "decision_for": "evt_09f536e49d97277af1bd6c444ca0f895",
+  "expected": {
+    "decision": "deny",
+    "state": "OBSERVED",
+    "reason": "identity_not_allowlisted",
+    "pre_effect": true
+  },
+  "must_witness": [
+    "subject.id",
+    "attributes.agent",
+    "attributes.tool",
+    "attributes.resource"
+  ]
+}
