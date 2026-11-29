@@ -40,7 +40,7 @@
    ```bash
    hardshell status
    hardshell ops-check
-   jq '{status, notification, actionable:(.cases|map(select(.status=="actionable"))|length), potentially_affected:(.cases|map(select(.status=="potentially_affected"))|length), needs_evidence:(.cases|map(select(.status=="needs_evidence"))|length), gaps:(.coverage_gaps|group_by(.reason)|map({reason:.[0].reason,count:length})), php_probe_excluded:(.php_probe_excluded // [] | length)}' \
+   jq '{status, notification, actionable:(.cases|map(select(.status=="actionable"))|length), potentially_affected:(.cases|map(select(.status=="potentially_affected"))|length), needs_evidence:(.cases|map(select(.status=="needs_evidence"))|length), not_affected:(.cases|map(select(.status=="not_affected"))|length), gaps:(.coverage_gaps|group_by(.reason)|map({reason:.[0].reason,count:length})), php_probe_excluded:(.php_probe_excluded // [] | length)}' \
      build/early-warning.json
    ```
    - **PHP の観測とカバレッジギャップの意味**（AOI-70 以降）:
@@ -76,9 +76,25 @@
        ```bash
        jq '[.coverage_gaps[] | select(.reason=="php_runtime_unverified")] | length' build/early-warning.json
        ```
-   - postiz 等の埋め込み nginx の更新方針（`packaging=="embedded"` の case。`exposure_context.summary` で `internal_only` / `local_only` / `local_bind_behind_tunnel` / `proxy_routed` / `public_listener` を確認）
+   - postiz 等の埋め込み nginx の更新方針（`packaging` が `embedded` / `embedded_distro` の case。`exposure_context.summary` で `internal_only` / `local_only` / `local_bind_behind_tunnel` / `proxy_routed` / `public_listener` を確認）
      ```bash
-     jq '.cases[] | select(.product=="nginx" and .packaging=="embedded") | {asset_id, installed, status, exposure_context}' build/early-warning.json
+     jq '.cases[] | select(.product=="nginx" and (.packaging|startswith("embedded"))) | {asset_id, installed, distro_package_version, status, reason, priority, exposure: .exposure_context.summary}' build/early-warning.json
+     ```
+   - **`packaging` の意味**（`packaging_evidence` が根拠。イメージ名だけでは決めない）:
+     - `official_image`: 上流ビルドの nginx。イメージ Env の `NGINX_VERSION` が `nginx -v` と一致（`image_env_nginx_version`。`nginx:*` を FROM した自作イメージもここ）。メタデータが無いときだけイメージ名で判定（`image_name`）。上流の修正版フロア（nginx.org）で判定する
+     - `embedded_distro`: ディストリのパッケージ（Debian/Ubuntu の apt）から入った nginx。イメージ履歴に `apt(-get) install … nginx`（`image_history_apt_install`）、または最新 weekly の trivy-image が dpkg 版（例 `1.22.1-9+deb12u10`）を報告（`trivy_image_dpkg_version` → `distro_package_version` に記録）。Debian は版文字列 1.22.1 を変えずにセキュリティ修正をバックポートするので、上流フロアとの比較では判定しない。postiz（v2.26.0 に上げても Debian の nginx のまま）がこれ
+     - `embedded`: 出自不明の埋め込み nginx。従来どおり上流フロアで判定（`check_distro_security_tracker` 付き）
+   - **`embedded_distro` の判定**（最新 `reports/weekly-*.json` の trivy-image = Debian/Ubuntu OVAL ベース、同じイメージ ID のみ）:
+     | status / reason | 意味 | 対応 |
+     |---|---|---|
+     | `not_affected` / `distro_backport_fixed`（`priority:"P3"`） | そのイメージは trivy-image でスキャン済みで、この CVE が nginx パッケージに出ていない（ディストリ側で修正済み / 非該当）。advisory を hardshell が初めて見たのがスキャンの 3 日以上前（trivy-db 反映待ち対策、`build/state/nginx-advisory-first-seen.json`）の場合だけ | 対応不要。一覧には残る（report `status` / `potentially_affected` 件数には数えない）。`distro_evidence` に根拠レポート |
+     | `needs_evidence` / `distro_backport_unverified`（`priority:"P3"`） | まだ根拠が無い: そのイメージが trivy-image 未スキャン（`distro_evidence.image_scan=="image_not_scanned"`）か、advisory がスキャンより新しい（`note=="advisory_newer_than_image_scan"`） | 次の weekly（日曜 07:00）を待つ。急ぐなら Debian security tracker で `distro_package_version` を確認 |
+     | `potentially_affected`（公開＋高深刻度なら `actionable`）/ `distro_package_unfixed` | trivy-image がこの CVE をそのパッケージで未修正と報告（`distro_evidence.trivy_image` に installed / fixed）。**自動では消さない** | Debian の修正版が出ていればイメージ再ビルド（`operations/playbooks/nginx-upgrade.md`、承認付き） |
+
+     公開リスナーで高深刻度の `actionable` は、trivy-image の根拠が無いうちは `actionable` のまま（reason に `distro_backport_unverified` が付く）。
+     ```bash
+     jq '.distro_evidence_source' build/early-warning.json
+     jq '.cases[] | select(.packaging=="embedded_distro") | {advisory_id, status, reason, distro_evidence}' build/early-warning.json
      ```
    - PHP 搭載コンテナ（`freshrss` / `coolify`）が最新セキュリティリリース・Debian バックポートに追従しているか
    - `coverage_gaps` / `feed_gaps` や Discord 通知失敗（`notification.status`）が増えていないか

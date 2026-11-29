@@ -114,6 +114,10 @@ def test_collect_inventory_reads_coolify_labels_and_embedded_postiz(monkeypatch)
     image_inspects = []
 
     def fake_check_output(cmd, **_kw):
+        if cmd[:3] == ["docker", "image", "inspect"] and "{{json .Config.Env}}" in cmd:
+            return "null\n"
+        if cmd[:3] == ["docker", "image", "history"]:
+            return ""
         if cmd[:2] == ["docker", "ps"]:
             return "".join(f"{n}\t{r}\t{p}\n" for n, r, p in rows)
         if cmd[:3] == ["docker", "image", "inspect"] and "{{json .Config}}" in cmd:
@@ -194,6 +198,10 @@ def test_collect_inventory_reads_coolify_labels_and_embedded_postiz(monkeypatch)
 
 def test_declared_embedded_nginx_without_exec_answer_is_gap(monkeypatch):
     def fake_check_output(cmd, **_kw):
+        if cmd[:3] == ["docker", "image", "inspect"] and "{{json .Config.Env}}" in cmd:
+            return "null\n"
+        if cmd[:3] == ["docker", "image", "history"]:
+            return ""
         if cmd[:2] == ["docker", "ps"]:
             return "coolify\tcoollabsio/coolify:4.7.6\t\n"
         fmt = cmd[cmd.index("--format") + 1]

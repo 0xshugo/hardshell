@@ -202,6 +202,84 @@ def _image_nginx_metadata(image_id: str) -> dict:
     return meta
 
 
+# `apt-get install ... nginx` / `apt install nginx-light` in one shell command of an image
+# layer (``docker image history``). `$nginxPackages` (official nginx.org Dockerfile) does
+# not match: the package name must stand alone.
+APT_INSTALL_NGINX = re.compile(
+    r"\bapt(?:-get)?\s+(?:[^&;|]*\s)?install\s[^&;|]*?(?<![\w$/.-])nginx"
+    r"(?:-(?:core|full|light|extras))?(?:=\S+)?(?![\w$/.-])"
+)
+# Debian/Ubuntu package version of nginx: ``1.22.1-9+deb12u10``, ``1.18.0-6ubuntu14.4``.
+DPKG_VERSION = re.compile(r"(?:\d+:)?(\d+\.\d+\.\d+)-[0-9A-Za-z.+~]+")
+# nginx.org's own .deb packages (``1.31.9-1~bookworm``) are upstream builds, not backports.
+NGINX_ORG_DEB = re.compile(r"(?:\d+:)?\d+\.\d+\.\d+-\d+~[a-z]+\d*")
+DISTRO_NGINX_PACKAGES = re.compile(r"nginx(?:-(?:common|core|full|light|extras))?|libnginx-mod-.+")
+DISTRO_TARGET_TYPES = {"debian", "ubuntu"}
+# Distro tracker -> trivy-db lag: an advisory hardshell first saw less than this before the
+# trivy-image scan may simply be unknown to that scan's DB, so its absence proves nothing.
+DISTRO_DB_LAG = timedelta(days=3)
+
+
+def distro_package_version(value: str | None, upstream: str | None = None) -> str | None:
+    """Debian/Ubuntu dpkg version of nginx, or None (upstream / nginx.org / unknown)."""
+    value = (value or "").strip()
+    match = DPKG_VERSION.fullmatch(value)
+    if not match or NGINX_ORG_DEB.fullmatch(value):
+        return None
+    if upstream and match.group(1) != upstream:
+        return None
+    return value
+
+
+def _image_env_nginx_version(image_id: str) -> str | None:
+    """``NGINX_VERSION`` from the image Env (official nginx:* builds and FROM-derivatives)."""
+    try:
+        raw = subprocess.check_output(
+            ["docker", "image", "inspect", "--format", "{{json .Config.Env}}", image_id],
+            text=True,
+            timeout=10,
+        ).strip()
+        env = json.loads(raw)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    for item in env if isinstance(env, list) else []:
+        if isinstance(item, str) and item.startswith("NGINX_VERSION="):
+            value = item.split("=", 1)[1]
+            if VERSION.fullmatch(value):
+                return value
+    return None
+
+
+def _image_history_apt_nginx(image_id: str) -> bool:
+    """True when a layer of the image ran ``apt(-get) install ... nginx`` (read-only)."""
+    try:
+        raw = subprocess.check_output(
+            ["docker", "image", "history", "--no-trunc", "--format", "{{.CreatedBy}}", image_id],
+            text=True,
+            timeout=10,
+        )
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return False
+    return any(APT_INSTALL_NGINX.search(line) for line in raw.splitlines())
+
+
+def _nginx_packaging(image: str, image_ref: str, version: str) -> tuple[str, str]:
+    """``(packaging, packaging_evidence)`` from image metadata, not the image name alone.
+
+    official_image: upstream nginx build (image Env ``NGINX_VERSION`` equals ``nginx -v``);
+    embedded_distro: nginx installed from the distro archive (apt install in image history),
+    so Debian/Ubuntu security backports apply; embedded: nginx of unknown origin inside a
+    non-nginx image.
+    """
+    if _image_env_nginx_version(image) == version:
+        return "official_image", "image_env_nginx_version"
+    if _image_history_apt_nginx(image):
+        return "embedded_distro", "image_history_apt_install"
+    if _looks_like_nginx(image_ref):
+        return "official_image", "image_name"
+    return "embedded", "none"
+
+
 def _coolify_context(labels: dict, image: str, version: str) -> dict | None:
     """What a Coolify redeploy would bring back, from container labels only.
 
@@ -250,15 +328,15 @@ def _probe_nginx_container(
         match = NGINX_VERSION_LINE.search((run.stderr or "") + "\n" + (run.stdout or ""))
         if run.returncode == 0 and match:
             ports = _docker_ports(name)
+            packaging, packaging_evidence = _nginx_packaging(image, image_ref, match.group(1))
             asset = {
                 "asset_id": name,
                 "product": "nginx",
                 "version": match.group(1),
                 "image_digest": image,
                 "image_ref": image_ref,
-                # official_image: nginx:* upstream build; embedded: nginx packaged inside
-                # another image (e.g. Debian apt nginx in postiz), distro backports apply.
-                "packaging": "official_image" if _looks_like_nginx(image_ref) else "embedded",
+                "packaging": packaging,
+                "packaging_evidence": packaging_evidence,
                 "exposure": _public_http_exposure(name, ports),
                 "published": _published_bindings(ports),
                 "observed_at": datetime.now(UTC).isoformat(),
@@ -633,7 +711,8 @@ def collect_inventory(
         "gaps": gaps,
         "php_probe_excluded": php_excluded,
         "scope": (
-            "running containers: nginx -v (official and embedded images); "
+            "running containers: nginx -v (official and embedded images; packaging from "
+            "image Env NGINX_VERSION / image history apt install); "
             "php from image PHP_VERSION env or php on PATH, only where image metadata "
             "signals PHP (env, entrypoint/cmd, labels, apache hint, config include); "
             "Coolify recreate image via labels; "
@@ -728,7 +807,112 @@ def _php_cases(asset, advisories, now):
     return cases
 
 
-def _nginx_cases(asset, advisories, now):
+def image_scan_evidence(report: dict | None, source: str | None = None) -> dict | None:
+    """Distro nginx evidence from a weekly scan report's ``trivy-image`` findings.
+
+    Returns ``None`` when the report has no successful trivy-image run. Otherwise:
+    ``scanned_image_ids`` (positive proof of a scan: evidence list or any finding),
+    ``packages`` (image ID -> distro nginx package -> installed version) and ``findings``
+    (image ID -> CVE -> package rows). Only Debian/Ubuntu OS-package findings count.
+    """
+    if not isinstance(report, dict):
+        return None
+    if (report.get("scanner_status") or {}).get("trivy-image") != "ok":
+        return None
+    evidence = (report.get("scanner_evidence") or {}).get("trivy-image") or {}
+    scanned = {i for i in evidence.get("scanned_image_ids") or [] if isinstance(i, str)}
+    packages: dict[str, dict[str, str]] = {}
+    findings: dict[str, dict[str, list[dict]]] = {}
+    for finding in report.get("findings") or []:
+        if not isinstance(finding, dict) or finding.get("scanner") != "trivy-image":
+            continue
+        meta = finding.get("metadata") or {}
+        image_id = meta.get("image_id")
+        if not isinstance(image_id, str) or not DIGEST.fullmatch(image_id):
+            continue
+        scanned.add(image_id)
+        if str(meta.get("target_type") or "").lower() not in DISTRO_TARGET_TYPES:
+            continue
+        package = str(finding.get("affected") or "").split(" (", 1)[0]
+        if not DISTRO_NGINX_PACKAGES.fullmatch(package):
+            continue
+        installed = finding.get("current_version")
+        if isinstance(installed, str):
+            packages.setdefault(image_id, {})[package] = installed
+        findings.setdefault(image_id, {}).setdefault(str(finding.get("id")), []).append(
+            {
+                "package": package,
+                "installed": installed,
+                "fixed": finding.get("fixed_version") or None,
+            }
+        )
+    return {
+        "source": source,
+        "scanned_at": report.get("timestamp"),
+        "scanned_image_ids": scanned,
+        "packages": packages,
+        "findings": findings,
+    }
+
+
+def update_advisory_first_seen(ledger: dict | None, advisories, now) -> dict:
+    """``{advisory_id: first_seen_iso}`` for nginx advisories, pruned to current ones."""
+    ledger = ledger if isinstance(ledger, dict) else {}
+    out = {}
+    for advisory in advisories:
+        if advisory.get("product") != "nginx" or not isinstance(advisory.get("id"), str):
+            continue
+        seen = ledger.get(advisory["id"])
+        out[advisory["id"]] = seen if isinstance(seen, str) else now.isoformat()
+    return out
+
+
+def _with_distro_evidence(asset: dict, image_scan: dict | None) -> dict:
+    """Upgrade an nginx asset to ``embedded_distro`` when trivy-image saw a dpkg nginx."""
+    if asset.get("product") != "nginx" or asset.get("packaging") == "official_image":
+        return asset
+    packages = ((image_scan or {}).get("packages") or {}).get(asset.get("image_digest"), {})
+    for name in ("nginx", "nginx-core", "nginx-full", "nginx-light", "nginx-extras",
+                 "nginx-common"):
+        dpkg = distro_package_version(packages.get(name), asset.get("version"))
+        if dpkg:
+            asset = {**asset, "distro_package_version": dpkg}
+            if asset.get("packaging") != "embedded_distro":
+                asset["packaging"] = "embedded_distro"
+                asset["packaging_evidence"] = "trivy_image_dpkg_version"
+            break
+    return asset
+
+
+def _parse_stamp(value) -> datetime | None:
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo is not None else None
+
+
+def _distro_judgement(asset, advisory, image_scan, first_seen):
+    """``(verdict, detail)`` for a distro-packaged nginx; verdict in
+    ``unfixed`` / ``fixed`` / ``unverified``. Absence from trivy-image clears a case only
+    when the image was scanned and hardshell knew the advisory ``DISTRO_DB_LAG`` before.
+    """
+    image_id = asset.get("image_digest")
+    if not image_scan or image_id not in image_scan.get("scanned_image_ids", set()):
+        return "unverified", {"image_scan": "image_not_scanned"}
+    detail = {"image_scan": image_scan.get("source"), "scanned_at": image_scan.get("scanned_at")}
+    rows = (image_scan.get("findings") or {}).get(image_id, {}).get(advisory["id"])
+    if rows:
+        return "unfixed", {**detail, "trivy_image": rows}
+    scanned_at = _parse_stamp(image_scan.get("scanned_at"))
+    seen = _parse_stamp((first_seen or {}).get(advisory["id"]))
+    if scanned_at is None or seen is None or seen + DISTRO_DB_LAG > scanned_at:
+        return "unverified", {**detail, "advisory_first_seen": (first_seen or {}).get(
+            advisory["id"]), "note": "advisory_newer_than_image_scan"}
+    return "fixed", detail
+
+
+def _nginx_cases(asset, advisories, now, image_scan=None, first_seen=None):
     cases = []
     version = asset.get("version", "")
     exposure = asset.get("exposure", "unknown")
@@ -766,7 +950,7 @@ def _nginx_cases(asset, advisories, now):
                 sort_keys=True,
             ).encode()
         ).hexdigest()
-        embedded = asset.get("packaging") == "embedded"
+        packaging = asset.get("packaging")
         reason = "nginx_upstream_version_in_vulnerable_range; distro_backport_unverified"
         next_steps = [
             "verify_vendor_patch",
@@ -774,11 +958,33 @@ def _nginx_cases(asset, advisories, now):
             "request_service_approval",
             "verify_runtime_after_update",
         ]
-        if embedded:
+        distro = None
+        if packaging == "embedded":
             reason = "embedded_nginx_in_non_nginx_image; " + reason
             next_steps = ["check_distro_security_tracker", *next_steps]
+        elif packaging == "embedded_distro":
+            # The upstream version string says nothing about Debian/Ubuntu backports:
+            # judge from the distro-aware trivy-image scan of this exact image instead.
+            verdict, distro = _distro_judgement(asset, advisory, image_scan, first_seen)
+            next_steps = ["check_distro_security_tracker", *next_steps]
+            if not affected:
+                pass  # upstream evidence invalid: stays needs_evidence
+            elif verdict == "unfixed":
+                reason = "distro_package_unfixed"  # never auto-cleared
+            elif verdict == "fixed":
+                status, priority, reason = "not_affected", "P3", "distro_backport_fixed"
+                next_steps = []
+            elif status == "potentially_affected":
+                status, priority, reason = "needs_evidence", "P3", "distro_backport_unverified"
+            else:
+                # actionable (public listener, high severity) stays until trivy evidence.
+                reason = "distro_backport_unverified; " + reason
         context = asset.get("exposure_context")
-        if context and context.get("summary") == "local_bind_behind_tunnel":
+        if (
+            context
+            and context.get("summary") == "local_bind_behind_tunnel"
+            and status != "not_affected"
+        ):
             reason += "; local_bind_reachable_via_tunnel"
         case = {
             "case_id": case_id,
@@ -786,6 +992,7 @@ def _nginx_cases(asset, advisories, now):
             "asset_id": asset["asset_id"],
             "product": "nginx",
             "installed": version,
+            "running_version": version,
             "image_digest": asset.get("image_digest"),
             "image_ref": asset.get("image_ref"),
             "exposure": exposure,
@@ -801,9 +1008,16 @@ def _nginx_cases(asset, advisories, now):
             "requires_approval": True,
             "executable": False,
         }
-        for key in ("packaging", "exposure_context"):
+        for key in (
+            "packaging",
+            "packaging_evidence",
+            "distro_package_version",
+            "exposure_context",
+        ):
             if asset.get(key):
                 case[key] = asset[key]
+        if distro is not None:
+            case["distro_evidence"] = distro
         if asset.get("coolify"):
             case["coolify_managed"] = True
         cases.append(case)
@@ -884,7 +1098,11 @@ def _vkey(version: str):
     return tuple(map(int, version.split(".")))
 
 
-def build_report(intel, inventory, now=None):
+def build_report(intel, inventory, now=None, *, image_scan=None, advisory_first_seen=None):
+    """``image_scan``: :func:`image_scan_evidence` of the latest weekly report;
+    ``advisory_first_seen``: :func:`update_advisory_first_seen` ledger. Both only affect
+    distro-packaged (``embedded_distro``) nginx cases.
+    """
     now = now or datetime.now(UTC)
     cases = []
     gaps = list(intel.get("gaps", []))
@@ -896,14 +1114,18 @@ def build_report(intel, inventory, now=None):
         item["_intel_observed_at"] = intel.get("observed_at")
         advisories.append(item)
     coverage_gaps = list(inventory.get("gaps", []))
-    for asset in inventory["assets"]:
+    assets = [_with_distro_evidence(a, image_scan) for a in inventory["assets"]]
+    for asset in assets:
         product = asset.get("product")
         if product == "php":
             cases.extend(_php_cases(asset, advisories, now))
         elif product == "nginx":
-            cases.extend(_nginx_cases(asset, advisories, now))
+            cases.extend(
+                _nginx_cases(asset, advisories, now, image_scan, advisory_first_seen)
+            )
             coverage_gaps.extend(_coolify_recreate_gaps(asset, advisories))
-    status = "needs_review" if cases else "insufficient_evidence"
+    open_cases = [c for c in cases if c.get("status") != "not_affected"]
+    status = "needs_review" if open_cases else "insufficient_evidence"
     if any(c.get("status") == "actionable" for c in cases):
         status = "actionable"
     return {
@@ -928,13 +1150,24 @@ def build_report(intel, inventory, now=None):
                     "image_digest",
                     "image_ref",
                     "packaging",
+                    "packaging_evidence",
+                    "distro_package_version",
                     "exposure",
                     "exposure_context",
                     "observed_at",
                 )
                 if a.get(k) is not None
             }
-            for a in inventory["assets"]
+            for a in assets
         ],
+        "distro_evidence_source": (
+            {
+                "report": image_scan.get("source"),
+                "scanned_at": image_scan.get("scanned_at"),
+                "images_scanned": len(image_scan.get("scanned_image_ids") or ()),
+            }
+            if image_scan
+            else None
+        ),
         "execution_enabled": False,
     }

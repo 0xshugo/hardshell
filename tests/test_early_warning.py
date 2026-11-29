@@ -263,6 +263,8 @@ def test_collect_php_collects_all_containers_without_budget_exceeded(monkeypatch
     names = [f"svc-{i}" for i in range(55)]
 
     def fake_check_output(cmd, **_kw):
+        if cmd[:3] == ["docker", "image", "history"]:
+            return ""
         if cmd[:2] == ["docker", "ps"]:
             return "\n".join(names) + "\n"
         if cmd[:3] == ["docker", "image", "inspect"]:
@@ -364,6 +366,8 @@ def test_collect_nginx_records_public_edge_and_skips_php_gap(monkeypatch):
     from hardshell.early_warning import collect_inventory
 
     def fake_check_output(cmd, **_kw):
+        if cmd[:3] == ["docker", "image", "history"]:
+            return ""
         if cmd[:2] == ["docker", "ps"]:
             return "factory-nginx\nredis\n"
         if cmd[:3] == ["docker", "image", "inspect"]:
@@ -542,6 +546,8 @@ def test_collect_inventory_captures_php_exposure_and_image_ref(monkeypatch):
     from hardshell.early_warning import collect_inventory
 
     def fake_check_output(cmd, **_kw):
+        if cmd[:3] == ["docker", "image", "history"]:
+            return ""
         if cmd[:2] == ["docker", "ps"]:
             return "freshrss\n"
         if cmd[:3] == ["docker", "image", "inspect"]:
@@ -582,6 +588,8 @@ def test_collect_inventory_records_both_nginx_and_php_for_dual_runtime_container
     from hardshell.early_warning import collect_inventory
 
     def fake_check_output(cmd, **_kw):
+        if cmd[:3] == ["docker", "image", "history"]:
+            return ""
         if cmd[:2] == ["docker", "ps"]:
             return "coolify\n"
         if cmd[:3] == ["docker", "image", "inspect"]:

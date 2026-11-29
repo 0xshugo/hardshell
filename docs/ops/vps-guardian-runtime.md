@@ -104,7 +104,7 @@ Workspace の `build/early-warning.json` はプレースホルダなので使わ
 | 項目 | 状態 | 内容 |
 |---|---|---|
 | Coolify 再作成で埋め込み nginx が古いタグに戻る | **検知済み / 固定は人間作業待ち** | 原因: Coolify は再デプロイ時に DB 設定から compose を再生成する。`smoke-nginx` は Coolify 設定が浮動タグ `nginx:alpine`（ローカルキャッシュ = nginx 1.31.3）のまま。watch が `coverage_gaps` に `coolify_recreate_reverts_nginx` / `coolify_recreate_image_unverified` を出す。固定手順: `operations/playbooks/nginx-upgrade.md#coolify-pin`（Coolify UI でタグ固定 → 承認後 redeploy） |
-| postiz など Debian 埋め込み nginx の追跡 | **対応済み** | 非 nginx イメージで `nginx -v` が応答した資産を `packaging: "embedded"` として case 化（`check_distro_security_tracker` 付き）。`exposure_context` に公開バインドと同一 compose project の cloudflared 有無を記録（postiz = `local_bind_behind_tunnel`, `127.0.0.1:8093`）。`nginx -v` が応答しないがイメージラベルが nginx 版を宣言する場合は `embedded_nginx_unverified` gap。追加の docker exec は無し。dpkg 版確認は playbook §4b で人間が行う |
+| postiz など Debian 埋め込み nginx の追跡 | **対応済み** | 非 nginx イメージで `nginx -v` が応答した資産を `packaging: "embedded"` として case 化（`check_distro_security_tracker` 付き）。`exposure_context` に公開バインドと同一 compose project の cloudflared 有無を記録（postiz = `local_bind_behind_tunnel`, `127.0.0.1:8093`）。`nginx -v` が応答しないがイメージラベルが nginx 版を宣言する場合は `embedded_nginx_unverified` gap。追加の docker exec は無し。**ディストリ版の判定**（2026-11-29〜）: イメージ履歴の `apt install nginx` または weekly trivy-image の dpkg 版で `packaging: "embedded_distro"`（`distro_package_version`）にし、上流フロアではなく同イメージの trivy-image 結果で判定（未スキャン → `needs_evidence`/`distro_backport_unverified`、CVE 無し → `not_affected`/`distro_backport_fixed`、未修正 → 影響ありのまま）。詳細は `weekly-ops.md` |
 | `orca-control` の docker.sock ACL は再起動で消える | **クローズ（ACL は冗長）** | 下記参照 |
 
 ### docker.sock アクセス（2026-11-21 確認）

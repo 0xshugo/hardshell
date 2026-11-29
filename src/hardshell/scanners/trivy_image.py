@@ -216,6 +216,7 @@ class TrivyImageScanner:
         sem = asyncio.Semaphore(config.trivy_image_parallelism)
         findings: list[Finding] = []
         scanned: list[str] = []
+        scanned_ids: list[str] = []
         skipped: list[dict[str, object]] = []
         failures: list[dict[str, object]] = []
 
@@ -261,6 +262,7 @@ class TrivyImageScanner:
                     return
                 findings.extend(found)
                 scanned.append(img.display_ref)
+                scanned_ids.append(img.image_id)
 
         await asyncio.gather(*(scan_one(img) for img in images))
 
@@ -272,6 +274,9 @@ class TrivyImageScanner:
             "containers_total": sum(len(i.containers) for i in images),
             "elapsed_seconds": round(time.monotonic() - started, 1),
             "coverage": "complete" if len(scanned) == len(images) else "partial",
+            # Positive proof an image was scanned: early-warning reads "CVE absent for
+            # this image" as distro-fixed only for IDs listed here (or with findings).
+            "scanned_image_ids": sorted(scanned_ids),
             "skipped": skipped,
             "failures": failures[:MAX_RECORDED_FAILURES],
         }
