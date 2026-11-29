@@ -84,7 +84,9 @@ case "$MODE" in
     ANALYZE_ARGS=()
     ;;
   weekly)
-    SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy,grype,lynis"
+    # trivy-image (running container images) is weekly-only: ~50 images take
+    # minutes even with a warm layer cache, and images change only on deploys.
+    SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy,trivy-image,grype,lynis"
     OUTFILE="$REPORT_DIR/weekly-${REPORT_DATE}.json"
     ANALYZE_ARGS=(-a)
     ;;

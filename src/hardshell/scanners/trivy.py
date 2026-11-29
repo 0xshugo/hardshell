@@ -123,6 +123,81 @@ def stderr_tail(raw: bytes, limit: int = STDERR_TAIL_BYTES) -> str:
     return encoded[-limit:].decode(errors="ignore")
 
 
+def cache_args(cache_dir: str | None) -> list[str]:
+    """``--cache-dir`` args shared by every trivy invocation (rootfs and image)."""
+    return ["--cache-dir", cache_dir] if cache_dir else []
+
+
+def failure_evidence(failure: str, returncode: int | None, stdout: bytes, stderr: bytes,
+                     tail_limit: int = STDERR_TAIL_BYTES) -> dict[str, object]:
+    return {
+        "failure": failure,
+        "returncode": returncode,
+        "stdout_bytes": len(stdout or b""),
+        "stderr_tail": stderr_tail(stderr or b"", tail_limit),
+    }
+
+
+def parse_report(raw: str) -> list[dict]:
+    """Validate a trivy JSON report and return its ``Results`` list."""
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise RuntimeError("scanner_invalid_report") from None
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("Results"), list)
+        or not data["Results"]
+    ):
+        raise RuntimeError("scanner_invalid_report")
+    for result in data["Results"]:
+        if not isinstance(result, dict):
+            raise RuntimeError("scanner_invalid_report")
+    return data["Results"]
+
+
+def vuln_location(target: str, vuln: dict) -> str | None:
+    """Most specific path trivy gives: per-package PkgPath, else the result Target."""
+    return vuln.get("PkgPath") or target or None
+
+
+def result_findings(
+    results: list[dict],
+    scanner: str,
+    *,
+    affected_suffix: str = "",
+    metadata: dict[str, object] | None = None,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for result in results:
+        target = result.get("Target", "") or ""
+        for vuln in result.get("Vulnerabilities") or []:
+            cve_id = vuln.get("VulnerabilityID", "UNKNOWN")
+            sev = SEVERITY_MAP.get(vuln.get("Severity", "UNKNOWN"), Severity.INFO)
+            meta: dict[str, object] = dict(metadata or {})
+            meta["target"] = target
+            if result.get("Type"):
+                meta["target_type"] = result["Type"]
+            layer = vuln.get("Layer") or {}
+            if isinstance(layer, dict) and layer.get("DiffID"):
+                meta["layer_diff_id"] = layer["DiffID"]
+            findings.append(
+                Finding(
+                    id=cve_id,
+                    scanner=scanner,
+                    severity=sev,
+                    title=vuln.get("Title", cve_id),
+                    description=(vuln.get("Description") or "")[:500],
+                    affected=f"{vuln.get('PkgName', target)}{affected_suffix}",
+                    current_version=vuln.get("InstalledVersion"),
+                    fixed_version=vuln.get("FixedVersion"),
+                    location=vuln_location(target, vuln),
+                    metadata=meta,
+                )
+            )
+    return findings
+
+
 class TrivyScanner:
     name = "trivy"
 
@@ -130,7 +205,7 @@ class TrivyScanner:
     def is_available() -> bool:
         return shutil.which("trivy") is not None
 
-    def _build_cmd(self, target: str) -> list[str]:
+    def _build_cmd(self, target: str, cache_dir: str | None = None) -> list[str]:
         subcommand = "rootfs"
         if target.startswith("/") and target != "/":
             subcommand = "fs"
@@ -145,6 +220,7 @@ class TrivyScanner:
             "vuln",
             "--timeout",
             "10m",
+            *cache_args(cache_dir),
         ]
         if subcommand == "rootfs":
             for path in ROOTFS_SKIP_DIRS:
@@ -153,7 +229,7 @@ class TrivyScanner:
 
     async def scan(self, config: ScanConfig) -> list[Finding]:
         self.evidence = None
-        cmd = self._build_cmd(config.trivy_target)
+        cmd = self._build_cmd(config.trivy_target, config.trivy_cache_dir)
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -163,57 +239,14 @@ class TrivyScanner:
         stdout, stderr = await proc.communicate()
 
         if proc.returncode != 0:
-            self.evidence = {
-                "failure": "scanner_nonzero",
-                "returncode": proc.returncode,
-                "stdout_bytes": len(stdout or b""),
-                "stderr_tail": stderr_tail(stderr or b""),
-            }
+            self.evidence = failure_evidence("scanner_nonzero", proc.returncode, stdout, stderr)
             raise RuntimeError("scanner_nonzero")
 
         try:
             return self._parse(stdout.decode(errors="replace"))
         except RuntimeError as exc:
-            self.evidence = {
-                "failure": str(exc),
-                "returncode": proc.returncode,
-                "stdout_bytes": len(stdout or b""),
-                "stderr_tail": stderr_tail(stderr or b""),
-            }
+            self.evidence = failure_evidence(str(exc), proc.returncode, stdout, stderr)
             raise
 
     def _parse(self, raw: str) -> list[Finding]:
-        findings: list[Finding] = []
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            raise RuntimeError("scanner_invalid_report") from None
-
-        if (
-            not isinstance(data, dict)
-            or not isinstance(data.get("Results"), list)
-            or not data["Results"]
-        ):
-            raise RuntimeError("scanner_invalid_report")
-        results = data["Results"]
-        for result in results:
-            if not isinstance(result, dict):
-                raise RuntimeError("scanner_invalid_report")
-            target = result.get("Target", "")
-            for vuln in result.get("Vulnerabilities") or []:
-                cve_id = vuln.get("VulnerabilityID", "UNKNOWN")
-                sev = SEVERITY_MAP.get(vuln.get("Severity", "UNKNOWN"), Severity.INFO)
-                findings.append(
-                    Finding(
-                        id=cve_id,
-                        scanner=self.name,
-                        severity=sev,
-                        title=vuln.get("Title", cve_id),
-                        description=vuln.get("Description", "")[:500],
-                        affected=f"{vuln.get('PkgName', target)}",
-                        current_version=vuln.get("InstalledVersion"),
-                        fixed_version=vuln.get("FixedVersion"),
-                    )
-                )
-
-        return findings
+        return result_findings(parse_report(raw), self.name)

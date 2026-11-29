@@ -38,6 +38,14 @@ class Finding(BaseModel):
     current_version: str | None = None
     fixed_version: str | None = None
     remediation: str | None = None
+    location: str | None = Field(
+        default=None,
+        description="Where the affected package lives (e.g. trivy Target / package path)",
+    )
+    metadata: dict[str, object] = Field(
+        default_factory=dict,
+        description="Scanner-specific context (e.g. image ref, image ID, container names)",
+    )
 
     # CTI enrichment (populated by intel modules)
     epss_score: float | None = None

@@ -15,6 +15,7 @@ from hardshell.scanners.nuclei import NucleiScanner
 from hardshell.scanners.ssl import SslScanner
 from hardshell.scanners.system import SystemScanner
 from hardshell.scanners.trivy import TrivyScanner
+from hardshell.scanners.trivy_image import TrivyImageScanner
 
 if TYPE_CHECKING:
     from hardshell.scanners.base import Scanner
@@ -26,6 +27,7 @@ SCANNER_CLASSES: dict[str, type] = {
     "tool-mcp": ToolMCPScanner,
     "secret-config": SecretConfigScanner,
     "trivy": TrivyScanner,
+    "trivy-image": TrivyImageScanner,
     "grype": GrypeScanner,
     "lynis": LynisScanner,
     "nuclei": NucleiScanner,

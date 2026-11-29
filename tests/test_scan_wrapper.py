@@ -30,7 +30,16 @@ def test_daily_wrapper_runs_agent_posture_scanners() -> None:
 def test_weekly_wrapper_runs_agent_posture_scanners() -> None:
     script = SCAN_WRAPPER.read_text()
 
-    assert 'SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy,grype,lynis"' in script
+    assert (
+        'SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,'
+        'trivy,trivy-image,grype,lynis"'
+    ) in script
+
+
+def test_daily_wrapper_leaves_image_scan_to_weekly() -> None:
+    daily = SCAN_WRAPPER.read_text().split("daily)", 1)[1].split(";;", 1)[0]
+
+    assert "trivy-image" not in daily
 
 
 def test_wrapper_uses_configured_agent_registry_paths() -> None:
