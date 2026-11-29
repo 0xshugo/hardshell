@@ -5,7 +5,7 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class AllowlistEntry(BaseModel):
@@ -23,6 +23,37 @@ class NotifyConfig(BaseModel):
 class RemediateConfig(BaseModel):
     auto_enabled: bool = Field(default=True)
     maintenance_window: str = Field(default="02:00-05:00", description="Local time HH:MM-HH:MM")
+
+
+class PhpProbeRule(BaseModel):
+    """Container selector for the early-warning PHP probe (fnmatch globs)."""
+
+    container: str | None = Field(default=None, description="Glob on the container name")
+    image: str | None = Field(default=None, description="Glob on the container image ref")
+    reason: str = Field(min_length=1, description="Why this container is excluded/included")
+
+    @model_validator(mode="after")
+    def _has_selector(self) -> PhpProbeRule:
+        if self.container is None and self.image is None:
+            raise ValueError("php probe rule needs container or image")
+        return self
+
+
+class EarlyWarningConfig(BaseModel):
+    php_probe_exclude: list[PhpProbeRule] = Field(
+        default_factory=list,
+        description="Never exec php in these containers and never report a PHP gap for them",
+    )
+    php_probe_include: list[PhpProbeRule] = Field(
+        default_factory=list,
+        description="Probe php even without image metadata signals (miss = coverage gap)",
+    )
+
+    def php_policy(self) -> dict:
+        return {
+            "exclude": [r.model_dump() for r in self.php_probe_exclude],
+            "include": [r.model_dump() for r in self.php_probe_include],
+        }
 
 
 DEFAULT_CONFIG_PATHS = [
@@ -65,6 +96,12 @@ class ScanConfig(BaseModel):
         le=2,
         description="Concurrent trivy image processes (1-2; small VPS)",
     )
+    grype_db_max_age_hours: int = Field(
+        default=120,
+        ge=1,
+        description="A grype report with 0 matches fails unless its DB was built within "
+        "this many hours (grype's own default max age is 120h)",
+    )
     nuclei_targets: list[str] = Field(default_factory=list)
     ssl_cert_paths: list[str] = Field(
         default_factory=list,
@@ -81,6 +118,7 @@ class ScanConfig(BaseModel):
     allowlist: list[AllowlistEntry] = Field(default_factory=list)
     notify: NotifyConfig = Field(default_factory=NotifyConfig)
     remediate: RemediateConfig = Field(default_factory=RemediateConfig)
+    early_warning: EarlyWarningConfig = Field(default_factory=EarlyWarningConfig)
 
 
 def load_config(config_path: Path | None = None) -> ScanConfig:
@@ -101,4 +139,6 @@ def _parse_toml(path: Path) -> ScanConfig:
         scan_data["notify"] = data["notify"]
     if "remediate" in data:
         scan_data["remediate"] = data["remediate"]
+    if "early_warning" in data:
+        scan_data["early_warning"] = data["early_warning"]
     return ScanConfig(**scan_data)

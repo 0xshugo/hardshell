@@ -104,7 +104,7 @@ Copy `hardshell.toml.example` to one of:
 
 ```toml
 [scan]
-scanners = ["system", "trivy", "grype"]
+scanners = ["system", "trivy"]
 enrich = true
 analyze = false
 format = "terminal"
@@ -184,7 +184,7 @@ docker run --rm -v /var/run/docker.sock:/var/run/docker.sock hardshell scan
 | secret-config | Built-in | JSON registry path in config |
 | trivy | Wrapper | `trivy` binary (host rootfs; skips `/var/lib/docker`) |
 | trivy-image | Wrapper | `trivy` + `docker` CLI with daemon access (images of running containers) |
-| grype | Wrapper | `grype` binary |
+| grype | Wrapper | `grype` binary (manual cross-check only; not in the scheduled daily/weekly scans) |
 | lynis | Wrapper | `lynis` binary |
 | nuclei | Wrapper | `nuclei` binary + target URLs |
 

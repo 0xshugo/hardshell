@@ -32,8 +32,14 @@ def test_weekly_wrapper_runs_agent_posture_scanners() -> None:
 
     assert (
         'SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,'
-        'trivy,trivy-image,grype,lynis"'
+        'trivy,trivy-image,lynis"'
     ) in script
+
+
+def test_weekly_wrapper_does_not_schedule_grype() -> None:
+    weekly = SCAN_WRAPPER.read_text().split("weekly)", 1)[1].split(";;", 1)[0]
+    scanners = weekly.split('SCANNERS="', 1)[1].split('"', 1)[0].split(",")
+    assert "grype" not in scanners
 
 
 def test_daily_wrapper_leaves_image_scan_to_weekly() -> None:

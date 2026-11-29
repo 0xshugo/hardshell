@@ -496,12 +496,24 @@ def watch(
     ai: Annotated[
         bool, typer.Option("--ai", help="Opt in to configured Jev/local LLM calls")
     ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Config with [early_warning] PHP probe rules"),
+    ] = None,
 ) -> None:
     """Fetch official PHP/nginx advisories and prepare approval-bound cases. Never remediate."""
-    asyncio.run(_run_watch(inventory, output, ai))
+    asyncio.run(_run_watch(inventory, output, ai, config))
 
 
-async def _run_watch(inventory_path, output, ai):
+def _watch_php_policy(config_path):
+    """``[early_warning]`` PHP probe rules; an unreadable config is a blocking gap."""
+    try:
+        return load_config(config_path).early_warning.php_policy(), None
+    except Exception:
+        return None, {"reason": "early_warning_config_invalid"}
+
+
+async def _run_watch(inventory_path, output, ai, config_path=None):
     import os
     import time
     from datetime import UTC, datetime
@@ -550,7 +562,10 @@ async def _run_watch(inventory_path, output, ai):
                 raise ValueError("inventory_too_large")
             inventory = json.loads(inventory_path.read_text())
         else:
-            inventory = await asyncio.to_thread(collect_inventory)
+            php_policy, config_gap = _watch_php_policy(config_path)
+            inventory = await asyncio.to_thread(collect_inventory, php_policy=php_policy)
+            if config_gap:
+                inventory["gaps"] = [*inventory.get("gaps", []), config_gap]
         result = build_report(intel, inventory)
     except Exception:
         result = {

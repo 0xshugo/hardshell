@@ -38,6 +38,8 @@ def fake_docker(monkeypatch, *, ps_rows, ports, networks, labels):
     def check_output(cmd, **_kw):
         if cmd[:2] == ["docker", "ps"]:
             return "".join(f"{n}\t{r}\t\n" for n, r in ps_rows)
+        if cmd[:3] == ["docker", "image", "inspect"] and "{{json .Config}}" in cmd:
+            return "{}\n"  # PHP gating: no PHP signals in these images
         if cmd[:3] == ["docker", "image", "inspect"]:
             assert cmd[-1] == STALE
             return json.dumps(["nginx:alpine"]) + "\t{}\t" + json.dumps(["NGINX_VERSION=1.31.3"])
