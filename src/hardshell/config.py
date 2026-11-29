@@ -106,8 +106,7 @@ class ScanConfig(BaseModel):
     ssl_cert_paths: list[str] = Field(
         default_factory=list,
         description=(
-            "Explicit cert paths; if empty, auto-discovers "
-            "/etc/letsencrypt/live/*/fullchain.pem"
+            "Explicit cert paths; if empty, auto-discovers /etc/letsencrypt/live/*/fullchain.pem"
         ),
     )
     agent_registry_paths: list[str] = Field(

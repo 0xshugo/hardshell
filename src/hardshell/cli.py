@@ -363,9 +363,7 @@ def posture_export_command(
     env_home = os.environ.get("HARDSHELL_HOME")
     root = Path(env_home) if env_home else Path.cwd()
     ew_path = early_warning if early_warning is not None else root / "build" / "early-warning.json"
-    rem_path = (
-        remediation_dir if remediation_dir is not None else root / "build" / "remediation"
-    )
+    rem_path = remediation_dir if remediation_dir is not None else root / "build" / "remediation"
     if sign_key is not None and not sign_key_id:
         console.print("[red]--sign-key-id is required when --sign-key is specified[/red]")
         raise typer.Exit(2)

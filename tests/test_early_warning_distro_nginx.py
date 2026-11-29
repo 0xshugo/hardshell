@@ -64,8 +64,9 @@ def official_asset():
     }
 
 
-def trivy_finding(image_id, cve, package="nginx", installed="1.22.1-9+deb12u10",
-                  fixed=None, target_type="debian"):
+def trivy_finding(
+    image_id, cve, package="nginx", installed="1.22.1-9+deb12u10", fixed=None, target_type="debian"
+):
     return {
         "id": cve,
         "scanner": "trivy-image",
@@ -233,8 +234,9 @@ def test_non_distro_findings_do_not_count():
 
 def test_first_seen_ledger_keeps_old_stamps_and_prunes():
     advisories = nginx_intel()["advisories"]
-    ledger = update_advisory_first_seen({CVE: "2026-01-01T00:00:00+00:00", "CVE-OLD": "x"},
-                                        advisories, NOW)
+    ledger = update_advisory_first_seen(
+        {CVE: "2026-01-01T00:00:00+00:00", "CVE-OLD": "x"}, advisories, NOW
+    )
     assert ledger == {CVE: "2026-01-01T00:00:00+00:00"}
     assert update_advisory_first_seen(None, advisories, NOW) == {CVE: NOW.isoformat()}
 
@@ -272,20 +274,35 @@ def _fake_docker(monkeypatch, containers):
 
 def test_collect_labels_packaging_from_image_metadata(monkeypatch):
     official_history = (
-        "RUN /bin/sh -c set -x && nginxPackages=\" nginx=${NGINX_VERSION}-${PKG_RELEASE}\" "
+        'RUN /bin/sh -c set -x && nginxPackages=" nginx=${NGINX_VERSION}-${PKG_RELEASE}" '
         "&& apt-get install --no-install-recommends -y $nginxPackages gettext-base curl\n"
     )
     _fake_docker(
         monkeypatch,
         {
-            "postiz": ("ghcr.io/gitroomhq/postiz-app:v2.25.3", POSTIZ,
-                       ["NODE_VERSION=22.23.4"], POSTIZ_HISTORY, "1.22.1"),
+            "postiz": (
+                "ghcr.io/gitroomhq/postiz-app:v2.25.3",
+                POSTIZ,
+                ["NODE_VERSION=22.23.4"],
+                POSTIZ_HISTORY,
+                "1.22.1",
+            ),
             # Derived from nginx:* -> official, by Env evidence (not by "nginx" in the tag).
-            "umwelt": ("umwelt-mvp-frontend:nginx2root", OFFICIAL,
-                       ["NGINX_VERSION=1.31.9"], official_history, "1.31.9"),
+            "umwelt": (
+                "umwelt-mvp-frontend:nginx2root",
+                OFFICIAL,
+                ["NGINX_VERSION=1.31.9"],
+                official_history,
+                "1.31.9",
+            ),
             # Name says nginx, but nginx comes from apt: distro package, not upstream.
-            "edge": ("acme/nginx-proxy:3", OTHER, None,
-                     "RUN apt install -y nginx-light certbot\n", "1.18.0"),
+            "edge": (
+                "acme/nginx-proxy:3",
+                OTHER,
+                None,
+                "RUN apt install -y nginx-light certbot\n",
+                "1.18.0",
+            ),
         },
     )
     inv = collect_inventory(budget_seconds=10.0, max_workers=1)

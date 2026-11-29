@@ -40,8 +40,11 @@ IMAGE_CONFIG = {
         "Cmd": ["/bin/bash", "-c", ". /etc/apache2/envvars && exec apache2 -D FOREGROUND"],
     },
     "dify-api": {"Env": ["PATH=/bin", "PYTHON_VERSION=3.12.7"], "Entrypoint": ["/entrypoint.sh"]},
-    "coolify-db": {"Env": ["PG_VERSION=15.10"], "Entrypoint": ["docker-entrypoint.sh"],
-                   "Cmd": ["postgres"]},
+    "coolify-db": {
+        "Env": ["PG_VERSION=15.10"],
+        "Entrypoint": ["docker-entrypoint.sh"],
+        "Cmd": ["postgres"],
+    },
     "php-app": {"Env": ["PATH=/bin"], "Cmd": ["php-fpm"]},
     "legacy-php": {"Env": ["PATH=/bin"], "Cmd": ["php", "artisan", "serve"]},
     "bare-apache": {"Env": ["HTTPD_VERSION=2.4.62"], "Cmd": ["httpd-foreground"]},

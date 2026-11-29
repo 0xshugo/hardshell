@@ -31,8 +31,7 @@ def test_weekly_wrapper_runs_agent_posture_scanners() -> None:
     script = SCAN_WRAPPER.read_text()
 
     assert (
-        'SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,'
-        'trivy,trivy-image,lynis"'
+        'SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy,trivy-image,lynis"'
     ) in script
 
 

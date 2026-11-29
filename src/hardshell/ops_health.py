@@ -90,11 +90,7 @@ def _check_systemd(systemd_dir: Path = Path("/etc/systemd/system")) -> dict:
         discord_dropin = (systemd_dir / "hardshell-watch.service.d" / "20-discord.conf").exists()
         exit_code = props.get("ExecMainStatus", "")
         result = props.get("Result", "")
-        ok = (
-            timer_state == "active"
-            and result == "success"
-            and exit_code in {"0", "2"}
-        )
+        ok = timer_state == "active" and result == "success" and exit_code in {"0", "2"}
         status = "ok" if ok else "follow_up_needed"
         reason = None if ok else f"timer={timer_state},service_result={result},exit={exit_code}"
         if ok and not discord_dropin:
@@ -305,9 +301,7 @@ def evaluate_ops_health(
         else {"status": "skipped", "reason": "disabled"}
     )
     if systemd_check.get("status") == "follow_up_needed":
-        follow_up_actions.append(
-            f"Check systemd units: {systemd_check.get('reason')}"
-        )
+        follow_up_actions.append(f"Check systemd units: {systemd_check.get('reason')}")
 
     scan_check = _check_scan_reports(root, now)
     if scan_check.get("status") == "follow_up_needed":

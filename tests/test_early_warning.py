@@ -376,15 +376,18 @@ def test_collect_nginx_records_public_edge_and_skips_php_gap(monkeypatch):
             fmt = cmd[cmd.index("--format") + 1]
             name = cmd[-1]
             if "Config.Image" in fmt:
-                return ("nginx:1.29.3-alpine\n" if name == "factory-nginx" else "redis:7\n")
+                return "nginx:1.29.3-alpine\n" if name == "factory-nginx" else "redis:7\n"
             if "NetworkSettings.Ports" in fmt:
                 if name == "factory-nginx":
-                    return json.dumps(
-                        {
-                            "80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "80"}],
-                            "443/tcp": [{"HostIp": "0.0.0.0", "HostPort": "443"}],
-                        }
-                    ) + "\n"
+                    return (
+                        json.dumps(
+                            {
+                                "80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "80"}],
+                                "443/tcp": [{"HostIp": "0.0.0.0", "HostPort": "443"}],
+                            }
+                        )
+                        + "\n"
+                    )
                 return "{}\n"
             return "sha256:" + "d" * 64 + "\n"
         raise AssertionError(cmd)
@@ -394,9 +397,7 @@ def test_collect_nginx_records_public_edge_and_skips_php_gap(monkeypatch):
         assert binary == "nginx", cmd  # no PHP signal anywhere: php is never exec'd
         if binary == "nginx":
             if name == "factory-nginx":
-                return subprocess.CompletedProcess(
-                    cmd, 0, "", "nginx version: nginx/1.29.3\n"
-                )
+                return subprocess.CompletedProcess(cmd, 0, "", "nginx version: nginx/1.29.3\n")
             return subprocess.CompletedProcess(cmd, 127, "", "not found")
         return subprocess.CompletedProcess(cmd, 1, "", "")
 
@@ -551,13 +552,16 @@ def test_collect_inventory_captures_php_exposure_and_image_ref(monkeypatch):
         if cmd[:2] == ["docker", "ps"]:
             return "freshrss\n"
         if cmd[:3] == ["docker", "image", "inspect"]:
-            return json.dumps(
-                {
-                    "Env": ["PATH=/bin", "TZ=UTC"],
-                    "Entrypoint": ["./Docker/entrypoint.sh"],
-                    "Cmd": ["/bin/bash", "-c", "exec apache2 -D FOREGROUND"],
-                }
-            ) + "\n"
+            return (
+                json.dumps(
+                    {
+                        "Env": ["PATH=/bin", "TZ=UTC"],
+                        "Entrypoint": ["./Docker/entrypoint.sh"],
+                        "Cmd": ["/bin/bash", "-c", "exec apache2 -D FOREGROUND"],
+                    }
+                )
+                + "\n"
+            )
         if cmd[:2] == ["docker", "inspect"]:
             fmt = cmd[cmd.index("--format") + 1]
             if "Config.Image" in fmt:
@@ -593,9 +597,12 @@ def test_collect_inventory_records_both_nginx_and_php_for_dual_runtime_container
         if cmd[:2] == ["docker", "ps"]:
             return "coolify\n"
         if cmd[:3] == ["docker", "image", "inspect"]:
-            return json.dumps(
-                {"Env": ["PHP_VERSION=8.4.27", "PHP_INI_DIR=/usr/local/etc/php", "SECRET=x"]}
-            ) + "\n"
+            return (
+                json.dumps(
+                    {"Env": ["PHP_VERSION=8.4.27", "PHP_INI_DIR=/usr/local/etc/php", "SECRET=x"]}
+                )
+                + "\n"
+            )
         if cmd[:2] == ["docker", "inspect"]:
             fmt = cmd[cmd.index("--format") + 1]
             if "Config.Image" in fmt:
@@ -619,5 +626,3 @@ def test_collect_inventory_records_both_nginx_and_php_for_dual_runtime_container
     assert inv["assets"][1]["version_source"] == "image_env"
     assert "SECRET" not in json.dumps(inv)
     assert inv["gaps"] == []
-
-

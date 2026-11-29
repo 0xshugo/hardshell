@@ -18,10 +18,7 @@ class DeltaResult(BaseModel):
 
     @property
     def has_new_critical_high(self) -> bool:
-        return any(
-            f.severity in (Severity.CRITICAL, Severity.HIGH)
-            for f in self.new_findings
-        )
+        return any(f.severity in (Severity.CRITICAL, Severity.HIGH) for f in self.new_findings)
 
     @property
     def new_by_severity(self) -> dict[str, list[Finding]]:
@@ -42,6 +39,7 @@ def compare_results(prev_path: Path | None, current: ScanResult) -> DeltaResult:
 
     try:
         import json
+
         data = json.loads(prev_path.read_text())
         prev = ScanResult.model_validate(data)
     except Exception:

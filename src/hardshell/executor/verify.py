@@ -39,8 +39,17 @@ def verify_ed25519(message: bytes, signature: Signature, key: TrustedPublicKey) 
             sig.write_bytes(signature.raw())
             result = subprocess.run(
                 [
-                    "openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(pub),
-                    "-rawin", "-in", str(msg), "-sigfile", str(sig),
+                    "openssl",
+                    "pkeyutl",
+                    "-verify",
+                    "-pubin",
+                    "-inkey",
+                    str(pub),
+                    "-rawin",
+                    "-in",
+                    str(msg),
+                    "-sigfile",
+                    str(sig),
                 ],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -69,8 +78,11 @@ class ExecutorVerifier:
             raise ExecutorDenied("invalid execution signature")
 
     def authorize(
-        self, request: SignedExecutorPlan, observed_evidence_digest: str,
-        *, now: datetime | None = None,
+        self,
+        request: SignedExecutorPlan,
+        observed_evidence_digest: str,
+        *,
+        now: datetime | None = None,
     ) -> AuthorizedPlan:
         plan = request.plan
         now = now or datetime.now(UTC)

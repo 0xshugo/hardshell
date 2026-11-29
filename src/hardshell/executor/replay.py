@@ -86,8 +86,13 @@ class PersistentReplayStore:
                     cursor = db.execute(
                         "UPDATE claims SET status=?, provider_ids_json=? "
                         "WHERE tenant=? AND executor=? AND plan_id=? AND status='claimed'",
-                        (status, json.dumps(provider_ids), plan.tenant_id,
-                         plan.executor_id, str(plan.plan_id)),
+                        (
+                            status,
+                            json.dumps(provider_ids),
+                            plan.tenant_id,
+                            plan.executor_id,
+                            str(plan.plan_id),
+                        ),
                     )
                     if cursor.rowcount != 1:
                         raise ExecutorDenied("execution receipt cannot be recorded")

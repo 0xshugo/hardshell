@@ -113,8 +113,9 @@ class GrypeScanner:
         return data
 
     @staticmethod
-    def _check_db(db: dict, findings: list[Finding], max_age_hours: int,
-                  now: datetime | None = None) -> None:
+    def _check_db(
+        db: dict, findings: list[Finding], max_age_hours: int, now: datetime | None = None
+    ) -> None:
         """0 matches only counts as clean against a present, valid, recent DB."""
         if findings:
             return

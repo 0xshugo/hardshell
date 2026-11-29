@@ -336,4 +336,3 @@ async def test_legacy_long_next_at_is_capped_by_feed_interval(tmp_path):
         at[0] += 3601
         assert await source.text(url) == "advisories"
     assert len(seen) == 2
-

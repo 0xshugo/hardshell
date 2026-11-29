@@ -564,8 +564,7 @@ class SystemScanner:
                     title=f"Container '{container}' shares the host PID namespace",
                     affected=container,
                     remediation=(
-                        "Remove pid: host unless a reviewed operational exception "
-                        "requires it."
+                        "Remove pid: host unless a reviewed operational exception requires it."
                     ),
                 )
             )
@@ -613,8 +612,7 @@ class SystemScanner:
                         title=f"Container '{container}' disables seccomp confinement",
                         affected=container,
                         remediation=(
-                            "Use Docker's default seccomp profile or a reviewed "
-                            "stricter profile."
+                            "Use Docker's default seccomp profile or a reviewed stricter profile."
                         ),
                     )
                 )
@@ -640,8 +638,7 @@ class SystemScanner:
                     title=f"Container '{container}' has host device passthrough",
                     affected=container,
                     remediation=(
-                        "Remove device passthrough or document and constrain the "
-                        "required device."
+                        "Remove device passthrough or document and constrain the required device."
                     ),
                 )
             )
@@ -677,8 +674,7 @@ class SystemScanner:
                         title=f"Container '{container}' bind-mounts the host root filesystem",
                         affected=container,
                         remediation=(
-                            "Remove the host root bind mount and mount only required "
-                            "paths."
+                            "Remove the host root bind mount and mount only required paths."
                         ),
                     )
                 )
@@ -781,8 +777,7 @@ class SystemScanner:
                             title="Docker socket is world-writable",
                             affected=str(socket_path),
                             remediation=(
-                                "Remove world write permissions and restrict daemon "
-                                "access."
+                                "Remove world write permissions and restrict daemon access."
                             ),
                         )
                     )
@@ -819,8 +814,7 @@ class SystemScanner:
                 if not container:
                     continue
                 inspect_fmt = (
-                    "{{json .HostConfig}}|||{{json .Mounts}}|||"
-                    "{{json .NetworkSettings.Ports}}"
+                    "{{json .HostConfig}}|||{{json .Mounts}}|||{{json .NetworkSettings.Ports}}"
                 )
                 rc2, inspect_out, _ = await self._run(
                     "docker", "inspect", "--format", inspect_fmt, container
@@ -839,9 +833,7 @@ class SystemScanner:
                     raise RuntimeError("docker_inspect_parse_failed") from exc
                 if not isinstance(host_config, dict) or not isinstance(mounts, list):
                     raise RuntimeError("docker_inspect_shape_invalid")
-                findings.extend(
-                    self._docker_container_findings(container, host_config, mounts)
-                )
+                findings.extend(self._docker_container_findings(container, host_config, mounts))
                 if isinstance(ports, dict):
                     container_ports[container] = ports
 

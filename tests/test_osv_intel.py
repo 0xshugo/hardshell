@@ -37,7 +37,9 @@ def test_parse_osv_response_handles_cve_less_ghsa_and_filters_refs():
                     }
                 ],
                 "references": [
-                    {"url": "https://github.com/n8n-io/n8n/security/advisories/GHSA-9999-xxxx-yyyy"},
+                    {
+                        "url": "https://github.com/n8n-io/n8n/security/advisories/GHSA-9999-xxxx-yyyy"
+                    },
                     {"url": "http://insecure.example.invalid/advisory"},
                 ],
             }

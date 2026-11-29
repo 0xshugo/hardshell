@@ -351,9 +351,7 @@ def test_metrics_emit_trivy_image_scanner_label(tmp_path):
     report.write_text(result.model_dump_json())
     env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
 
-    subprocess.run(
-        [str(ROOT / "bin" / "metrics.sh"), str(report), "weekly"], env=env, check=True
-    )
+    subprocess.run([str(ROOT / "bin" / "metrics.sh"), str(report), "weekly"], env=env, check=True)
 
     pushed = captured.read_text()
     assert 'hardshell_scanner_findings_total{scanner="trivy"} 2' in pushed

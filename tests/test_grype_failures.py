@@ -21,9 +21,11 @@ def report(matches=(), *, built=None, valid=True, legacy=False, descriptor=True)
     status = {"schemaVersion": "v6.0.2", "valid": valid, "path": "/root/.cache/grype/db/6"}
     if built is not None:
         status["built"] = built
-    db = {"built": built, "schemaVersion": 5, "error": None if valid else "boom"} if legacy else {
-        "status": status
-    }
+    db = (
+        {"built": built, "schemaVersion": 5, "error": None if valid else "boom"}
+        if legacy
+        else {"status": status}
+    )
     data["descriptor"] = {"name": "grype", "version": "0.109.0", "db": db}
     return json.dumps(data)
 

@@ -406,9 +406,7 @@ class CircuitBreakerStore:
         month = stamp.strftime("%Y-%m")
         with self._connect() as db:
             if agent is not None:
-                rows = db.execute(
-                    "SELECT * FROM agent_state WHERE agent=?", (agent,)
-                ).fetchall()
+                rows = db.execute("SELECT * FROM agent_state WHERE agent=?", (agent,)).fetchall()
             else:
                 rows = db.execute("SELECT * FROM agent_state ORDER BY agent").fetchall()
             out: list[dict] = []
