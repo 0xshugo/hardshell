@@ -1,0 +1,122 @@
+"""docs/ops/runbook-alerts.md covers every alert that can reach Discord.
+
+Alerts defined in operations/monitoring/rules/ come from the rule files; the aoi-system groups
+(app_alerts, container_alerts) are not in this repo, so their names are pinned below from the
+live GET /api/v1/rules and must be updated by hand when aoi-system changes them.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+RULES = ROOT / "operations" / "monitoring" / "rules"
+DOCS = ROOT / "docs" / "ops"
+RUNBOOK = DOCS / "runbook-alerts.md"
+
+# Live aoi-system groups as of 2026-11-29 (GET http://127.0.0.1:9099/api/v1/rules).
+LIVE_AOI_ALERTS = {
+    "app_alerts": {
+        "ScrapeTargetDown",
+        "DBConnectionPoolHigh",
+        "RedisMemoryHigh",
+        "SlowAPIResponses",
+        "HighErrorRate",
+    },
+    "container_alerts": {"ContainerDown", "ContainerUnhealthy"},
+}
+FIELDS = ("**意味**", "**診断**", "**原因**", "**修正**", "**Tier**", "**誤検知**")
+
+
+def _rule_alerts() -> dict[str, set[str]]:
+    out: dict[str, set[str]] = {}
+    for path in sorted(RULES.glob("*.yml")):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for group in data["groups"]:
+            for rule in group["rules"]:
+                if "alert" in rule:
+                    out.setdefault(rule["alert"], set()).add(rule["labels"]["severity"])
+    return out
+
+
+def _all_alert_names() -> set[str]:
+    names = set(_rule_alerts())
+    for group in LIVE_AOI_ALERTS.values():
+        names |= group
+    return names
+
+
+def _sections() -> dict[str, str]:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    parts = re.split(r"^### (\S+)\s*$", text, flags=re.M)
+    # parts = [preamble, name1, body1, name2, body2, ...]; a body ends at the next ## heading.
+    return {
+        parts[i]: re.split(r"^## ", parts[i + 1], maxsplit=1, flags=re.M)[0]
+        for i in range(1, len(parts), 2)
+    }
+
+
+def test_rule_files_are_found() -> None:
+    assert "HardshellWatchStale" in _rule_alerts()
+
+
+def test_every_alert_has_exactly_one_runbook_section() -> None:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    headings = re.findall(r"^### (\S+)\s*$", text, flags=re.M)
+    alert_headings = [h for h in headings if h in _all_alert_names()]
+    assert len(alert_headings) == len(set(alert_headings)), "duplicate alert section"
+    missing = _all_alert_names() - set(headings)
+    assert not missing, f"alerts without a section in {RUNBOOK.name}: {sorted(missing)}"
+
+
+def test_no_runbook_section_for_unknown_alert() -> None:
+    known = _all_alert_names()
+    stray = {h for h in _sections() if h[0].isupper() and h not in known}
+    assert not stray, f"sections for alerts that no rule defines: {sorted(stray)}"
+
+
+@pytest.mark.parametrize("name", sorted(_all_alert_names()))
+def test_section_has_every_field_and_three_diagnostics(name: str) -> None:
+    body = _sections()[name]
+    for field in FIELDS:
+        assert field in body, f"{name}: missing {field}"
+    block = re.search(r"```bash\n(.*?)```", body, flags=re.S)
+    assert block, f"{name}: missing diagnostic code block"
+    commands = [ln for ln in block.group(1).splitlines() if ln.strip()]
+    assert len(commands) == 3, f"{name}: expected 3 diagnostic commands, got {len(commands)}"
+
+
+@pytest.mark.parametrize("name", sorted(_all_alert_names()))
+def test_summary_table_lists_alert_with_anchor_and_severity(name: str) -> None:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    row = re.search(rf"^\| \[{name}\]\(#{name.lower()}\) \|([^|]*)\|", text, flags=re.M)
+    assert row, f"{name}: missing from the summary table"
+    for severity in _rule_alerts().get(name, set()):
+        assert severity in row.group(1), f"{name}: table severity must include {severity}"
+
+
+def test_diagnostics_are_read_only() -> None:
+    forbidden = re.compile(
+        r"\b(systemctl (restart|start|stop|enable|disable|daemon-reload)|docker (rm|kill|stop|"
+        r"restart|run|compose|exec|system prune|image prune)|rm -|sudo|"
+        r"curl [^|]*-X (POST|PUT|DELETE))"
+    )
+    for name, body in _sections().items():
+        block = re.search(r"```bash\n(.*?)```", body, flags=re.S)
+        if block:
+            assert not forbidden.search(block.group(1)), f"{name}: diagnostics must be read-only"
+
+
+def test_escalation_is_marked_as_proposal() -> None:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    assert "## 3. エスカレーション" in text
+    assert text.count("PROPOSED – needs Shugo approval") >= 2
+
+
+@pytest.mark.parametrize("doc", ["monitoring.md", "vps-guardian-runtime.md"])
+def test_ops_docs_link_the_runbook(doc: str) -> None:
+    assert "(runbook-alerts.md)" in (DOCS / doc).read_text(encoding="utf-8")

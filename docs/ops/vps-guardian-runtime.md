@@ -10,7 +10,7 @@
 | 計画 | 本 Workspace のエージェント | actionable の整理、差分案、承認待ちプレイブック | `/home` への破壊的書き込み、docker recreate |
 | 修復 | 明示承認後の `shugo` 実行枠 | プレイブック記載の docker/image 更新と検証 | `orca-control` サンドボックスからの直接修復 |
 | 通知 | watch プロセス（ルールベース） | Discord HIGH / digest（`build/state/discord.env` + drop-in `20-discord.conf`） | webhook 未設定時はスキップ（失敗にしない） |
-| 監視 | Prometheus / Alertmanager + `hardshell-host-health.timer`（`orca-control`） | ルール評価と Discord 通知、ホスト・orca-server の健全性 push（[`monitoring.md`](monitoring.md)） | 収集器からの docker 実行・root 実行 |
+| 監視 | Prometheus / Alertmanager + `hardshell-host-health.timer`（`orca-control`） | ルール評価と Discord 通知、ホスト・orca-server の健全性 push（[`monitoring.md`](monitoring.md)）。受けた後の対応とエスカレーション: [`runbook-alerts.md`](runbook-alerts.md) | 収集器からの docker 実行・root 実行 |
 
 ## パス
 
@@ -89,7 +89,7 @@ Workspace の `build/early-warning.json` はプレースホルダなので使わ
 
 ### timer drop-in の規約（2026-11-26 インシデント）
 
-11/26 04:02 のカーネル更新再起動後、`hardshell-watch` が 3.5 日間一度も動かなかった。原因はリポジトリ外のホスト専用 drop-in `hardshell-watch.timer.d/10-interval.conf` が `OnUnitInactiveSec=`（空）で間隔を変えていたこと。systemd では空の `On*Sec=` / `OnCalendar=` は**そのユニットの全トリガーを消す**ため、ベースの `OnBootSec=2m` も消え、再起動後の初回実行が誰にもスケジュールされなかった。`HardshellWatchStale` がこの間ずっと発火しており、検知はできていた。規約: drop-in で空代入リセットするなら `OnBootSec` を必ず再記述する。drop-in はリポジトリ（`operations/systemd/hardshell-watch.timer.d/`）に置き、`tests/test_systemd_timers.py` が全 timer の実効トリガーに `OnBootSec` / `OnActiveSec` / `OnCalendar` のいずれかがあることを検査する。
+11/26 04:02 のカーネル更新再起動後、`hardshell-watch` が 3.5 日間一度も動かなかった。原因はリポジトリ外のホスト専用 drop-in `hardshell-watch.timer.d/10-interval.conf` が `OnUnitInactiveSec=`（空）で間隔を変えていたこと。systemd では空の `On*Sec=` / `OnCalendar=` は**そのユニットの全トリガーを消す**ため、ベースの `OnBootSec=2m` も消え、再起動後の初回実行が誰にもスケジュールされなかった。`HardshellWatchStale` がこの間ずっと発火しており、検知はできていた（263 回通知されたが誰も対応しなかった。受けた後の手順と未 ack 時のエスカレーション案は [`runbook-alerts.md`](runbook-alerts.md)）。規約: drop-in で空代入リセットするなら `OnBootSec` を必ず再記述する。drop-in はリポジトリ（`operations/systemd/hardshell-watch.timer.d/`）に置き、`tests/test_systemd_timers.py` が全 timer の実効トリガーに `OnBootSec` / `OnActiveSec` / `OnCalendar` のいずれかがあることを検査する。
 
 ## 制御モード
 

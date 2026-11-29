@@ -15,6 +15,9 @@ Pushgateway 127.0.0.1:9091、Grafana、cadvisor）に対する HardShell 側の�
 | `apply-monitoring.sh` | オーナーが sudo で実行するインストーラ（既定は dry-run） |
 | `merge-alert-groups.py` | `--merge` 時に aoi-system のアラートファイルへグループを統合 |
 
+アラートを受けたときの対応手順（診断コマンド・修正の実行者・Tier・誤検知）とエスカレーションは
+[`runbook-alerts.md`](runbook-alerts.md) にまとめてある。live の `app_alerts` / `container_alerts` もそこに載せている。
+
 ## 通知先（Discord）
 
 Alertmanager は `severity` ラベルだけでルーティングする。これ以外の値は Discord に届かない。
