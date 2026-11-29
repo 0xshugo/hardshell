@@ -541,8 +541,9 @@ live グループ（`app_alerts` / `container_alerts`）は aoi-system 側のフ
 
 ## 3. エスカレーション
 
-> **PROPOSED – needs Shugo approval（Tier 2）**: 以下の SLA と通知先は提案。承認されるまで現行の
-> Alertmanager 設定（critical → `discord-critical` 1 時間ごと、warning → `discord-warning` 4 時間ごと）は変えない。
+> **DECIDED – Shugo 2026-11-29**: SLA は下記のとおり。エスカレーション先は **Orca Item（`Needs you`）のみ**。
+> Discord DM は使わず、Alertmanager の receiver も変えない（critical → `discord-critical` 1 時間ごと、
+> warning → `discord-warning` 4 時間ごとの現行設定のまま）。
 
 ### 定義
 
@@ -555,59 +556,82 @@ live グループ（`app_alerts` / `container_alerts`）は aoi-system 側のフ
 | 時点（発火から） | 起きること | 担当 |
 |---|---|---|
 | 0 | Discord `discord-critical`（以後 1 時間ごとに再通知。現行どおり） | Alertmanager |
-| 〜15 分 | bot が診断コマンドを実行し、結果とランブックの節を Orca Item（`Needs you`）に添える | bot（Tier 0） |
-| **2 時間** | **ack の期限**（起床時間帯 08:00–23:00 JST。夜間の発火は翌 10:00 まで） | Shugo（Tier 2 が要る場合）/ bot（Tier 0–1 で直せる場合） |
-| **6 時間** | **未 ack なら Shugo の DM に自動エスカレーション**（通知先は下記の決定事項） | 自動チェック |
+| 〜30 分 | `hardshell-alert-triage`（§4）が診断コマンドを実行し、結果・SLA 期限・ランブックの節・修正案を Orca Item（`Needs you`）1 件にまとめる | bot（Tier 0） |
+| **2 時間** | **ack の期限**（08:00–23:00 JST の発火）。夜間（23:00–08:00 JST）の発火は **10:00 JST** まで | Shugo（Tier 2 が要る場合）/ bot（Tier 0–1 で直せる場合） |
 | **24 時間** | **resolve の期限**。過ぎたら「直す」か「ルール・閾値を直す PR」のどちらかを Shugo が選ぶ Tier 2 Item にする | bot が起票 |
 
 ### warning
 
-- **毎日のレビュー（提案: 09:00 JST）** で、発火中の warning を一覧し、Linear `AOI` に記録する。bot が Tier 0–1 で直せるものはその日のうちに直す。
-- 24 時間以上鳴り続ける warning は `weekly-ops.md` の「アラート健全性」の対象。**72 時間を超えたら** critical と同じく「直す / ルールを直す」の Tier 2 Item にする。
+- **毎日 09:00 JST にレビュー**し、発火中の warning を一覧して Linear `AOI` に記録する（bot が一覧、Shugo が判断）。bot が Tier 0–1 で直せるものはその日のうちに直す。
+- 24 時間以上鳴り続ける warning は `weekly-ops.md` の「アラート健全性」の対象。**72 時間を超えたら慢性化**として、critical と同じく「直す / ルールを直す」の Tier 2 Item にする。
+- warning では Orca Item を自動で作らない（`hardshell-alert-triage` は critical だけを見る）。
 
 ### 誰も ack しない場合
 
-1. 発火から 2 時間: Orca Item が `Needs you` のまま残る（bot が作る）。
-2. 発火から 6 時間: Shugo の DM へ 1 回だけエスカレーション。以後 Discord の再通知は続くが DM は 24 時間ごと。
-3. 24 時間: Item に「慢性化」タグを付け、ルール見直し（閾値・`for`・severity の変更、または廃止）の PR を bot が用意する。鳴り続けるアラートは誰も読まなくなるので、放置は許さない。
-4. silence は Shugo が Alertmanager UI で付ける（期限 24 時間以内・コメント必須）。bot は silence を作らない。
+1. 発火から 30 分以内: `hardshell-alert-triage` が Orca Item を `Needs you` で作る。これが唯一のエスカレーション先。
+2. ack 期限（2 時間 / 夜間は 10:00 JST）を過ぎても Item は `Needs you` のまま残る。Discord DM・Alertmanager の receiver 追加はしない。
+3. 24 時間: Item に「慢性化」と書き、ルール見直し（閾値・`for`・severity の変更、または廃止）の PR を bot が用意する。鳴り続けるアラートは誰も読まなくなるので、放置は許さない。
+4. silence は Shugo が Alertmanager UI で付ける（期限 24 時間以内・コメントに Item の URL 必須）。bot は silence を作らない。
+5. 一度 resolved になって再発火した critical は、新しい `activeAt` で新しい Item になる（§4 の precheck）。
 
-11/26 のインシデントにこれを当てはめると、発火から 6 時間（11/26 の昼ごろ）で Shugo の DM に届き、
-24 時間でルール・drop-in の見直し Item ができていたことになる。
+11/26 のインシデントにこれを当てはめると、発火から 30 分以内に Orca Item が `Needs you` で立ち、
+ack 期限（夜間発火なら 11/26 10:00 JST）を過ぎても残り続け、24 時間でルール・drop-in の見直し Item ができていたことになる。
 
-### Shugo が決めること（Tier 2）
+### 決定事項（Shugo 2026-11-29）
 
-1. エスカレーションの通知先: Shugo の Discord DM（Alertmanager に新しい receiver を足すか、bot が DM を送るか）／ Orca Item のみ／両方。
-2. critical の ack 期限（提案 2 時間、起床時間帯 08:00–23:00 JST）と夜間の扱い（提案: 翌 10:00）。
-3. 未 ack の自動エスカレーションまでの時間（提案 6 時間）。
-4. critical の resolve 期限（提案 24 時間）と warning の慢性化しきい値（提案 72 時間）。
-5. warning の日次レビュー時刻（提案 09:00 JST）と担当（bot が一覧・Shugo が判断）。
-6. 下記「自動チェック」を導入するか（新しい定期実行の追加）。
+1. エスカレーションの通知先: **Orca Item（`Needs you`）のみ**。Discord DM なし、Alertmanager の receiver 変更なし。
+2. critical の ack 期限: **2 時間**（08:00–23:00 JST の発火）。夜間の発火は **10:00 JST まで**。
+3. 未 ack の追加エスカレーション: なし（Item が `Needs you` のまま残ることがエスカレーション）。
+4. critical の resolve 期限: **24 時間**。warning の慢性化しきい値: **72 時間**。
+5. warning の日次レビュー: **09:00 JST**（bot が一覧・Shugo が判断）。
+6. 自動チェック `hardshell-alert-triage` を導入する（§4）。
 
 ## 4. オーナーシップ
 
-### いまの状態
+### 持ち主
 
-- アラートを受けているのは Discord チャンネルだけで、**誰も持ち主になっていない**。
-- bot（`Security check VPS`）は Discord を読まない。見えるのは `GET http://127.0.0.1:9099/api/v1/alerts`（Prometheus、`activeAt` 付き）と
-  `GET http://127.0.0.1:9093/api/v2/alerts`（Alertmanager、silence / inhibit の状態付き）だけで、聞かれたときにしか見ていない。
-- 既存の Orca automation（`hardshell-actionable-review`、`hardshell-ops-monitor`）は early-warning と watch の健全性を見るが、
-  Prometheus のアラートは見ていない。そのため 11/26 の `HardshellWatchStale` は bot から見えていなかった。
+- Discord チャンネルは通知の窓口のまま（Alertmanager 設定は変えない）。**critical の持ち主は Orca Item**（`Needs you`）で、
+  `hardshell-alert-triage` が作り、Shugo が ack・判断する。warning は 09:00 JST の日次レビューで扱う。
+- bot（`Security check VPS`）は Discord を読まない。見るのは `GET http://127.0.0.1:9099/api/v1/alerts`（Prometheus、`activeAt` 付き）と
+  `GET http://127.0.0.1:9093/api/v2/alerts`（Alertmanager、silence / inhibit の状態付き）。
+- 既存の Orca automation（`hardshell-actionable-review`、`hardshell-ops-monitor`）は early-warning と watch の健全性を見る。
+  11/26 の `HardshellWatchStale` が bot から見えていなかった穴は、下の `hardshell-alert-triage` が埋める。
 
-### 提案: 自動アラートチェック（説明のみ。未実装）
+### 自動アラートチェック `hardshell-alert-triage`
 
-> **PROPOSED – needs Shugo approval（Tier 2）**
+> **DECIDED – Shugo 2026-11-29**（実装: 本節のファイル）
 
-- **名前（案）**: Orca automation `hardshell-alert-triage`。
-- **起動**: 30 分ごと。LLM を起動する前に、`precheck-actionable.sh` と同じ形の安価な precheck（shell）で
-  `GET /api/v1/alerts` を読み、「critical が 15 分以上 firing」か「warning が 24 時間以上 firing」か「Alertmanager で silence されていない」
-  ものが 1 件も無ければ exit 1 でスキップする。Prometheus に届かないときは exit 0（「監視が見えない」こと自体を報告させる）。
-- **実行**: Sonnet が、発火中のアラートごとにこのページの該当節の診断コマンド（read-only）を実行し、
-  結果・推定原因・修正の実行者と Tier を書く。
-- **出力**:
-  - アラート（`alertname` + ラベルの fingerprint）ごとに Orca Item（`Needs you`）を 1 つ作るか、既存の Item を更新する（重複起票しない）。
-  - Tier 0–1 で直せるものは「bot / あらもと が直す」と書いて Linear `AOI` に記録し、Item は情報扱いにする。
-  - 発火から 6 時間未 ack の critical は、決定事項 1 の通知先へエスカレーションする。
-  - アラートが resolved になったら Item を閉じる。
-- **しないこと**: 修復、silence の作成、Alertmanager 設定の変更、`/home/shugo` の読み取り。
-- **検証**: 導入時に `HardshellWatchStale` を promtool のテスト入力で再現し、precheck が exit 0 になることを確認する。
+| 部品 | パス | 内容 |
+|---|---|---|
+| precheck（30 分ごと、orca-control、root 不要） | `operations/automations/precheck-critical-alerts.sh` | `GET /api/v1/alerts` → `state=firing` かつ `severity=critical` で新しいものがあれば exit 0、無ければ exit 1 |
+| 実行（Sonnet） | `operations/automations/hardshell-alert-triage.prompt.md` | `pending.json` の各アラートについて本ページの診断を実行し、Orca Item を **1 実行 1 件** `Needs you` で作る |
+| テスト | `tests/test_precheck_critical_alerts.py` | fake `curl` でフィクスチャを返し、新規 / 同一 / 再発火 / warning のみ / 到達不能カウンタを確認 |
+
+**precheck の判定**（最終行に `precheck: decision=<run|skip> reason=<...>` を出す）:
+
+- `reason=new_critical`（exit 0）: firing の critical のうち、`seen.json` に無いもの、または `activeAt` が変わったもの（再発火）が 1 件以上。
+  それらを `pending.json` に書いてから `seen.json` に記録する。
+- `reason=nothing_new`（exit 1）: 新しい critical が無い（warning・`pending` 状態のアラートは対象外）。
+- `reason=prometheus_unreachable`: curl 失敗または応答が壊れている。連続 3 回目（約 90 分）だけ exit 0 で
+  `pending.json` を `{"prometheus_unreachable": true, ...}` にし、「監視が止まっている」Item を作らせる。1〜2 回目と 4 回目以降は exit 1（1 回の停止で 1 件）。
+  取得に成功するとカウンタは消える。
+- `reason=precheck_error`（exit 1）: precheck 自体の異常終了。pending.json 無しで LLM を 30 分ごとに起動しないためにスキップ扱い。
+  この行は Orca の automation ログに残る。
+
+**state dir**: `${XDG_STATE_HOME:-$HOME/.local/state}/hardshell-alert-triage/`（orca-control なら
+`/var/lib/orca-control/.local/state/hardshell-alert-triage/`、mode 700）。`HARDSHELL_ALERT_TRIAGE_STATE_DIR` で上書き可。
+
+| ファイル | 中身 |
+|---|---|
+| `seen.json` | いま firing の critical: キー（`alertname` を含むラベルをソートした JSON）→ `{alertname, activeAt}`。resolved になったものは次の実行で消えるので、後の再発火は新規として拾う |
+| `pending.json` | 直近の exit 0 で agent に渡した内容（`alerts[]` に `labels`・`annotations`・`activeAt`・`value`・`refired`） |
+| `unreachable.count` | Prometheus に届かなかった連続回数 |
+
+**リセット**: `rm -r /var/lib/orca-control/.local/state/hardshell-alert-triage`（orca-control で実行）。
+次の実行で、いま firing の critical がすべて新規として 1 件の Item にまとめて起票される。1 つだけ再通知させたいときは
+`seen.json` からそのキーを消す（`jq 'with_entries(select(.value.alertname != "<name>"))'` で書き戻す）。
+
+**環境変数**: `HARDSHELL_PROMETHEUS_URL`（既定 `http://127.0.0.1:9099`）、`HARDSHELL_ALERT_TRIAGE_UNREACHABLE_RUNS`（既定 3）。
+
+**しないこと**: 修復、silence の作成、Alertmanager 設定の変更、Discord への送信、`/home/shugo` の読み取り、
+resolved 時の Item の自動クローズ（Shugo が閉じる）。

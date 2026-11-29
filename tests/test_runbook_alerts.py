@@ -111,10 +111,27 @@ def test_diagnostics_are_read_only() -> None:
             assert not forbidden.search(block.group(1)), f"{name}: diagnostics must be read-only"
 
 
-def test_escalation_is_marked_as_proposal() -> None:
+def test_escalation_records_shugos_decisions() -> None:
     text = RUNBOOK.read_text(encoding="utf-8")
     assert "## 3. エスカレーション" in text
-    assert text.count("PROPOSED – needs Shugo approval") >= 2
+    assert "PROPOSED" not in text
+    assert text.count("DECIDED – Shugo 2026-11-29") >= 2
+    escalation = text.split("## 3. エスカレーション", 1)[1].split("## 4. ", 1)[0]
+    for decided in ("**2 時間**", "**10:00 JST**", "**24 時間**", "**72 時間**", "09:00 JST"):
+        assert decided in escalation, decided
+    assert "Orca Item（`Needs you`）のみ" in escalation
+
+
+def test_runbook_documents_the_alert_triage_automation() -> None:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    for path in (
+        "operations/automations/precheck-critical-alerts.sh",
+        "operations/automations/hardshell-alert-triage.prompt.md",
+    ):
+        assert f"`{path}`" in text
+        assert (ROOT / path).is_file(), path
+    assert "hardshell-alert-triage/" in text  # state dir
+    assert "**リセット**" in text
 
 
 @pytest.mark.parametrize("doc", ["monitoring.md", "vps-guardian-runtime.md"])
