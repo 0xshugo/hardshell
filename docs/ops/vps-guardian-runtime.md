@@ -87,6 +87,10 @@ Workspace の `build/early-warning.json` はプレースホルダなので使わ
 - 新しいレポートに actionable なし → exit 1（スキップ）
 - 読めない / 壊れている / 2 時間より古い → exit 0（エージェントが「本番が見えない」を報告）
 
+### timer drop-in の規約（2026-11-26 インシデント）
+
+11/26 04:02 のカーネル更新再起動後、`hardshell-watch` が 3.5 日間一度も動かなかった。原因はリポジトリ外のホスト専用 drop-in `hardshell-watch.timer.d/10-interval.conf` が `OnUnitInactiveSec=`（空）で間隔を変えていたこと。systemd では空の `On*Sec=` / `OnCalendar=` は**そのユニットの全トリガーを消す**ため、ベースの `OnBootSec=2m` も消え、再起動後の初回実行が誰にもスケジュールされなかった。`HardshellWatchStale` がこの間ずっと発火しており、検知はできていた。規約: drop-in で空代入リセットするなら `OnBootSec` を必ず再記述する。drop-in はリポジトリ（`operations/systemd/hardshell-watch.timer.d/`）に置き、`tests/test_systemd_timers.py` が全 timer の実効トリガーに `OnBootSec` / `OnActiveSec` / `OnCalendar` のいずれかがあることを検査する。
+
 ## 制御モード
 
 当面は `recommend` + `approve_then_apply` のみ。公開面の破壊的変更は人間承認必須。全体自動修復スイッチは持たない。
