@@ -6,11 +6,16 @@ d /var/spool/hardshell-broker                 0710 hardshell-broker hardshell-br
 # Inbox: drop group write+traverse only (no listing, no read-back); sticky, so a
 # deliverer cannot remove or rename another's file. Only the broker can list it.
 d /var/spool/hardshell-broker/inbox           1730 hardshell-broker hardshell-broker-drop -
-# Private to the broker: claimed (work), deferred, and final outcome directories.
+# Private to the broker: claimed (work) and deferred files never age out: they are
+# undelivered or in flight.
 d /var/spool/hardshell-broker/work            0700 hardshell-broker hardshell-broker -
 d /var/spool/hardshell-broker/deferred        0700 hardshell-broker hardshell-broker -
-d /var/spool/hardshell-broker/done            0700 hardshell-broker hardshell-broker -
-d /var/spool/hardshell-broker/rejected        0700 hardshell-broker hardshell-broker -
-d /var/spool/hardshell-broker/quarantine      0700 hardshell-broker hardshell-broker -
+# Final outcome directories: 90-day retention (Shugo, 2026-11-30), applied by
+# systemd-tmpfiles-clean.timer. Age counts from the last of atime/mtime/ctime, and
+# the rename into these directories sets ctime, so a file lives 90 days after the
+# broker settled it. Its sha256 and outcome stay in broker.jsonl for good.
+d /var/spool/hardshell-broker/done            0700 hardshell-broker hardshell-broker 90d
+d /var/spool/hardshell-broker/rejected        0700 hardshell-broker hardshell-broker 90d
+d /var/spool/hardshell-broker/quarantine      0700 hardshell-broker hardshell-broker 90d
 # Broker log directory; the file itself gets chattr +a from the install script.
 d /var/log/hardshell-broker                   0750 hardshell-broker hardshell-broker -

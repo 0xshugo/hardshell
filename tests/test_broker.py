@@ -20,6 +20,7 @@ from uuid import uuid4
 
 import pytest
 
+from hardshell.broker.drop import DropHost
 from hardshell.broker.hardening import build_receipt
 from hardshell.broker.inbox import (
     DEFERRED,
@@ -761,6 +762,15 @@ def test_sysusers_and_tmpfiles():
             "hardshell-broker",
         ]
     assert entries["/etc/hardshell-broker"] == ["0755", "root", "root"]
+    ages = {
+        ln.split()[1]: ln.split()[5]
+        for ln in TMPFILES.read_text().splitlines()
+        if ln.startswith("d ")
+    }
+    for name in ("done", "rejected", "quarantine"):
+        assert ages[f"/var/spool/hardshell-broker/{name}"] == "90d"
+    for name in ("inbox", "work", "deferred"):
+        assert ages[f"/var/spool/hardshell-broker/{name}"] == "-"
     assert entries["/var/log/hardshell-broker"][0] == "0750"
 
 
@@ -789,7 +799,10 @@ def test_install_dry_run_changes_nothing_and_never_starts():
     assert "dry-run: nothing changed" in out and "Rollback:" in out
     body = INSTALL.read_text().split("set -euo pipefail", 1)[1]
     run_lines = [ln.strip() for ln in body.splitlines() if ln.strip().startswith("run ")]
-    for forbidden in ("systemctl enable", "systemctl start", "usermod", "gpasswd", "shugo"):
+    # Only the --enable-drop bind mount is ever enabled; never a broker unit.
+    enabled = [ln for ln in run_lines if "systemctl enable" in ln]
+    assert enabled == ['run systemctl enable --now "$MOUNT_NAME"']
+    for forbidden in ("systemctl start", "usermod", "gpasswd", "shugo", "authorized_keys"):
         assert not [ln for ln in run_lines if forbidden in ln], forbidden
     assert '"apply"' not in body
 
@@ -823,12 +836,15 @@ class FakeSystemd:
             "Unit": "hardshell-broker.service",
             "Paths": f"PathChanged {inbox}",
         }
+        self.clean_timer = "active"
 
     def __call__(self, argv: Sequence[str]) -> tuple[int, str]:
         argv = list(argv)
         if argv[:2] == ["systemd-analyze", "security"]:
             return 0, self.analyze
         if argv[:4] == ["systemctl", "show", "--value", "-p"]:
+            if argv[5] == "systemd-tmpfiles-clean.timer":
+                return 0, self.clean_timer + "\n"
             table = self.path if argv[5] == "hardshell-broker.path" else self.service
             return 0, table[argv[4]] + "\n"
         raise AssertionError(argv)
@@ -850,7 +866,22 @@ def _identity(drop_members: list[str], uids: dict[str, int] | None = None) -> Id
     )
 
 
-def _receipt(env: Path, systemd=None, identity=None, **config) -> dict:
+def _drop_host(env: Path) -> DropHost:
+    """Inert drop account; the shipped tmpfiles rules pointed at the test spool."""
+    tmpfiles = env / "etc" / "hardshell-broker.tmpfiles"
+    tmpfiles.write_text(
+        TMPFILES.read_text().replace("/var/spool/hardshell-broker", str(env / "spool"))
+    )
+    return DropHost(
+        sshd_dropin=env / "etc" / "60-hardshell-drop.conf",
+        sysusers=env / "etc" / "hardshell-drop.sysusers",
+        mount_unit_path=env / "etc" / "drop.mount",
+        tmpfiles=tmpfiles,
+        account=lambda name: None,
+    )
+
+
+def _receipt(env: Path, systemd=None, identity=None, drop_host=None, **config) -> dict:
     values = {"allowed_owner_users": ("hardshell-drop",), "allowed_owner_uids": frozenset()}
     values.update(config)
     cfg = make_config(env, owner_uid_max=999, **values)
@@ -864,6 +895,7 @@ def _receipt(env: Path, systemd=None, identity=None, **config) -> dict:
         identity=identity or _identity(["hardshell-drop"]),
         trusted_uids=(UID,),
         now=NOW,
+        drop_host=drop_host or _drop_host(env),
     )
 
 
@@ -883,6 +915,9 @@ def test_receipt_passes_on_a_hardened_install(env):
         "spool_layout": "pass",
         "drop_identity": "pass",
         "forward_mode": "pass",
+        "retention": "pass",
+        # Not enabled: the receipt asserts the drop account is fully absent.
+        "drop_account": "pass",
         # The real /etc/aoifuture and /etc/hardshell-broker depend on the test host.
         "stop_paths": statuses["stop_paths"],
     }, receipt["checks"]
@@ -905,3 +940,38 @@ def test_receipt_flags_problems(env):
     assert statuses["service_identity"] == "fail"
     (env / "spool" / "inbox").chmod(0o770)
     assert _statuses(_receipt(env))["spool_layout"] == "fail"
+
+
+def test_receipt_retention_and_inert_drop(env):
+    receipt = _receipt(env)
+    assert receipt["drop_enabled"] is False
+    systemd = FakeSystemd(str(env / "spool" / "inbox"))
+    systemd.clean_timer = "inactive"
+    assert _statuses(_receipt(env, systemd=systemd))["retention"] == "fail"
+    half = _drop_host(env)
+    half.sshd_dropin.write_text("Match User hardshell-drop\n")
+    drop_check = next(
+        c for c in _receipt(env, drop_host=half)["checks"] if c["name"] == "drop_account"
+    )
+    assert drop_check["status"] == "fail" and "partially enabled" in drop_check["detail"]
+
+
+def test_upload_by_the_drop_account_is_accepted(env, executor):
+    """sftp upload model: dot-name, umask 0033 (0644), rename into place, drop-owned."""
+    from hardshell.broker.drop import SFTP_UMASK
+
+    server = executor()
+    part = env / "spool" / "inbox" / ".plan.json.part"
+    part.write_text(json.dumps(signed_plan()))
+    part.chmod(0o666 & ~int(SFTP_UMASK, 8))
+    part.rename(part.with_name("plan.json"))
+    # The test uid stands in for the hardshell-drop system account.
+    config = make_config(
+        env, allowed_owner_users=("hardshell-drop",), allowed_owner_uids=frozenset()
+    )
+    owners = resolve_owner_uids(config, lambda name: {"hardshell-drop": UID}[name])
+    assert owners == frozenset({UID})
+    broker = InboxBroker(config, owner_uids=owners, clock=lambda: NOW, push=Pushes())
+    summary = broker.run_once()
+    assert summary.counts["dry_run_ok"] == 1 and len(server.requests) == 1
+    assert sidecar(env, "done")["owner_uid"] == UID

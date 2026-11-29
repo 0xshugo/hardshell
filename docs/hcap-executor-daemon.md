@@ -394,7 +394,11 @@ monitoring, fail-closed mutation).
    `hardshell-exec:hardshell-exec-clients` (gid checked) 0660,
    `apply_enabled` false, both STOP paths configured, root-controlled and not hidden
    by `InaccessiblePaths=`, the main process running as `hardshell-exec`, and
-   `hardshell-broker` as the only client. Exit 6 if any check fails.
+   `hardshell-broker` as the only client. Exit 6 if any check fails. Right after
+   `systemctl restart` a `Type=simple` MainPID can still be uid 0 (before setuid),
+   so the `service_user` check retries process-level failures every 0.5 s for up
+   to 10 s and records the count in `observed.retries`. A wrong `User=` is not
+   retried.
 3. Reconciliation tooling: **partly landed with #26** (`hardshell executor reconcile`,
    §5a: list, fail-closed clear, audit). Still open: an automatic Coolify readback
    inside reconcile, and clearing the global `UNKNOWN.latch` with an audit record.

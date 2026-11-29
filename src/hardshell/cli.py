@@ -821,12 +821,21 @@ def broker_hardening_receipt_command(
     threshold: Annotated[
         float, typer.Option("--threshold", help="Max systemd-analyze exposure score")
     ] = 2.0,
+    drop: Annotated[
+        bool,
+        typer.Option(
+            "--drop/--no-drop",
+            help="hardshell-drop sftp account is enabled: verify it (default: verify it is absent)",
+        ),
+    ] = False,
 ) -> None:
     """Run read-only post-install broker checks and write a JSON receipt (exit 6 on fail)."""
     from hardshell.broker.hardening import build_receipt
     from hardshell.executor.hardening import write_receipt
 
-    result = build_receipt(config_path=config, unit=unit, path_unit=path_unit, threshold=threshold)
+    result = build_receipt(
+        config_path=config, unit=unit, path_unit=path_unit, threshold=threshold, drop=drop
+    )
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
     try:
         write_receipt(result, receipt)

@@ -1,0 +1,12 @@
+# /etc/sysusers.d/hardshell-drop.conf
+# Installed ONLY by `install-hardshell-broker.sh --enable-drop` (docs/hcap-broker.md §4).
+#
+# hardshell-drop: sftp-only courier that pushes signed HCAP plans into the broker
+# inbox. A system uid (< 1000, so the broker's "system accounts only" owner rule
+# accepts its files), no password (sysusers locks it), nologin shell; sshd forces
+# internal-sftp in a chroot (operations/ssh/sshd_config.d/60-hardshell-drop.conf).
+# Its own private primary group, plus the write-only drop group and nothing else.
+# It never holds a signing key: a stolen courier key cannot sign a plan.
+g hardshell-broker-drop -
+u hardshell-drop - "Hardshell signed-plan drop (sftp only)" / /usr/sbin/nologin
+m hardshell-drop hardshell-broker-drop
