@@ -1,0 +1,42 @@
+name: Docker build
+
+# Dockerfile のベースイメージ更新 (Dependabot など) や依存関係の変更を
+# 実際にビルドして検証する。push / registry login はしない。
+on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/docker.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/docker.yml
+  workflow_dispatch:
+
+# GITHUB_TOKEN は読み取り専用に制限 (最小権限の原則)
+permissions:
+  contents: read
+
+jobs:
+  docker-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build image
+        run: docker build --pull -t hardshell:ci .
+
+      - name: Show base Python version
+        run: docker run --rm --network none --entrypoint python hardshell:ci --version
+
+      - name: Smoke test (hardshell --help)
+        run: docker run --rm --network none hardshell:ci --help

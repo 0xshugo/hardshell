@@ -28,5 +28,8 @@ jobs:
       - name: Lint
         run: uv run --locked ruff check src/ tests/
 
+      - name: Format check
+        run: uv run --locked ruff format --check .
+
       - name: Test
         run: uv run --locked pytest -v
