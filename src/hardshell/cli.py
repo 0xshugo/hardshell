@@ -861,6 +861,20 @@ def broker_hardening_receipt_command(
 
 _OPS_SPOOL = Path("/var/spool/hardshell-ops")
 _OPSD_CONFIG = Path("/etc/hardshell-opsd/opsd.json")
+# The spool is search-only (x) for the requesting group, so click must not probe it with
+# os.access(R_OK) (typer's Path default readable=True): the client only traverses it, writes
+# into requests/ and reads results/<id>.json by direct path.
+_SpoolOption = Annotated[
+    Path,
+    typer.Option(
+        "--spool",
+        help="Spool directory (search-only for the requester; never listed)",
+        exists=False,
+        readable=False,
+        writable=False,
+        resolve_path=False,
+    ),
+]
 
 
 @ops_app.command(name="verbs")
@@ -888,7 +902,7 @@ def ops_request_command(
     requested_by: Annotated[
         str, typer.Option("--requested-by", help="Self-asserted name (the file owner is audited)")
     ] = "",
-    spool: Annotated[Path, typer.Option("--spool", help="Spool directory")] = _OPS_SPOOL,
+    spool: _SpoolOption = _OPS_SPOOL,
     wait: Annotated[
         float, typer.Option("--wait", min=0, help="Seconds to wait for the result (0 = don't)")
     ] = 0.0,
@@ -941,7 +955,7 @@ def ops_request_command(
 @ops_app.command(name="result")
 def ops_result_command(
     request_id: Annotated[str, typer.Argument(help="Id printed by `hardshell ops request`")],
-    spool: Annotated[Path, typer.Option("--spool", help="Spool directory")] = _OPS_SPOOL,
+    spool: _SpoolOption = _OPS_SPOOL,
     wait: Annotated[float, typer.Option("--wait", min=0, help="Seconds to wait")] = 0.0,
 ) -> None:
     """Read a result. Exit 0 = ok, 1 = any other outcome, 3 = not available yet."""

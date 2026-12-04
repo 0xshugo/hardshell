@@ -1017,6 +1017,96 @@ def test_cli_request_and_result_round_trip(ops):
     assert cli.invoke(app, ["ops", "result", "../x", "--spool", spool]).exit_code == 73
 
 
+@pytest.fixture
+def search_only_spool(tmp_path):
+    """The production layout as seen by a requester that is only in the group.
+
+    The real group bits (0710 / 1730 / 2750) are checked against the group, which a
+    same-uid test cannot be; so the *owner* bits are cut to the same shape: no read on the
+    spool root or requests/, create-only requests/, results/ readable by path.
+    """
+    spool = tmp_path / "hardshell-ops"
+    spool.mkdir()
+    requests = spool / "requests"
+    results = spool / "results"
+    requests.mkdir()
+    results.mkdir()
+    rid = "20261204T000000Z-aaaaaaaaaaaa"
+    (results / f"{rid}.json").write_text(json.dumps({"id": rid, "outcome": "ok"}))
+    os.chmod(requests, 0o1300)
+    os.chmod(results, 0o510)
+    os.chmod(spool, 0o110)
+    try:
+        yield spool, requests, results, rid
+    finally:
+        for path in (spool, requests, results):
+            os.chmod(path, 0o700)
+
+
+def test_the_search_only_layout_really_denies_read_and_listing(search_only_spool):
+    spool, requests, _, _ = search_only_spool
+    assert not os.access(spool, os.R_OK) and not os.access(requests, os.R_OK)
+    with pytest.raises(PermissionError):
+        os.listdir(spool)
+    with pytest.raises(PermissionError):
+        os.listdir(requests)
+
+
+def test_client_needs_no_read_on_the_spool_root_or_requests(search_only_spool):
+    spool, requests, _, rid = search_only_spool
+    request = verbs.build_request(
+        "timer-restart",
+        ["hardshell-host-health.timer"],
+        requested_by="orca-control",
+        reason="r",
+        ref="x",
+    )
+    request_id, path = client.submit_request(request, spool)
+    assert path == requests / f"{request_id}.json"
+    assert client.read_result(rid, spool)["outcome"] == "ok"
+    with pytest.raises(client.ResultNotFoundError):
+        client.wait_for_result(
+            "20261204T000000Z-cccccccccccc",
+            spool,
+            timeout=0,
+            sleep=lambda s: None,
+        )
+    os.chmod(spool, 0o700)
+    os.chmod(requests, 0o700)
+    assert os.listdir(requests) == [path.name]
+
+
+def test_cli_accepts_a_spool_that_is_search_only(search_only_spool):
+    spool, requests, _, rid = search_only_spool
+    cli = CliRunner()
+    sent = cli.invoke(
+        app,
+        [
+            "ops",
+            "request",
+            "timer-restart",
+            "hardshell-host-health.timer",
+            "--reason",
+            "r",
+            "--ref",
+            "x",
+            "--spool",
+            str(spool),
+        ],
+    )
+    assert sent.exit_code == 0, sent.output
+    assert "not readable" not in sent.output
+    request_id = json.loads(sent.output.splitlines()[0])["id"]
+    assert (requests / f"{request_id}.json").exists()
+    done = cli.invoke(app, ["ops", "result", rid, "--spool", str(spool)])
+    assert done.exit_code == 0, done.output
+    assert json.loads(done.output)["outcome"] == "ok"
+    pending = cli.invoke(
+        app, ["ops", "result", "20261204T000000Z-cccccccccccc", "--spool", str(spool)]
+    )
+    assert pending.exit_code == 3
+
+
 # ------------------------------------------------- the real executor wrapper
 class FakePopen:
     instances: list[FakePopen] = []
