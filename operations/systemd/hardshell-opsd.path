@@ -1,0 +1,28 @@
+# Runs hardshell-opsd.service when the request spool changes. NOT enabled by the
+# installer: enabling the queue is a separate explicit step
+# (operations/install-hardshell-opsd.sh --enable-queue; docs/ops/ops-request-queue.md).
+#
+# PathChanged= on the directory fires on create, close-after-write and rename into
+# it. The client writes under a dot-name and renames into place; the runner ignores
+# dot-names, so a half-written request is never read.
+[Unit]
+Description=Watch the Hardshell ops request spool
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/ops-request-queue.md
+ConditionPathExists=/etc/hardshell-opsd/opsd.json
+
+[Path]
+PathChanged=/var/spool/hardshell-ops/requests
+Unit=hardshell-opsd.service
+# A flood of requests cannot spin the runner: the rate limit (10/hour) and the claim
+# budget (max_files_per_run) bound what a run does, and this bounds how often it starts.
+# Limits are chosen together with the service (StartLimitIntervalSec=0): if a flood
+# exceeds 6 starts per 60 s THIS unit stops watching (state "failed") and the 5-minute
+# timer keeps draining; the service itself is never wedged. Re-arm once the flood is
+# dealt with:  systemctl reset-failed hardshell-opsd.path && systemctl start hardshell-opsd.path
+# A normal request needs about 2 starts (arrival, and the run's own rename), so 6 per
+# minute leaves room for a few legitimate requests per minute.
+TriggerLimitIntervalSec=60s
+TriggerLimitBurst=6
+
+[Install]
+WantedBy=paths.target

@@ -1,0 +1,23 @@
+# /etc/tmpfiles.d/hardshell-opsd.conf
+# Config: root-owned, never writable by anyone else.
+d /etc/hardshell-opsd                         0755 root root -
+# Spool root: the requester group may only traverse it.
+d /var/spool/hardshell-ops                    0710 root hardshell-ops-req -
+# Requests: group write+traverse only (no listing, no read-back); sticky, so a
+# requester cannot remove or rename another's file. Only root can list it. Anything
+# older than 1d is expired anyway (max_request_age_seconds), so it is cleaned up.
+d /var/spool/hardshell-ops/requests           1730 root hardshell-ops-req 1d
+# Results: the requesters read them (setgid keeps the group); only root writes.
+d /var/spool/hardshell-ops/results            2750 root hardshell-ops-req 90d
+# Private to root: claimed (work) files never age out: they are in flight and are
+# quarantined, not re-run, by the next run.
+d /var/spool/hardshell-ops/work               0700 root root -
+# Final outcome directories: 90-day retention, applied by systemd-tmpfiles-clean.timer.
+# The request's sha256 and outcome stay in opsd.jsonl for good.
+d /var/spool/hardshell-ops/done               0700 root root 90d
+d /var/spool/hardshell-ops/rejected           0700 root root 90d
+d /var/spool/hardshell-ops/quarantine         0700 root root 90d
+# Rate-limit window and counters: root only.
+d /var/lib/hardshell-opsd                     0700 root root -
+# Audit log directory; the file itself gets chattr +a from the install script.
+d /var/log/hardshell-opsd                     0750 root root -

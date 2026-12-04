@@ -46,6 +46,18 @@ broker_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(broker_app, name="broker")
+ops_app = typer.Typer(
+    name="ops",
+    help="Ask root to run a pre-approved Tier-1 verb (docs/ops/ops-request-queue.md).",
+    no_args_is_help=True,
+)
+app.add_typer(ops_app, name="ops")
+opsd_app = typer.Typer(
+    name="opsd",
+    help="Root runner of the ops request queue (docs/ops/ops-request-queue.md).",
+    no_args_is_help=True,
+)
+app.add_typer(opsd_app, name="opsd")
 console = Console()
 
 
@@ -835,6 +847,213 @@ def broker_hardening_receipt_command(
 
     result = build_receipt(
         config_path=config, unit=unit, path_unit=path_unit, threshold=threshold, drop=drop
+    )
+    typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
+    try:
+        write_receipt(result, receipt)
+    except OSError as exc:
+        typer.echo(f"cannot write receipt {receipt}: {exc}", err=True)
+        raise typer.Exit(7) from exc
+    typer.echo(f"receipt: {receipt} ({result['result']})", err=True)
+    if result["result"] != "pass":
+        raise typer.Exit(6)
+
+
+_OPS_SPOOL = Path("/var/spool/hardshell-ops")
+_OPSD_CONFIG = Path("/etc/hardshell-opsd/opsd.json")
+
+
+@ops_app.command(name="verbs")
+def ops_verbs_command() -> None:
+    """List the allow-listed verbs and the only values their arguments may take."""
+    from hardshell.opsq.verbs import VERBS
+
+    catalog = {
+        name: {
+            "summary": spec.summary,
+            "args": {arg.name: list(arg.choices) for arg in spec.args},
+            "timeout_seconds": spec.timeout_seconds,
+        }
+        for name, spec in VERBS.items()
+    }
+    typer.echo(json.dumps(catalog, indent=2, ensure_ascii=False))
+
+
+@ops_app.command(name="request")
+def ops_request_command(
+    verb: Annotated[str, typer.Argument(help="Verb from `hardshell ops verbs`")],
+    args: Annotated[list[str] | None, typer.Argument(help="Verb arguments (enums only)")] = None,
+    reason: Annotated[str, typer.Option("--reason", help="Why (kept in the audit log)")] = "",
+    ref: Annotated[str, typer.Option("--ref", help="Orca item / PR this is for")] = "",
+    requested_by: Annotated[
+        str, typer.Option("--requested-by", help="Self-asserted name (the file owner is audited)")
+    ] = "",
+    spool: Annotated[Path, typer.Option("--spool", help="Spool directory")] = _OPS_SPOOL,
+    wait: Annotated[
+        float, typer.Option("--wait", min=0, help="Seconds to wait for the result (0 = don't)")
+    ] = 0.0,
+) -> None:
+    """Write a request atomically into the root-side queue. Exit 64 if it would be refused."""
+    import getpass
+
+    from hardshell.opsq.client import (
+        ClientError,
+        ResultNotFoundError,
+        submit_request,
+        wait_for_result,
+    )
+    from hardshell.opsq.verbs import RequestInvalid, build_request
+
+    try:
+        request = build_request(
+            verb,
+            list(args or []),
+            requested_by=requested_by or getpass.getuser(),
+            reason=reason,
+            ref=ref,
+        )
+    except RequestInvalid as exc:
+        typer.echo(f"request refused locally: {exc.code} (see `hardshell ops verbs`)", err=True)
+        raise typer.Exit(64) from exc
+    try:
+        request_id, path = submit_request(request, spool)
+    except ClientError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(73) from exc
+    typer.echo(json.dumps({"id": request_id, "path": str(path), "request": request.as_dict()}))
+    if wait <= 0:
+        return
+    try:
+        result = wait_for_result(request_id, spool, timeout=wait)
+    except ResultNotFoundError as exc:
+        typer.echo(
+            f"no result yet for {request_id}; poll `hardshell ops result {request_id}`", err=True
+        )
+        raise typer.Exit(3) from exc
+    except ClientError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(73) from exc
+    typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
+    if result.get("outcome") != "ok":
+        raise typer.Exit(1)
+
+
+@ops_app.command(name="result")
+def ops_result_command(
+    request_id: Annotated[str, typer.Argument(help="Id printed by `hardshell ops request`")],
+    spool: Annotated[Path, typer.Option("--spool", help="Spool directory")] = _OPS_SPOOL,
+    wait: Annotated[float, typer.Option("--wait", min=0, help="Seconds to wait")] = 0.0,
+) -> None:
+    """Read a result. Exit 0 = ok, 1 = any other outcome, 3 = not available yet."""
+    from hardshell.opsq.client import ClientError, ResultNotFoundError, wait_for_result
+
+    try:
+        result = wait_for_result(request_id, spool, timeout=wait)
+    except ResultNotFoundError as exc:
+        typer.echo(f"no result yet for {request_id}", err=True)
+        raise typer.Exit(3) from exc
+    except ClientError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(73) from exc
+    typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
+    if result.get("outcome") != "ok":
+        raise typer.Exit(1)
+
+
+def _load_opsd(config: Path):
+    from hardshell.opsq.runner import OpsDaemon, OpsdRefused, load_opsd_config
+
+    try:
+        return OpsDaemon(load_opsd_config(config))
+    except OpsdRefused as exc:
+        typer.echo(f"opsd refused to start: {exc}", err=True)
+        raise typer.Exit(78) from exc
+
+
+@opsd_app.command(name="run-once")
+def opsd_run_once_command(
+    config: Annotated[
+        Path, typer.Option("--config", "-c", help="Root-owned opsd config JSON")
+    ] = _OPSD_CONFIG,
+) -> None:
+    """Drain the request queue once (what hardshell-opsd.service runs).
+
+    Exit 0 when done or halted by a stop file (a failed request is reported in its
+    result, not here), 7 when the audit log could not be written, 78 on a bad
+    config or spool layout.
+    """
+    summary = _load_opsd(config).run_once()
+    typer.echo(json.dumps(summary.as_dict(), ensure_ascii=False))
+    raise typer.Exit(summary.exit_code)
+
+
+@opsd_app.command(name="status")
+def opsd_status_command(
+    config: Annotated[
+        Path, typer.Option("--config", "-c", help="Root-owned opsd config JSON")
+    ] = _OPSD_CONFIG,
+) -> None:
+    """Read-only snapshot: queues, kill switch, rate window, counters, last record."""
+    from hardshell.opsq.runner import OpsdRefused, load_opsd_config, opsd_status
+
+    try:
+        cfg = load_opsd_config(config)
+    except OpsdRefused as exc:
+        typer.echo(f"opsd config unusable: {exc}", err=True)
+        raise typer.Exit(78) from exc
+    typer.echo(json.dumps(opsd_status(cfg), indent=2, ensure_ascii=False))
+
+
+@opsd_app.command(name="audit-verify")
+def opsd_audit_verify_command(
+    log: Annotated[Path, typer.Option("--log", help="Audit log to verify")] = Path(
+        "/var/log/hardshell-opsd/opsd.jsonl"
+    ),
+) -> None:
+    """Verify the audit log's hash chain (exit 1 at the first break)."""
+    from hardshell.executor.daemon import verify_audit_chain
+
+    try:
+        count = verify_audit_chain(log)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"audit chain NOT valid: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(f"audit chain valid: {count} records")
+
+
+@opsd_app.command(name="hardening-receipt")
+def opsd_hardening_receipt_command(
+    config: Annotated[
+        Path, typer.Option("--config", "-c", help="Root-owned opsd config JSON")
+    ] = _OPSD_CONFIG,
+    receipt: Annotated[Path, typer.Option("--receipt", help="Where to write the JSON receipt")] = (
+        Path("/var/lib/hardshell-opsd/hardening-receipt.json")
+    ),
+    unit: Annotated[str, typer.Option("--unit")] = "hardshell-opsd.service",
+    path_unit: Annotated[str, typer.Option("--path-unit")] = "hardshell-opsd.path",
+    timer_unit: Annotated[str, typer.Option("--timer-unit")] = "hardshell-opsd.timer",
+    threshold: Annotated[
+        float, typer.Option("--threshold", help="Max systemd-analyze exposure score")
+    ] = 2.0,
+    enabled: Annotated[
+        bool,
+        typer.Option(
+            "--enabled/--disabled",
+            help="The queue was enabled (--enable-queue): verify it live (default: verify inert)",
+        ),
+    ] = False,
+) -> None:
+    """Run read-only post-install checks and write a JSON receipt (exit 6 on fail)."""
+    from hardshell.executor.hardening import write_receipt
+    from hardshell.opsq.hardening import build_receipt
+
+    result = build_receipt(
+        config_path=config,
+        unit=unit,
+        path_unit=path_unit,
+        timer_unit=timer_unit,
+        threshold=threshold,
+        enabled=enabled,
     )
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
     try:

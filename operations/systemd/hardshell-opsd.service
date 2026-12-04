@@ -1,0 +1,91 @@
+# Ops request runner: validates requests dropped by orca-control into the spool and
+# runs the matching FIXED Tier-1 command as root. NOT installed enabled; see
+# operations/install-hardshell-opsd.sh and docs/ops/ops-request-queue.md. Triggered
+# by hardshell-opsd.path (spool changed) and hardshell-opsd.timer (backstop); it has
+# no [Install] section of its own.
+#
+# This is a ROOT unit by design (the wrapper it runs must restart units and recreate
+# containers), so it is sandboxed to the smallest set of rights those verbs need:
+# bounded capabilities, read-only system, only the HardShell tree writable, network
+# limited to loopback (Pushgateway). What it may run is fixed in code
+# (hardshell.opsq.verbs), never in this file, the config or a request.
+# Stop Switch: /etc/aoifuture/hardshell-ops.STOP or /etc/hardshell-opsd/STOP.
+[Unit]
+Description=Hardshell ops request runner (pre-approved Tier-1 verbs only)
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/ops-request-queue.md
+ConditionPathExists=/etc/hardshell-opsd/opsd.json
+ConditionPathIsDirectory=/var/spool/hardshell-ops/requests
+# No start limit on the service itself: a flood must trip hardshell-opsd.path first
+# (TriggerLimit, 6 starts per 60 s) and degrade to the 5-minute timer. A service-side
+# limit would leave the unit in "start-limit-hit" and block the timer too (docs 4.4).
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+# Root-owned venv shared with the executor and the broker. Never /home/shugo.
+ExecStart=/opt/hardshell-executor/venv/bin/hardshell opsd run-once --config /etc/hardshell-opsd/opsd.json
+# 78 = bad config or spool layout; 7 = audit log unwritable (nothing was run).
+# A request that fails is reported in its result file, not as a unit failure.
+# The runner stops claiming at run_budget_seconds (default 2400 s, config) minus the
+# longest verb timeout (900 s) and a 60 s margin, so a run ends well before this.
+TimeoutStartSec=45min
+UMask=0077
+
+# --- filesystem: spool, state, log and the HardShell tree are the only writable paths ---
+ProtectSystem=strict
+ReadWritePaths=/var/spool/hardshell-ops /var/lib/hardshell-opsd /var/log/hardshell-opsd
+# apply-monitoring.sh installs the collector copy and its unit files.
+ReadWritePaths=-/usr/local/libexec/hardshell -/etc/systemd/system
+# Home is an empty tmpfs; only the HardShell tree and the compose services are bound in.
+ProtectHome=tmpfs
+BindPaths=-/home/shugo/hardshell -/home/shugo/services
+ReadWritePaths=-/home/shugo/hardshell -/home/shugo/services
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# --- privilege: root, but only the capabilities the wrapper needs ---
+NoNewPrivileges=yes
+# DAC_* to read the tree, SETUID/SETGID for the wrapper to act as the tree owner,
+# KILL so the timeout can SIGKILL a process group whose children switched uid (without
+# it killpg fails with EPERM; the runner then reports timeout_kill_failed).
+# No CHOWN, SYS_ADMIN, NET_ADMIN, SYS_PTRACE, SYS_MODULE, ...
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL
+# Root keeps these as effective capabilities; nothing is granted to non-root children.
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+
+# --- kernel / IPC ---
+PrivateIPC=yes
+RemoveIPC=yes
+KeyringMode=private
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @module @clock
+SystemCallErrorNumber=EPERM
+
+# --- network: AF_UNIX (systemd, docker.sock) and 127.0.0.1 (Pushgateway) only ---
+# If a verb ever needs outbound network (e.g. the wrapper's `git fetch`), widening this
+# is an owner (Tier 2) decision; --verify will then report the new exposure score.
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1
+
+# --- resources ---
+CPUQuota=50%
+MemoryMax=512M
+TasksMax=128
+LimitNOFILE=1024
