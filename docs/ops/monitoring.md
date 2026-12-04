@@ -46,6 +46,7 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 | orca-server.service | `orca_server_pids_{current,max}`, `orca_server_pids_events_max_total`, `orca_server_memory_{current,anon,max}_bytes`, `orca_server_memory_events_{max,oom_kill}_total`, `host_health_orca_server_cgroup_readable` | `host-health-push.sh`（`/sys/fs/cgroup/system.slice/orca-server.service`） |
 | ホスト | `host_rootfs_used_ratio`, `host_memory_available_ratio`, `host_load1` | `host-health-push.sh`（`df`, `/proc`） |
 | systemd unit | `systemd_unit_active{unit}`（`hardshell-watch.timer`, `secfeed-monitor.timer`, `orca-server.service`, `docker.service`） | `host-health-push.sh`（`systemctl is-active`。timer は待機中も `active`） |
+| 公開 listener | `host_public_listener{port,proto,addr_scope,process}`（loopback・Tailscale・プライベート以外で listen する TCP ソケットごとに 1）, `host_health_listeners_readable` | `host-health-push.sh`（`ss -ltnHp`、非 root、最大 200 件） |
 | コンテナの healthcheck | `host_container_health{name,status}`（稼働中コンテナごとに 1。`status` は `healthy` / `unhealthy` / `starting` / `none`＝healthcheck なし）, `host_health_docker_readable` | `host-health-push.sh`（`docker ps -q` と `docker inspect --format` の read-only 呼び出しのみ。各 10 秒の timeout、最大 200 コンテナ） |
 | 収集器自身 | `push_time_seconds{job="host_health"}` | Pushgateway が付与 |
 | コンテナ（制限付き） | `container_memory_working_set_bytes`, `container_spec_memory_limit_bytes`, `container_cpu_usage_seconds_total` | cadvisor |
