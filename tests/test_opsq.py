@@ -7,13 +7,16 @@ subprocess wrapper replaces ``subprocess.Popen``.
 
 from __future__ import annotations
 
+import fcntl
 import itertools
 import json
+import logging
 import os
 import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -76,15 +79,27 @@ class Clock:
 class FakeExec:
     """Stands in for the root command executor. Records every call."""
 
-    def __init__(self, exit_code: int | None = 0, output: str = "done", timed_out: bool = False):
+    def __init__(
+        self,
+        exit_code: int | None = 0,
+        output: str = "done",
+        timed_out: bool = False,
+        kill_failed: bool = False,
+    ):
         self.exit_code = exit_code
         self.output = output
         self.timed_out = timed_out
+        self.kill_failed = kill_failed
+        self.on_call = None  # hook: lets a test move a fake clock while a command "runs"
         self.calls: list[tuple[list[str], float]] = []
 
     def __call__(self, argv, timeout):
         self.calls.append((list(argv), timeout))
-        return runner.ExecResult(self.exit_code, self.timed_out, self.output, 0.01)
+        if self.on_call is not None:
+            self.on_call()
+        return runner.ExecResult(
+            self.exit_code, self.timed_out, self.output, 0.01, self.kill_failed
+        )
 
 
 class Pushes(list):
@@ -151,6 +166,8 @@ class Setup:
             "owner_uids": frozenset({UID}),
             "script_owner_uids": frozenset({UID}),
             "trusted_uids": frozenset({UID}),
+            # /tmp (the test tree's parent) is world-writable; the real default is "/".
+            "script_ceiling": root,
         }
 
     def daemon(self, **overrides) -> OpsDaemon:
@@ -461,7 +478,7 @@ def test_result_output_is_redacted_and_bounded(ops):
     request_id = ops.request("sync-hardshell", ())
     ops.daemon().run_once()
     tail = ops.result(request_id)["output_tail"]
-    assert len(tail) <= 2000
+    assert len(tail) <= 500  # sync-hardshell keeps the short tail; the log has the rest
     assert "hunter2" not in tail and "s3cret" not in tail and "ghp_" not in tail
     assert "abcdefghijklmnop1234" not in tail and "\x07" not in tail
     text = redact_output(ops.exec.output + "\n" + "z" * 10, limit=10_000)
@@ -621,8 +638,8 @@ def test_a_file_swapped_after_the_claim_cannot_change_what_runs(ops):
     original_inspect = daemon.inspect
     held = {}
 
-    def inspect_then_tamper(path, original):
-        verdict = original_inspect(path, original)
+    def inspect_then_tamper(path, original, **kwargs):
+        verdict = original_inspect(path, original, **kwargs)
         # The requester kept a descriptor open; it rewrites the file after the read.
         held["fd"] = os.open(path, os.O_WRONLY | os.O_TRUNC)
         os.write(held["fd"], json.dumps(good_body(verb="sync-hardshell", args=[])).encode())
@@ -1017,6 +1034,9 @@ class FakePopen:
         self.killed = False
         type(self).instances.append(self)
 
+    def kill(self):
+        pass  # a refused kill leaves the child alive
+
     def wait(self, timeout=None):
         if type(self).hang and not self.killed:
             raise subprocess.TimeoutExpired(self.argv, timeout)
@@ -1126,6 +1146,7 @@ def _receipt(ops: Setup, *, enabled=False, systemd=None, identity=None, **config
         now=datetime(2026, 12, 4, tzinfo=UTC),
         enabled=enabled,
         root_uid=UID,
+        script_ceiling=ops.root,
     )
 
 
@@ -1185,6 +1206,7 @@ def test_receipt_flags_exposure_group_log_and_spool_problems(ops):
         identity=_identity(["orca-control"]),
         trusted_uids=(UID,),
         root_uid=UID,
+        script_ceiling=ops.root,
     )
     assert _statuses(receipt)["spool_layout"] == "fail"
 
@@ -1199,6 +1221,11 @@ def test_receipt_flags_stop_paths_and_untrusted_executables(ops):
     result = check_stop_paths(cfg2, "hardshell-opsd.service", hidden)
     assert result.ok is False and "hidden from the service" in result.detail
     Path(ops.config.wrapper_path).chmod(0o777)
+    assert _statuses(_receipt(ops))["executables"] == "fail"
+    Path(ops.config.wrapper_path).chmod(0o755)
+    assert _statuses(_receipt(ops))["executables"] == "pass"
+    # A writable parent of apply-monitoring.sh is as bad as a writable script.
+    (ops.root / "bin").chmod(0o775)
     assert _statuses(_receipt(ops))["executables"] == "fail"
 
 
@@ -1222,16 +1249,18 @@ def test_the_service_unit_is_a_bounded_root_oneshot():
         "SYS_MODULE",
         "SYS_PTRACE",
         "CHOWN",
-        "KILL",
         "NET_RAW",
     ):
         assert forbidden not in caps
+    assert "CAP_KILL" in caps  # killpg on timeout must work for children that changed uid
+    assert "StartLimitIntervalSec=0" in text  # a flood must not wedge the unit
 
 
 def test_path_and_timer_units_trigger_the_service_and_are_not_self_enabling():
     path = PATH_UNIT.read_text()
     assert "PathChanged=/var/spool/hardshell-ops/requests" in path
-    assert "Unit=hardshell-opsd.service" in path and "TriggerLimitBurst=" in path
+    assert "Unit=hardshell-opsd.service" in path and "TriggerLimitBurst=6" in path
+    assert "TriggerLimitIntervalSec=60s" in path
     timer = TIMER.read_text()
     assert "OnBootSec=" in timer and "Unit=hardshell-opsd.service" in timer
 
@@ -1289,3 +1318,245 @@ def test_installer_verify_prints_the_checks_and_the_right_receipt_flag():
     assert "--enabled" in live.stdout and "enabled and active" in live.stdout
     assert _install("--verify", "--threshold", "nope").returncode == 64
     assert _install("--bogus").returncode == 64
+
+
+# ------------------------------------------------- review fixes (PR #82 findings)
+def _audit_records(ops: Setup) -> list[dict]:
+    lines = ops.config.log_path.read_text().splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def test_age_comes_from_the_real_ctime_before_the_claim_rename(ops):
+    # Real file ctime and the real clock: no fake offset. The claim rename bumps ctime,
+    # so measuring after it would always give an age of about zero.
+    ops.config = ops.config.model_copy(update={"max_request_age_seconds": 1})
+    fresh = ops.request()
+    ops.daemon().run_once()
+    assert ops.result(fresh)["outcome"] == "ok"
+    stale = ops.request()
+    time.sleep(1.6)
+    ops.daemon().run_once()
+    assert len(ops.exec.calls) == 1
+    assert ops.result(stale)["reason"] == "expired" and ops.where(stale) == "rejected"
+
+
+def test_a_file_replaced_between_stat_and_claim_is_quarantined(ops):
+    request_id = ops.request()
+    daemon = ops.daemon()
+    real_lstat = os.lstat
+    other = ops.root / "other.json"
+    other.write_text("{}")
+
+    def lstat(path, *args, **kwargs):
+        # The first stat of the request (before the rename) sees a different inode.
+        if str(path).endswith(f"{request_id}.json") and "requests" in str(path):
+            return real_lstat(other)
+        return real_lstat(path, *args, **kwargs)
+
+    runner.os.lstat = lstat
+    try:
+        daemon.run_once()
+    finally:
+        runner.os.lstat = real_lstat
+    assert ops.exec.calls == []
+    assert ops.result(request_id)["reason"] == "replaced_during_claim"
+
+
+def test_apply_monitoring_refuses_a_script_below_a_writable_parent(ops):
+    tree = ops.root / "tree"
+    tree.mkdir()
+    tree.chmod(0o755)
+    script = tree / "apply-monitoring.sh"
+    shutil.move(ops.config.monitoring_script, script)
+    ops.config = make_config(ops.root, monitoring_script=str(script))
+    ops.request("apply-monitoring", ())
+    ops.daemon().run_once()
+    assert len(ops.exec.calls) == 1  # a clean chain runs
+    tree.chmod(0o775)  # group-writable parent: whoever has the group can swap the script
+    refused = ops.request("apply-monitoring", ())
+    ops.daemon().run_once()
+    assert len(ops.exec.calls) == 1
+    assert ops.result(refused)["reason"] == "script_path_untrusted"
+    assert any(r["event"] == "opsd.script_untrusted" for r in _audit_records(ops))
+    tree.chmod(0o755)
+    ops.root.chmod(0o777)  # the whole chain up to the ceiling is checked, not just the parent
+    try:
+        again = ops.request("apply-monitoring", ())
+        ops.daemon().run_once()
+    finally:
+        ops.root.chmod(0o755)
+    assert ops.result(again)["reason"] == "script_path_untrusted"
+    assert len(ops.exec.calls) == 1
+
+
+def test_script_chain_check_walks_to_root_and_checks_owners(ops):
+    script = ops.config.monitoring_script
+    assert runner.unsafe_script_chain(script, {UID}, ceiling=ops.root) is None
+    assert "not trusted" in runner.unsafe_script_chain(script, {UID + 1}, ceiling=ops.root)
+    # Default ceiling is "/": the sticky, world-writable temp dir above the tree is refused.
+    if os.stat(tempfile.gettempdir()).st_mode & 0o002:
+        assert "writable" in (runner.unsafe_script_chain(script, {UID, 0}) or "")
+
+
+def test_a_junk_flood_is_bounded_per_run_and_oversize_files_are_deleted(ops):
+    ops.config = make_config(ops.root, max_files_per_run=5)
+    for _ in range(30):
+        ops.put(new_name(), b"{" + b" " * 8192 + b"}")
+    summary = ops.daemon().run_once()
+    assert summary.counts["rejected"] == 5 and summary.stopped_by == "claim_budget"
+    assert summary.pending == 25 and ops.exec.calls == []
+    # Oversize files are deleted, not kept; size and name are in the audit log only.
+    assert os.listdir(ops.config.dir("rejected")) == []
+    assert os.listdir(ops.config.dir("work")) == []
+    records = [r for r in _audit_records(ops) if r["event"] == "opsd.rejected"]
+    assert len(records) == 5 and all(r["size"] == 8194 and r["file"] for r in records)
+    assert "hardshell_opsd_requests_pending 25" in ops.pushes[-1][0]
+
+
+def test_every_claim_counts_against_the_budget_even_when_it_vanishes(ops):
+    ops.config = make_config(ops.root, max_files_per_run=3)
+    ids = [ops.request() for _ in range(6)]
+    daemon = ops.daemon()
+    real_claim = daemon._claim
+    seen = []
+
+    def claim(name, summary):
+        seen.append(name)
+        return None  # every file "taken back" by its requester
+
+    daemon._claim = claim
+    summary = daemon.run_once()
+    assert len(seen) == 3 and summary.pending == 6
+    assert real_claim and all(ops.where(i) == "requests" for i in ids)
+
+
+def test_retained_rejected_quarantine_and_results_are_capped(ops):
+    ops.config = make_config(
+        ops.root, max_files_per_run=50, max_retained_per_dir=10, rate_limit_per_hour=60
+    )
+    for _ in range(25):
+        ops.put(new_name(), b"{nope")
+    for _ in range(15):
+        os.mkfifo(ops.config.dir("requests") / new_name())
+    ops.daemon().run_once()
+    assert len(os.listdir(ops.config.dir("rejected"))) == 10
+    assert len(os.listdir(ops.config.dir("quarantine"))) == 10
+    assert len(os.listdir(ops.config.dir("results"))) == 10
+    pruned = [r for r in _audit_records(ops) if r["event"] == "opsd.pruned"]
+    assert {r["directory"] for r in pruned} >= {"rejected", "quarantine", "results"}
+
+
+def test_run_stops_claiming_when_the_longest_verb_no_longer_fits(ops):
+    clock = {"t": 0.0}
+    ops.exec.on_call = lambda: clock.__setitem__("t", clock["t"] + 1000.0)
+    ids = [ops.request() for _ in range(3)]
+    summary = ops.daemon(monotonic=lambda: clock["t"]).run_once()
+    # budget 2400 s; each claim needs 900 s (longest verb) + 60 s margin left: 2 fit.
+    assert len(ops.exec.calls) == 2
+    assert summary.stopped_by == "time_budget" and summary.pending == 1
+    assert sorted(ops.where(i) for i in ids) == ["done", "done", "requests"]
+    assert summary.exit_code == 0
+    ops.exec.on_call = None
+    ops.daemon().run_once()
+    assert len(ops.exec.calls) == 3
+
+
+def test_run_budget_stays_below_the_unit_timeout():
+    unit = SERVICE.read_text()
+    assert "TimeoutStartSec=45min" in unit
+    limit = OpsdConfig.model_fields["run_budget_seconds"]
+    ceiling = next(m.le for m in limit.metadata if hasattr(m, "le"))
+    longest = max(spec.timeout_seconds for spec in verbs.VERBS.values())
+    assert ceiling + runner.TIME_MARGIN_SECONDS <= 45 * 60
+    assert OpsdConfig().run_budget_seconds >= longest + runner.TIME_MARGIN_SECONDS
+
+
+def test_a_second_run_exits_cleanly_while_one_holds_the_lock(ops, caplog):
+    request_id = ops.request()
+    holder = os.open(ops.config.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        with caplog.at_level(logging.INFO, logger="hardshell.opsd"):
+            summary = ops.daemon().run_once()
+    finally:
+        os.close(holder)
+    assert summary.stopped_by == "lock_held" and summary.exit_code == 0
+    assert ops.exec.calls == [] and ops.where(request_id) == "requests"
+    assert ops.pushes == []  # the holder owns the counters; this run touches no state
+    assert "holds" in caplog.text
+    ops.daemon().run_once()
+    assert ops.result(request_id)["outcome"] == "ok"
+
+
+def test_the_lock_is_released_after_every_run(ops):
+    ops.daemon().run_once()
+    probe = os.open(ops.config.lock_path, os.O_RDWR)
+    try:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(probe)
+
+
+def test_a_refused_kill_is_logged_and_marked_not_swallowed(monkeypatch, caplog):
+    FakePopen.instances, FakePopen.output, FakePopen.hang = [], b"partial", True
+
+    def killpg(pgid, sig):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(os, "killpg", killpg)
+    with caplog.at_level(logging.ERROR, logger="hardshell.opsd"):
+        result = runner.SubprocessExecutor()(["/usr/local/sbin/hardshell-ops", "x"], 1)
+    assert result.timed_out and result.kill_failed
+    assert "killpg" in caplog.text and "Operation not permitted" in caplog.text
+
+
+def test_timeout_kill_failed_is_reported_in_the_result(ops):
+    ops.exec = FakeExec(exit_code=None, timed_out=True, kill_failed=True)
+    request_id = ops.request("sync-hardshell", ())
+    ops.daemon().run_once()
+    result = ops.result(request_id)
+    assert result["outcome"] == "timeout" and result["reason"] == "timeout_kill_failed"
+
+
+def test_a_request_id_stays_unusable_after_its_result_is_gone(ops):
+    ops.exec.exit_code = 1
+    request_id = ops.request()
+    ops.daemon().run_once()
+    (ops.config.dir("results") / f"{request_id}.json").unlink()  # pruned or lost
+    ops.put(f"{request_id}.json", good_body(verb="sync-hardshell", args=[]))
+    ops.daemon().run_once()
+    assert len(ops.exec.calls) == 1
+    assert ops.result(request_id)["reason"] == "duplicate_id"
+    ops.config.seen_path.write_text("{corrupt")
+    other = ops.request()
+    ops.daemon().run_once()
+    assert ops.result(other)["reason"] == "seen_state_unavailable"
+    assert len(ops.exec.calls) == 1
+
+
+def test_the_requester_gets_a_short_tail_and_a_log_reference(ops):
+    ops.exec.output = "noise " * 1000
+    for verb, args, limit in (("apply-monitoring", (), 500), ("sync-hardshell", (), 500)):
+        request_id = ops.request(verb, args)
+        ops.daemon().run_once()
+        result = ops.result(request_id)
+        assert len(result["output_tail"]) <= limit and result["exit_code"] == 0
+        assert result["log_ref"] == f"opsd.jsonl#id={request_id}"
+    other = ops.request("timer-restart", ("hardshell-watch.timer",))
+    ops.daemon().run_once()
+    assert 500 < len(ops.result(other)["output_tail"]) <= 2000
+    logged = [r for r in _audit_records(ops) if r["event"] == "opsd.result"]
+    assert logged and all(len(r["output_tail"]) <= 2000 for r in logged)
+
+
+def test_installer_checks_the_venv_and_prints_the_extra_rollback_steps():
+    text = INSTALL.read_text()
+    assert "check_venv" in text and "-perm /022" in text
+    assert 'systemctl is-enabled --quiet "$TIMER_NAME"' in text
+    plain = _install()
+    rollback = plain.stdout.split("Rollback:")[1]
+    assert "systemctl stop hardshell-opsd.service" in rollback
+    assert "systemctl reset-failed 'hardshell-opsd.*'" in rollback
+    verify = _install("--verify")
+    assert "parents are root-owned" in verify.stdout and "up to /" in verify.stdout

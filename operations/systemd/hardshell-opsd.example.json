@@ -12,6 +12,8 @@
   "script_owner_users": ["shugo"],
   "max_file_bytes": 4096,
   "max_files_per_run": 10,
+  "run_budget_seconds": 2400,
+  "max_retained_per_dir": 1000,
   "max_request_age_seconds": 3600,
   "rate_limit_per_hour": 10,
   "wrapper_path": "/usr/local/sbin/hardshell-ops",

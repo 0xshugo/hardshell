@@ -75,6 +75,9 @@ class VerbSpec:
     fixed: tuple[str, ...]
     args: tuple[ArgSpec, ...] = ()
     timeout_seconds: int = 120
+    # Characters of redacted output the requester may read back in the result file.
+    # Verbs that print tree or deployment detail keep less; the audit log keeps more.
+    tail_chars: int = 2000
 
 
 VERBS: dict[str, VerbSpec] = {
@@ -86,6 +89,7 @@ VERBS: dict[str, VerbSpec] = {
             "wrapper",
             ("sync-hardshell",),
             timeout_seconds=180,
+            tail_chars=500,
         ),
         VerbSpec(
             "reload-alerts",
@@ -108,6 +112,7 @@ VERBS: dict[str, VerbSpec] = {
             "script",
             ("--apply", "--merge"),
             timeout_seconds=600,
+            tail_chars=500,
         ),
         VerbSpec(
             "timer-start",
@@ -301,6 +306,8 @@ def self_check() -> list[str]:
             problems.append(f"{name}: key does not match spec name")
         if spec.timeout_seconds <= 0 or spec.timeout_seconds > 3600:
             problems.append(f"{name}: timeout out of range")
+        if not 0 < spec.tail_chars <= 2000:
+            problems.append(f"{name}: tail_chars out of range")
         words = list(spec.fixed)
         for arg in spec.args:
             if not arg.choices:

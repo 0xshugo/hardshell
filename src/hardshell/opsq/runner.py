@@ -23,10 +23,14 @@ The runner never takes a command, a path or a verb from a file or from its confi
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
+import heapq
 import json
+import logging
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -77,6 +81,17 @@ DEFAULT_STOP_FILES = (
 REQUESTER_USER = "orca-control"
 REQUESTER_GROUP = "hardshell-ops-req"
 RATE_WINDOW_SECONDS = 3600.0
+# The unit's TimeoutStartSec is 45 min; a run must stop starting work well before that.
+TIME_MARGIN_SECONDS = 60.0
+MAX_VERB_TIMEOUT = max(spec.timeout_seconds for spec in VERBS.values())
+# Request ids stay refused for the retention window even if their result file is gone.
+SEEN_RETENTION_SECONDS = 90 * 86_400.0
+SEEN_MAX_ENTRIES = 5000
+LOCK_NAME = "run.lock"
+TOO_LARGE = "too_large"
+KILL_FAILED = "timeout_kill_failed"
+
+log = logging.getLogger("hardshell.opsd")
 
 OK = "ok"
 FAILED = "failed"
@@ -104,6 +119,7 @@ _TARGET_DIR = {
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 _OUTPUT_TAIL_CHARS = 2000
+_QUIET_TAIL_CHARS = 500  # verbs whose output may carry tree or credential detail
 _PIPE_KEEP_BYTES = 8192
 _SECRET_KV = re.compile(
     r"(?i)\b([A-Za-z0-9_.-]*(?:secret|token|passw(?:or)?d|api[_-]?key|private[_-]?key|"
@@ -139,7 +155,12 @@ class OpsdConfig(BaseModel):
     # Accounts besides root that may own apply-monitoring.sh (the production tree owner).
     script_owner_users: tuple[str, ...] = ("shugo",)
     max_file_bytes: int = Field(default=MAX_REQUEST_BYTES, ge=512, le=MAX_REQUEST_BYTES)
+    # Budget for every claim attempt in one run (rejected and quarantined files count too).
     max_files_per_run: int = Field(default=10, ge=1, le=50)
+    # No new claim starts unless the longest verb still fits; below TimeoutStartSec (45 min).
+    run_budget_seconds: int = Field(default=2400, ge=1000, le=2640)
+    # Newest files kept in done/rejected/quarantine/results; older ones are deleted.
+    max_retained_per_dir: int = Field(default=1000, ge=10, le=100_000)
     # A request older than this is refused instead of run (stale intent, e.g. after STOP).
     max_request_age_seconds: int = Field(default=3600, ge=60, le=86_400)
     rate_limit_per_hour: int = Field(default=10, ge=1, le=60)
@@ -210,6 +231,14 @@ class OpsdConfig(BaseModel):
     @property
     def rate_path(self) -> Path:
         return self.state_dir / "rate.json"
+
+    @property
+    def seen_path(self) -> Path:
+        return self.state_dir / "seen-ids.json"
+
+    @property
+    def lock_path(self) -> Path:
+        return self.state_dir / LOCK_NAME
 
 
 def load_opsd_config(
@@ -283,6 +312,39 @@ def check_spool_layout(config: OpsdConfig, *, euid: int | None = None) -> None:
         raise OpsdRefused(f"state directory must be private (0700): {config.state_dir}")
 
 
+def unsafe_script_chain(
+    path: str, owners: Iterable[int], *, ceiling: Path = Path("/")
+) -> str | None:
+    """Why ``path`` or one of its parent directories cannot be trusted, else ``None``.
+
+    The script runs as root out of the shugo-owned tree, so every directory from the
+    script up to ``ceiling`` (``/``) must be owned by root or an allowed account and
+    must not be group- or world-writable: anyone who can write a parent can swap the
+    script. Symlinks anywhere on the way are refused by the realpath comparison.
+    """
+    allowed = frozenset(owners)
+    try:
+        if os.path.realpath(path) != path:
+            return f"{path} is or passes through a symlink"
+    except OSError as exc:
+        return f"{path} cannot be resolved ({type(exc).__name__})"
+    current = Path(path).parent
+    while True:
+        try:
+            info = os.lstat(current)
+        except OSError as exc:
+            return f"{current} cannot be inspected ({type(exc).__name__})"
+        if not stat.S_ISDIR(info.st_mode):
+            return f"{current} is not a directory"
+        if info.st_uid not in allowed:
+            return f"{current} is owned by uid {info.st_uid}, which is not trusted"
+        if info.st_mode & 0o022:
+            return f"{current} is group- or world-writable ({stat.S_IMODE(info.st_mode):04o})"
+        if current == ceiling or current == current.parent:
+            return None
+        current = current.parent
+
+
 # ------------------------------------------------------------------ execution
 @dataclass
 class ExecResult:
@@ -290,6 +352,8 @@ class ExecResult:
     timed_out: bool
     output: str
     duration_seconds: float
+    # The timeout fired but SIGKILL to the process group was refused (e.g. EPERM).
+    kill_failed: bool = False
 
 
 Executor = Callable[[Sequence[str], float], ExecResult]
@@ -339,13 +403,12 @@ class SubprocessExecutor:
         reader = threading.Thread(target=pump, daemon=True)
         reader.start()
         timed_out = False
+        kill_failed = False
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            with contextlib.suppress(OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+            kill_failed = not self._kill(proc)
         # A daemonised grandchild may keep the pipe open; do not wait for it.
         reader.join(timeout=5)
         with contextlib.suppress(OSError):
@@ -355,7 +418,31 @@ class SubprocessExecutor:
             timed_out,
             bytes(tail).decode("utf-8", "replace"),
             time.monotonic() - started,
+            kill_failed,
         )
+
+    @staticmethod
+    def _kill(proc: subprocess.Popen[bytes]) -> bool:
+        """SIGKILL the whole group. Returns False (and logs) if it could not be done.
+
+        EPERM is possible for a child that changed uid when CAP_KILL is missing; it is
+        never swallowed: the caller marks the result ``timeout_kill_failed``.
+        """
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # already gone
+        except OSError as exc:
+            log.error("killpg(%s) failed after timeout: %s", proc.pid, exc)
+            with contextlib.suppress(OSError):
+                proc.kill()  # at least the direct child
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            return False
+        proc.wait()
+        return True
 
 
 def redact_output(text: str, limit: int = _OUTPUT_TAIL_CHARS) -> str:
@@ -433,6 +520,57 @@ class RateLimiter:
         return None
 
 
+class SeenIds:
+    """Request ids claimed within the retention window (``state_dir/seen-ids.json``).
+
+    ``results/<id>.json`` already refuses a reused id, but results are pruned and a
+    quarantined or failed request may leave none; this index keeps the name unusable
+    for the whole retention window. Fails closed like the rate limiter.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        retention: float = SEEN_RETENTION_SECONDS,
+        max_entries: int = SEEN_MAX_ENTRIES,
+    ) -> None:
+        self.path = path
+        self.retention = retention
+        self.max_entries = max_entries
+
+    def _load(self) -> dict[str, float] | None:
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or not all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for v in data.values()
+        ):
+            return None
+        return {str(k): float(v) for k, v in data.items()}
+
+    def check_and_add(self, request_id: str, now: float) -> bool | None:
+        """``True`` if seen before, ``False`` if new (now recorded), ``None`` if unusable."""
+        data = self._load()
+        if data is None:
+            return None
+        live = {k: t for k, t in data.items() if now - self.retention < t}
+        if request_id in live:
+            return True
+        live[request_id] = now
+        if len(live) > self.max_entries:
+            for key in heapq.nsmallest(len(live) - self.max_entries, live, key=live.__getitem__):
+                del live[key]
+        try:
+            _write_json_atomic(self.path, live)
+        except OSError:
+            return None
+        return False
+
+
 def _counter_key(verb: str, outcome: str) -> str:
     return f"{verb}|{outcome}"
 
@@ -508,6 +646,8 @@ class Verdict:
 class RunSummary:
     counts: dict[str, int] = field(default_factory=lambda: dict.fromkeys(OUTCOMES, 0))
     halted_by: str | None = None
+    # Why the run stopped claiming early: claim_budget, time_budget or lock_held.
+    stopped_by: str | None = None
     log_failed: bool = False
     pending: int = 0
     unclaimable: list[str] = field(default_factory=list)
@@ -522,6 +662,7 @@ class RunSummary:
         return {
             "counts": dict(self.counts),
             "halted_by": self.halted_by,
+            "stopped_by": self.stopped_by,
             "log_failed": self.log_failed,
             "requests_pending": self.pending,
             "unclaimable": len(self.unclaimable),
@@ -545,9 +686,13 @@ class OpsDaemon:
         trusted_uids: frozenset[int] = frozenset({0}),
         clock: Callable[[], datetime] | None = None,
         push: Callable[[str, str], bool] = push_opsd_metrics,
+        monotonic: Callable[[], float] = time.monotonic,
+        script_ceiling: Path = Path("/"),
     ) -> None:
         check_spool_layout(config)
         self.config = config
+        self.monotonic = monotonic
+        self.script_ceiling = script_ceiling
         self.clock = clock or (lambda: datetime.now(UTC))
         try:
             self.log = log or AuditLog(config.log_path, clock=self.clock)
@@ -568,6 +713,7 @@ class OpsDaemon:
         self.executor = executor or SubprocessExecutor()
         self.push = push
         self.limiter = RateLimiter(config.rate_path, config.rate_limit_per_hour)
+        self.seen = SeenIds(config.seen_path)
 
     # -- helpers
     def _record(self, event: str, **fields: Any) -> None:
@@ -581,15 +727,34 @@ class OpsDaemon:
         stamp = self.clock().astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
         return f"{stamp}_{uuid4().hex[:8]}_{safe}"
 
-    def _entries(self, directory: str) -> list[str]:
+    def _entries(self, directory: str, limit: int | None = None) -> list[str]:
+        """Sorted non-dot names; with ``limit`` only the first ones (bounded memory)."""
         try:
-            names = os.listdir(self.config.dir(directory))
+            with os.scandir(self.config.dir(directory)) as it:
+                names = (e.name for e in it if not e.name.startswith("."))
+                if limit is None:
+                    return sorted(names)
+                return heapq.nsmallest(limit, names)
         except OSError:
             return []
-        return sorted(n for n in names if not n.startswith("."))
 
     def pending(self) -> int:
-        return len(self._entries("requests"))
+        try:
+            with os.scandir(self.config.dir("requests")) as it:
+                return sum(1 for e in it if not e.name.startswith("."))
+        except OSError:
+            return 0
+
+    @staticmethod
+    def _remove(path: Path) -> None:
+        """Delete a file, or a directory tree, without following symlinks."""
+        try:
+            if stat.S_ISDIR(os.lstat(path).st_mode):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.unlink(path)
+        except OSError:
+            pass
 
     def _move(self, stored: str, outcome: str) -> str:
         target_dir = _TARGET_DIR[outcome]
@@ -625,13 +790,24 @@ class OpsDaemon:
         return True
 
     # -- inspection
-    def inspect(self, path: Path, original: str) -> Verdict:
-        """File-level checks, then the single content read. Never follows a symlink."""
+    def inspect(
+        self, path: Path, original: str, claimed_from: os.stat_result | None = None
+    ) -> Verdict:
+        """File-level checks, then the single content read. Never follows a symlink.
+
+        ``claimed_from`` is the ``lstat`` taken in ``requests/`` *before* the claim
+        rename. The rename itself bumps ctime, so the age must come from that earlier stat.
+        """
         try:
             info = os.lstat(path)
         except OSError:
             return Verdict(QUARANTINED, "vanished")
         meta: dict[str, Any] = {"owner_uid": info.st_uid, "size": info.st_size}
+        if claimed_from is not None and (claimed_from.st_dev, claimed_from.st_ino) != (
+            info.st_dev,
+            info.st_ino,
+        ):
+            return Verdict(QUARANTINED, "replaced_during_claim", meta=meta)
         if stat.S_ISLNK(info.st_mode):
             return Verdict(QUARANTINED, "symlink", meta=meta)
         if not stat.S_ISREG(info.st_mode):
@@ -643,9 +819,10 @@ class OpsDaemon:
         if info.st_uid not in self.owner_uids:
             return Verdict(QUARANTINED, "owner_not_allowed", meta=meta)
         if info.st_size > self.config.max_file_bytes:
-            return Verdict(REJECTED, "too_large", meta=meta)
+            return Verdict(REJECTED, TOO_LARGE, meta=meta)
         # ctime cannot be set by the owner (utimes only moves mtime), so it bounds the age.
-        meta["age_seconds"] = max(0.0, self.clock().timestamp() - info.st_ctime)
+        born = (claimed_from or info).st_ctime
+        meta["age_seconds"] = max(0.0, self.clock().timestamp() - born)
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
         try:
             fd = os.open(path, flags)
@@ -660,7 +837,7 @@ class OpsDaemon:
         finally:
             os.close(fd)
         if len(data) > self.config.max_file_bytes:
-            return Verdict(REJECTED, "too_large", meta=meta)
+            return Verdict(REJECTED, TOO_LARGE, meta=meta)
         meta["sha256"] = hashlib.sha256(data).hexdigest()
         return Verdict("parse", "ok", data=data, meta=meta)
 
@@ -686,22 +863,29 @@ class OpsDaemon:
         argv = build_argv(request, paths)
         if spec.kind == "script":
             trusted = self._trusted_executable(argv[0], self.script_uids, strict=True)
+            problem = unsafe_script_chain(argv[0], self.script_uids, ceiling=self.script_ceiling)
+            if trusted and problem is not None:
+                log.error("refusing to run %s: %s", argv[0], problem)
+                self._record("opsd.script_untrusted", script=argv[0], problem=problem)
+                return FAILED, "script_path_untrusted", None
         else:
             trusted = self._trusted_executable(argv[0], self.trusted_uids, strict=False)
         if not trusted:
             return FAILED, "executable_untrusted", None
         result = self.executor(argv, float(spec.timeout_seconds))
         if result.timed_out:
-            return TIMEOUT, "timeout", result
+            return TIMEOUT, (KILL_FAILED if result.kill_failed else "timeout"), result
         if result.exit_code == 0:
             return OK, "ok", result
         return FAILED, f"exit_{result.exit_code}", result
 
     # -- one request
-    def _claim(self, name: str, summary: RunSummary) -> str | None:
+    def _claim(self, name: str, summary: RunSummary) -> tuple[str, os.stat_result] | None:
         stored = self._stored_name(name)
+        source = self.config.dir("requests") / name
         try:
-            os.rename(self.config.dir("requests") / name, self.config.dir("work") / stored)
+            before = os.lstat(source)  # ctime now; the rename below bumps it
+            os.rename(source, self.config.dir("work") / stored)
         except FileNotFoundError:
             return None  # taken back by the requester before we got it
         except OSError as exc:
@@ -712,14 +896,18 @@ class OpsDaemon:
                 reason=type(exc).__name__,
             )
             return None
-        return stored
+        return stored, before
 
     def process(self, name: str, summary: RunSummary) -> str | None:
-        stored = self._claim(name, summary)
-        if stored is None:
+        claim = self._claim(name, summary)
+        if claim is None:
             return None
+        stored, before = claim
         request_id = request_id_from_name(name)
-        verdict = self.inspect(self.config.dir("work") / stored, name)
+        verdict = self.inspect(self.config.dir("work") / stored, name, claimed_from=before)
+        if request_id is not None and verdict.outcome == "parse":
+            seen = self.seen.check_and_add(request_id, self.clock().timestamp())
+            verdict.meta["seen_before"] = seen
         request: Request | None = None
         exec_result: ExecResult | None = None
         started = self.clock()
@@ -746,10 +934,13 @@ class OpsDaemon:
         """Policy checks after the file parsed. Order: age, duplicate, stop, rate."""
         if meta.get("age_seconds", 0.0) > self.config.max_request_age_seconds:
             return Verdict(REJECTED, "expired", meta=meta)
-        if request_id is not None and os.path.lexists(
-            self.config.dir("results") / f"{request_id}.json"
+        if request_id is not None and (
+            meta.get("seen_before") is True
+            or os.path.lexists(self.config.dir("results") / f"{request_id}.json")
         ):
             return Verdict(REJECTED, "duplicate_id", meta=meta)
+        if request_id is not None and meta.get("seen_before") is None:
+            return Verdict(REJECTED, "seen_state_unavailable", meta=meta)
         if self.kill_switch.engaged() is not None:
             return Verdict(REJECTED, "stop_switch", meta=meta)
         refusal = self.limiter.acquire(self.clock().timestamp())
@@ -804,15 +995,28 @@ class OpsDaemon:
             "finished_at": self.clock().isoformat(),
             "exit_code": result.exit_code if result else None,
             "duration_seconds": round(result.duration_seconds, 3) if result else None,
-            "output_tail": redact_output(result.output) if result else None,
+            "output_tail": self._tail(request, result),
+            "log_ref": f"{self.config.log_path.name}#id={request_id}" if request_id else None,
         }
-        with contextlib.suppress(OSError):
-            self._move(stored, verdict.outcome)
+        if verdict.reason == TOO_LARGE:
+            # Never keep oversize files: size and name live in the audit log only.
+            self._remove(self.config.dir("work") / stored)
+        else:
+            with contextlib.suppress(OSError):
+                self._move(stored, verdict.outcome)
         # Never answer a file written by an account that is not on the allowlist; an
         # allowed requester always gets an answer, even for a quarantined file.
         owner = verdict.meta.get("owner_uid")
         if owner is None or owner in self.owner_uids:
             self._write_result(request_id, payload)
+
+    @staticmethod
+    def _tail(request: Request | None, result: ExecResult | None) -> str | None:
+        """Short redacted tail for the requester; the log holds the rest (root only)."""
+        if result is None:
+            return None
+        limit = VERBS[request.verb].tail_chars if request else _QUIET_TAIL_CHARS
+        return redact_output(result.output, limit=min(limit, _OUTPUT_TAIL_CHARS))
 
     def _finish(
         self,
@@ -841,6 +1045,7 @@ class OpsDaemon:
             verb=verb if request else None,
             exit_code=result.exit_code if result else None,
             duration_seconds=round(result.duration_seconds, 3) if result else None,
+            output_tail=redact_output(result.output) if result else None,
             **{k: v for k, v in verdict.meta.items() if k in ("owner_uid", "sha256", "size")},
         )
 
@@ -855,36 +1060,99 @@ class OpsDaemon:
             summary.events.append((INVALID_VERB, UNKNOWN))
             self._record("opsd.unknown", file=stored, reason=verdict.reason)
 
+    def _acquire_lock(self) -> int | None:
+        """Exclusive non-blocking flock for the whole run; ``None`` if another run holds it."""
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open(self.config.lock_path, flags, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return None
+        return fd
+
     def run_once(self) -> RunSummary:
         summary = RunSummary()
         try:
-            self._run(summary)
-        except _LogFailedError:
+            lock = self._acquire_lock()
+        except OSError:
+            # Cannot even create the lock file: state is unusable, run nothing.
             summary.log_failed = True
-        summary.pending = self.pending()
-        self._persist_and_push(summary)
+            return summary
+        if lock is None:
+            log.info("another hardshell-opsd run holds %s; exiting", self.config.lock_path)
+            summary.stopped_by = "lock_held"
+            summary.pending = self.pending()
+            return summary
+        try:
+            started = self.monotonic()
+            try:
+                self._run(summary, started)
+            except _LogFailedError:
+                summary.log_failed = True
+            with contextlib.suppress(_LogFailedError):
+                self._prune()
+            summary.pending = self.pending()
+            self._persist_and_push(summary)
+        finally:
+            os.close(lock)  # drops the flock
         return summary
 
-    def _run(self, summary: RunSummary) -> None:
+    def _time_left(self, started: float) -> float:
+        return self.config.run_budget_seconds - (self.monotonic() - started)
+
+    def _run(self, summary: RunSummary, started: float) -> None:
         stop = self.kill_switch.engaged()
         if stop is not None:
             summary.halted_by = stop
             self._record("opsd.halted", stop_file=stop)
             return
         self._recover_orphans(summary)
-        claimed = 0
-        while claimed < self.config.max_files_per_run:
+        budget = self.config.max_files_per_run
+        # One listing per run, bounded: a flood of files cannot make a run O(n^2).
+        queue = self._entries("requests", limit=budget)
+        attempts = 0
+        for name in queue:
+            if attempts >= budget:
+                break
             stop = self.kill_switch.engaged()
             if stop is not None:
                 summary.halted_by = stop
                 self._record("opsd.halted", stop_file=stop)
                 return
-            skip = set(summary.unclaimable)
-            queue = [n for n in self._entries("requests") if n not in skip]
-            if not queue:
+            # The verb is unknown before the claim, so assume the longest one.
+            if self._time_left(started) < MAX_VERB_TIMEOUT + TIME_MARGIN_SECONDS:
+                summary.stopped_by = "time_budget"
+                self._record("opsd.time_budget", budget_seconds=self.config.run_budget_seconds)
                 return
-            if self.process(queue[0], summary) is not None:
-                claimed += 1
+            attempts += 1  # every claim attempt counts, whatever its outcome
+            self.process(name, summary)
+        if attempts >= budget and self.pending() > 0:
+            summary.stopped_by = "claim_budget"
+
+    def _prune(self) -> None:
+        """Keep the newest ``max_retained_per_dir`` entries in each retained directory."""
+        cap = self.config.max_retained_per_dir
+        for directory in ("done", "rejected", "quarantine", "results"):
+            try:
+                with os.scandir(self.config.dir(directory)) as it:
+                    entries = [e.name for e in it if not e.name.startswith(".")]
+            except OSError:
+                continue
+            if len(entries) <= cap:
+                continue
+            base = self.config.dir(directory)
+
+            def age(name: str, base: Path = base) -> float:
+                try:
+                    return os.lstat(base / name).st_mtime
+                except OSError:
+                    return 0.0
+
+            oldest = heapq.nsmallest(len(entries) - cap, entries, key=age)
+            for name in oldest:
+                self._remove(base / name)
+            self._record("opsd.pruned", directory=directory, removed=len(oldest), kept=cap)
 
     def _persist_and_push(self, summary: RunSummary) -> None:
         counters = load_counters(self.config)

@@ -15,8 +15,10 @@ Description=Hardshell ops request runner (pre-approved Tier-1 verbs only)
 Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/ops-request-queue.md
 ConditionPathExists=/etc/hardshell-opsd/opsd.json
 ConditionPathIsDirectory=/var/spool/hardshell-ops/requests
-StartLimitIntervalSec=300
-StartLimitBurst=20
+# No start limit on the service itself: a flood must trip hardshell-opsd.path first
+# (TriggerLimit, 6 starts per 60 s) and degrade to the 5-minute timer. A service-side
+# limit would leave the unit in "start-limit-hit" and block the timer too (docs 4.4).
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
@@ -26,6 +28,8 @@ Group=root
 ExecStart=/opt/hardshell-executor/venv/bin/hardshell opsd run-once --config /etc/hardshell-opsd/opsd.json
 # 78 = bad config or spool layout; 7 = audit log unwritable (nothing was run).
 # A request that fails is reported in its result file, not as a unit failure.
+# The runner stops claiming at run_budget_seconds (default 2400 s, config) minus the
+# longest verb timeout (900 s) and a 60 s margin, so a run ends well before this.
 TimeoutStartSec=45min
 UMask=0077
 
@@ -51,9 +55,12 @@ ProcSubset=pid
 
 # --- privilege: root, but only the capabilities the wrapper needs ---
 NoNewPrivileges=yes
-# DAC_* to read the tree, SETUID/SETGID for the wrapper to act as the tree owner.
-# No CHOWN, KILL, SYS_ADMIN, NET_ADMIN, SYS_PTRACE, SYS_MODULE, ...
-CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETUID CAP_SETGID
+# DAC_* to read the tree, SETUID/SETGID for the wrapper to act as the tree owner,
+# KILL so the timeout can SIGKILL a process group whose children switched uid (without
+# it killpg fails with EPERM; the runner then reports timeout_kill_failed).
+# No CHOWN, SYS_ADMIN, NET_ADMIN, SYS_PTRACE, SYS_MODULE, ...
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL
+# Root keeps these as effective capabilities; nothing is granted to non-root children.
 AmbientCapabilities=
 RestrictSUIDSGID=yes
 

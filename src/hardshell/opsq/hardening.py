@@ -38,6 +38,7 @@ from hardshell.opsq.runner import (
     OpsdRefused,
     load_opsd_config,
     resolve_uids,
+    unsafe_script_chain,
 )
 from hardshell.opsq.verbs import self_check
 
@@ -240,8 +241,19 @@ def check_audit_log(config: OpsdConfig, runner: Runner) -> Check:
     )
 
 
-def check_executables(config: OpsdConfig, ident: Identity, trusted_uids: Sequence[int]) -> Check:
-    """The three programs a verb can reach are root-controlled."""
+def check_executables(
+    config: OpsdConfig,
+    ident: Identity,
+    trusted_uids: Sequence[int],
+    *,
+    script_ceiling: Path = Path("/"),
+) -> Check:
+    """The three programs a verb can reach are root-controlled; so is the script's path.
+
+    ``apply-monitoring.sh`` lives in the shugo-owned tree and runs as root, so every
+    parent directory up to ``/`` must be owned by root or the script owner and not
+    group/other writable (the runner enforces the same rule before each run).
+    """
     script_uids = set(trusted_uids) | resolve_uids(config.script_owner_users, (), ident.uid_of)
     wanted = {
         config.wrapper_path: set(trusted_uids),
@@ -263,10 +275,14 @@ def check_executables(config: OpsdConfig, ident: Identity, trusted_uids: Sequenc
             problems.append(f"{path}: owner uid {info.st_uid} is not trusted")
         if info.st_mode & 0o022:
             problems.append(f"{path}: group/other writable")
+    chain = unsafe_script_chain(config.monitoring_script, script_uids, ceiling=script_ceiling)
+    if chain is not None:
+        problems.append(f"{config.monitoring_script}: {chain}")
     return Check(
         "executables",
         not problems,
-        "; ".join(problems) or "wrapper, systemctl and apply-monitoring.sh are root-controlled",
+        "; ".join(problems)
+        or "wrapper, systemctl, apply-monitoring.sh and its parent directories are root-controlled",
         observed,
     )
 
@@ -294,6 +310,7 @@ def build_receipt(
     now: datetime | None = None,
     enabled: bool = False,
     root_uid: int = 0,
+    script_ceiling: Path = Path("/"),
 ) -> dict[str, Any]:
     """``enabled`` = the operator turned the queue on (``--enable-queue``)."""
     ident = identity or Identity.system()
@@ -314,7 +331,7 @@ def build_receipt(
             check_requester_group(config, ident),
             check_stop_paths(config, unit, runner),
             check_audit_log(config, runner),
-            check_executables(config, ident, trusted_uids),
+            check_executables(config, ident, trusted_uids, script_ceiling=script_ceiling),
         ]
     ok = all(c.ok for c in checks)
     return {

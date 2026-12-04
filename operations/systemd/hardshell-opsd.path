@@ -13,10 +13,16 @@ ConditionPathExists=/etc/hardshell-opsd/opsd.json
 [Path]
 PathChanged=/var/spool/hardshell-ops/requests
 Unit=hardshell-opsd.service
-# A flood of requests cannot spin the runner: the rate limit (10/hour) and
-# max_files_per_run bound what a run does, and this bounds how often it starts.
+# A flood of requests cannot spin the runner: the rate limit (10/hour) and the claim
+# budget (max_files_per_run) bound what a run does, and this bounds how often it starts.
+# Limits are chosen together with the service (StartLimitIntervalSec=0): if a flood
+# exceeds 6 starts per 60 s THIS unit stops watching (state "failed") and the 5-minute
+# timer keeps draining; the service itself is never wedged. Re-arm once the flood is
+# dealt with:  systemctl reset-failed hardshell-opsd.path && systemctl start hardshell-opsd.path
+# A normal request needs about 2 starts (arrival, and the run's own rename), so 6 per
+# minute leaves room for a few legitimate requests per minute.
 TriggerLimitIntervalSec=60s
-TriggerLimitBurst=20
+TriggerLimitBurst=6
 
 [Install]
 WantedBy=paths.target

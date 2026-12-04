@@ -25,6 +25,8 @@
 #      processes keep their old groups: restart the Orca bot service afterwards.
 #   With --enable-queue only: systemctl enable --now hardshell-opsd.path .timer, after
 #   the inert receipt passes (it refuses to enable an install that does not verify).
+#   Preflight and --verify also refuse a venv (or any parent) that is not root-owned or
+#   is group/other-writable: the runner executes from it as root.
 #
 # --dry-run prints every step above without changing anything.
 # --verify runs read-only checks and writes a JSON hardening receipt (default
@@ -119,6 +121,33 @@ receipt_state_flag() {
   if [[ "$ENABLE_QUEUE" -eq 1 ]]; then echo --enabled; else echo --disabled; fi
 }
 
+# The runner executes from this venv as root: the venv, its parents and everything in it
+# must be root-owned and not group/other-writable (symlinks themselves are skipped).
+check_venv() {
+  local bad dir
+  [[ -d "$VENV" ]] || { echo "missing venv: $VENV" >&2; return 1; }
+  dir="$VENV"
+  while [[ "$dir" != "/" ]]; do
+    if [[ -L "$dir" ]]; then
+      echo "venv path contains a symlink: $dir" >&2
+      return 1
+    fi
+    local info mode
+    info="$(stat -c '%u %a' "$dir")"
+    mode="${info#* }"
+    if [[ "${info%% *}" != "0" ]] || (( 8#$mode & 8#022 )); then
+      echo "venv path is not root-owned or is group/other-writable: $dir ($info)" >&2
+      return 1
+    fi
+    dir="$(dirname "$dir")"
+  done
+  bad="$(find "$VENV" -xdev -not -type l \( -not -user root -o -perm /022 \) -print -quit)"
+  if [[ -n "$bad" ]]; then
+    echo "venv entry is not root-owned or is group/other-writable: $bad" >&2
+    return 1
+  fi
+}
+
 run_receipt() {
   run "$VENV/bin/hardshell" opsd hardening-receipt \
     --config "$CONFIG" --unit "$UNIT_NAME" --path-unit "$PATH_NAME" --timer-unit "$TIMER_NAME" \
@@ -142,18 +171,23 @@ if [[ "$VERIFY" -eq 1 ]]; then
   step "verify: $REQUESTER_GROUP has only allow-listed accounts (never root or a login user)"
   step "verify: both STOP paths configured, root-controlled and visible to the unit"
   step "verify: $OPSD_LOG is append-only (chattr +a)"
-  step "verify: wrapper, systemctl and apply-monitoring.sh are root-controlled"
+  step "verify: $VENV and its parents are root-owned and not group/other-writable (checked first)"
+  step "verify: wrapper, systemctl, apply-monitoring.sh are root-controlled, and so is every parent"
+  step "verify: directory of apply-monitoring.sh up to / owned by root or shugo, not group/other-writable"
   step "verify: write receipt $RECEIPT"
   if [[ "$DRY_RUN" -eq 0 && ! -x "$VENV/bin/hardshell" ]]; then
     echo "missing $VENV/bin/hardshell; install the executor first" >&2
     exit 1
+  fi
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    check_venv || exit 6
   fi
   run_receipt "$(receipt_state_flag)"
   exit 0
 fi
 
 # ------------------------------------------------------------------ install
-step "0. preflight: source files present; executor install provides $VENV"
+step "0. preflight: source files present; $VENV provided by the executor install, root-owned and not group/other-writable"
 for f in "$SRC_UNIT" "$SRC_PATH" "$SRC_TIMER" "$SRC_SYSUSERS" "$SRC_TMPFILES" "$SRC_CONFIG"; do
   [[ -f "$f" ]] || { echo "missing source file: $f" >&2; exit 1; }
 done
@@ -164,6 +198,10 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   }
   [[ -x "$VENV/bin/hardshell" ]] || {
     echo "missing $VENV/bin/hardshell: run install-hardshell-executor.sh --wheel first" >&2
+    exit 1
+  }
+  check_venv || {
+    echo "refusing to install: the runner would execute from an untrusted venv" >&2
     exit 1
   }
   [[ -x /usr/local/sbin/hardshell-ops ]] || {
@@ -213,8 +251,9 @@ run usermod -aG "$REQUESTER_GROUP" "$REQUESTER_USER"
 
 # 7. Enable, only on explicit request and only if the inert install verifies.
 if [[ "$ENABLE_QUEUE" -eq 1 ]]; then
-  if [[ "$DRY_RUN" -eq 0 ]] && systemctl is-enabled --quiet "$PATH_NAME"; then
-    step "7. queue: $PATH_NAME already enabled"
+  if [[ "$DRY_RUN" -eq 0 ]] && systemctl is-enabled --quiet "$PATH_NAME" \
+    && systemctl is-enabled --quiet "$TIMER_NAME"; then
+    step "7. queue: $PATH_NAME and $TIMER_NAME already enabled"
   else
     step "7. queue: inert receipt must pass before enabling"
     run_receipt --disabled
@@ -241,6 +280,8 @@ Stop Switch (either file halts the runner before the next request; docs/ops/ops-
 
 Rollback:
   sudo systemctl disable --now $PATH_NAME $TIMER_NAME
+  sudo systemctl stop $UNIT_NAME
+  sudo systemctl reset-failed 'hardshell-opsd.*'
   sudo gpasswd -d $REQUESTER_USER $REQUESTER_GROUP
   sudo rm -f $UNIT $PATH_UNIT $TIMER_UNIT && sudo systemctl daemon-reload
   sudo rm -f $SYSUSERS $TMPFILES

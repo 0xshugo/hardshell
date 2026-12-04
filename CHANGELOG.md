@@ -48,7 +48,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   the answer back. `operations/install-hardshell-opsd.sh` supports `--dry-run`,
   `--verify` (hardening receipt) and prints the rollback; enabling is a separate
   `--enable-queue`. Threat model, audit trail and the Stop Switch:
-  `docs/ops/ops-request-queue.md`.
+  `docs/ops/ops-request-queue.md`. Review hardening: request age is measured from the
+  ctime taken before the claim rename (so requests queued during a Stop Switch expire);
+  `apply-monitoring.sh` and every parent directory must be root/shugo-owned and not
+  group/other-writable (runner and `--verify`); per-run claim and time budgets, deletion
+  of oversize files, capped retention, a single-run `flock`, 90-day request-id index,
+  `CAP_KILL` with `timeout_kill_failed` reporting, 500-char result tails with a log
+  reference, and path/service start limits that degrade a flood to the timer.
 - `hardshell executor serve|submit|audit-verify`: HCAP G2 executor daemon skeleton
   on a peer-credential-checked unix socket. Dry-run by default; adds size and rate
   limits, a durable apply quota, a kill switch (`hardshell-ops.STOP` plus its own

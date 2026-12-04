@@ -28,7 +28,7 @@ hardshell ops request <verb> [args]
                                       3. ファイル検査: 通常ファイル・symlink でない・nlink=1・
                                          owner が許可 uid（root は常に不可）・4 KiB 以下
                                       4. 1 回だけ読んで JSON を厳格検証（verb/arg の enum）
-                                      5. 年齢・重複 id・Stop・レート制限
+                                      5. 年齢（claim 前の ctime 基準）・重複 id（結果ファイル＋90 日 id 索引）・Stop・レート制限
                                       6. 監査ログへ「実行意図」を追記してから固定コマンド実行
                                       7. results/<id>.json（group 読み取り）+ 監査ログ + Pushgateway
 hardshell ops result <id>  ◄───────── results/<id>.json
@@ -51,10 +51,10 @@ bidi 制御文字は不可。`requested_by` は自己申告で、監査上の主
 
 | verb | 引数（enum のみ） | 実行されるコマンド | 備考 |
 |---|---|---|---|
-| `sync-hardshell` | なし | `/usr/local/sbin/hardshell-ops sync-hardshell` | main の fast-forward のみ（自動ロールバックは wrapper 側） |
+| `sync-hardshell` | なし | `/usr/local/sbin/hardshell-ops sync-hardshell` | main の fast-forward のみ（自動ロールバックは wrapper 側）。結果の `output_tail` は 500 文字まで |
 | `reload-alerts` | なし | `/usr/local/sbin/hardshell-ops reload-alerts` | promtool 合格後のみ（wrapper 側） |
 | `apply-compose` | `secfeed-autonomous-shadow` \| `freshrss` \| `umwelt-mvp` \| `aoi-system` | `/usr/local/sbin/hardshell-ops apply-compose <svc>` | wrapper の既存 allowlist と同一 |
-| `apply-monitoring` | なし | `/home/shugo/hardshell/operations/monitoring/apply-monitoring.sh --apply --merge` | スクリプトは root か `shugo` 所有・symlink 不可・group/other 書き込み不可を実行前に検査 |
+| `apply-monitoring` | なし | `/home/shugo/hardshell/operations/monitoring/apply-monitoring.sh --apply --merge` | スクリプトと**`/` までの全親ディレクトリ**が root か `shugo` 所有・symlink 不可・group/other 書き込み不可であることを実行前に検査（4.2）。結果の `output_tail` は 500 文字まで |
 | `timer-start` / `timer-restart` | `hardshell-watch.timer` \| `hardshell-host-health.timer` | `/usr/bin/systemctl start\|restart <timer>` | |
 | `service-start` / `service-restart` | `hardshell-watch.service` \| `hardshell-host-health.service` | `/usr/bin/systemctl start\|restart <service>` | oneshot は完了まで待つ（最大 10 分） |
 
@@ -78,9 +78,16 @@ Tier 1 として事前承認された操作に一致し、それ以上ではな�
 | 上表 8 verb のいずれかを依頼する | **1 時間あたり 10 件**（永続スライディングウィンドウ。設定上限 60）。1 度に 1 件ずつ・1 run 最大 10 件 |
 | `apply-compose` で 4 つの allowlist サービスを再作成する | すでに Tier 1。イメージ・compose 定義は PR レビュー/マージ済みの内容（bot はそれを変えられない: `/home/shugo` は読めない） |
 | `sync-hardshell` で本番ツリーを `origin/main` の fast-forward に進める | main のみ・ff のみ・自動ロールバック。**信頼の根は main への merge（ブランチ保護とレビュー）** であり、bot が merge できないことが前提 |
-| `apply-monitoring` で、merge 済みのスクリプトを root で再実行する | 上と同じ。merge 済みコードしか動かない。スクリプトが root/shugo 所有・非 symlink・非 group/other 書込でなければ実行しない |
+| `apply-monitoring` で、merge 済みのスクリプトを root で再実行する | 上と同じ。merge 済みコードしか動かない。スクリプトと `/` までの全親ディレクトリが root/shugo 所有・非 symlink・非 group/other 書込でなければ実行しない（下の **shugo ツリー依存**） |
 | hardshell-* タイマー/サービスの start/restart | 2 つのタイマーと 2 つのサービスのみ。多数回の restart による負荷は 10 件/時間で頭打ち |
-| 結果ファイル（redact 済み・末尾 2000 文字）の読み取り | wrapper 出力の末尾のみ。秘密は best-effort で伏字化（4.4） |
+| 結果ファイル（redact 済み・末尾）の読み取り | wrapper 出力の末尾のみ（`sync-hardshell`/`apply-monitoring` は 500 文字、他は 2000 文字）。全文は root 専用の監査ログ。結果には `log_ref` だけ返す。秘密は best-effort で伏字化（4.4） |
+
+**shugo ツリー依存（信頼の前提）**: `apply-monitoring.sh` は `shugo` 所有のツリー（`/home/shugo/hardshell`）にあり、root が実行する。
+つまり **`shugo` アカウント（またはそのツリーに書き込める者）が、このキュー経由の root コード実行の信頼の根の一部**になる。
+runner は実行の都度、スクリプトと `/` までの全親ディレクトリが「root または `script_owner_users`（既定 `shugo`）所有で、group/other 書き込み不可、
+symlink なし」であることを検査し、満たさなければ実行せず `script_path_untrusted` で拒否して監査ログに `opsd.script_untrusted` を残す。
+同じ検査をインストーラの `--verify`（レシートの `executables`）でも行う。検査は実行直前のもので、`shugo` 自身が検査後にスクリプトを差し替える競合は
+防げない（`shugo` の侵害は元々この経路の前提）。`sync-hardshell` も同じツリーを fast-forward するため、ツリーの完全性は main の保護に依存する。
 
 ### 4.3 できないこと（なぜ）
 
@@ -95,18 +102,39 @@ Tier 1 として事前承認された操作に一致し、それ以上ではな�
 - **他アカウントのなりすまし**: owner uid が許可リスト（既定 `orca-control` のみ）にないファイルは quarantine。**root は常に不可**。
   `shugo` などログインユーザーを入れるには config に明示が必要で、`--verify` がグループ構成を検査する。
 - **spool 経由の攻撃**: ファイルは symlink・FIFO・ディレクトリ・hard link・不正な名前・4 KiB 超・古い（既定 1 時間超）ものを拒否または quarantine。
-  `O_NOFOLLOW`・`fstat` の inode 照合を行う。requests は書き込み専用（1730・sticky）で、他人のファイルを列挙・読取・削除できない。
+  `O_NOFOLLOW`・`fstat` の inode 照合（claim 前の `lstat` との照合を含む）を行う。requests は書き込み専用（1730・sticky）で、他人のファイルを列挙・読取・削除できない。
+  年齢は **claim の rename より前の `lstat` の ctime**（owner が設定できない）で測る。rename は ctime を更新するため、rename 後に測ると常に約 0 秒になる。
+- **ゴミファイル洪水による DoS（ディスク・inode・監査ログ・起動制限）**: 侵害された `orca-control` は大量・巨大・疎なファイルを requests に置ける。
+  対策は 4.4 の 2。この経路で守れるのは **ディスク/inode/ログの枯渇と unit の恒久的な failed 化の防止**であり、**キューの可用性は保証しない**
+  （洪水中は正規リクエストの処理が遅れる/止まる。復旧手段は従来どおり Shugo の手動 Tier 1/2 経路）。
+- **shugo ツリー依存**: `apply-monitoring` と `sync-hardshell` は `shugo` 所有のツリーを信頼する（4.2）。`shugo` の侵害、またはツリーの親ディレクトリが
+  group/other 書き込み可になった場合、その内容が root で動く。runner と `--verify` が親ディレクトリの所有者・書込ビットを検査するが、`shugo` 本人は防げない。
 
 ### 4.4 残るリスクと許容理由
 
 1. **wrapper と `apply-monitoring.sh` は root で動く既存コード**。キューはそれらの入口を増やすだけで、中身は変えない。
    新しい能力は「Shugo/あらもとの手を介さず起動できる」ことのみ。委任ポリシーが事前承認した範囲に限定される。
-2. **リクエスト洪水**: 10 件/時間と `TriggerLimitBurst` で頭打ち。超過分は `rate_limited` で拒否（結果ファイルあり）。
+2. **リクエスト洪水・ゴミファイル洪水**: 正規リクエストは 10 件/時間で頭打ち（超過は `rate_limited`、結果ファイルあり）。ゴミ（巨大・大量・疎・不正名）は次で抑える:
+   - **1 run あたりの claim 予算** `max_files_per_run`（既定 10、最大 50）。**拒否・quarantine・消えたファイルを含む全ての claim 試行**を数え、超えたら claim をやめる
+     （`stopped_by: claim_budget`）。requests/ の一覧は run ごとに 1 回・予算件数だけ取る。
+   - **run の時間予算** `run_budget_seconds`（既定 2400 秒 < `TimeoutStartSec=45min`）。次の claim の前に、残り時間が最長 verb のタイムアウト（900 秒）＋ 60 秒の余裕
+     未満なら止める（verb は claim 後でないと分からないため最長で見積もる）。`stopped_by: time_budget`。
+   - **4 KiB 超のファイルは保管せず削除**する。名前とサイズは監査ログ（`opsd.rejected`）にのみ残り、結果ファイルには `too_large` が出る。
+   - **保持件数の上限** `max_retained_per_dir`（既定 1000）: `done`/`rejected`/`quarantine`/`results` は新しい順にこの件数だけ残し、古いものは run の最後に削除
+     （`opsd.pruned` を監査ログに記録）。90 日の tmpfiles 掃除は併用。
+   - **run の単一化**: `state_dir/run.lock` の `flock` を run 全体で保持。2 つ目の run は何もせず exit 0（ログ 1 行、`stopped_by: lock_held`）。
+   - **起動回数**: `hardshell-opsd.path` は 60 秒に 6 回まで（`TriggerLimitBurst=6`）。超えると **path ユニットだけが failed になり監視をやめ**、5 分タイマーが
+     処理を続ける（劣化運転）。サービス側は `StartLimitIntervalSec=0`（start-limit-hit にならない）ので、サービスとタイマーは恒久的に止まらない。
+     洪水の対処後に再開: `sudo systemctl reset-failed hardshell-opsd.path && sudo systemctl start hardshell-opsd.path`。
+   - **可視化**: Pushgateway の `hardshell_opsd_requests_pending`（run 後に requests に残った件数。洪水中は増え続ける）。
+   - リクエスト id は 90 日間再利用不可（`state_dir/seen-ids.json`、上限 5000 件）。失敗・タイムアウト・結果が消えた id も再利用できない。
 3. **結果ファイルの情報流出**: wrapper の出力末尾が `orca-control` に見える。伏字化は best-effort（`KEY=value` 形式の秘密、Bearer、
    既知トークン形式、URL 内認証情報）。wrapper が秘密を出力しないことは wrapper 側のレビュー事項。
 4. **本物のレビューが唯一の門**: `sync-hardshell` と `apply-monitoring` は「main にある内容を信頼する」設計。bot に merge 権限を与える場合は
    このキューの脅威モデルを再評価すること（**本 PR は merge 権限を前提にしない**）。
-5. **ネットワーク**: ユニットは loopback のみ許可（Pushgateway 用）。wrapper の `sync-hardshell` が `git fetch` で外向き通信を必要とする場合、
+5. **kill の失敗**: タイムアウト時にプロセスグループへ SIGKILL を送るが、uid を切り替えた子には CAP_KILL が必要（ユニットに付与）。それでも失敗した場合は握りつぶさず
+   ログに残し、結果の reason を `timeout_kill_failed`（outcome は `timeout`）にする。この場合は子が残っている可能性があるので手動確認する。
+6. **ネットワーク**: ユニットは loopback のみ許可（Pushgateway 用）。wrapper の `sync-hardshell` が `git fetch` で外向き通信を必要とする場合、
    緩和は Tier 2 判断（4.6）。
 
 ### 4.5 監査証跡
@@ -114,11 +142,16 @@ Tier 1 として事前承認された操作に一致し、それ以上ではな�
 - `/var/log/hardshell-opsd/opsd.jsonl`: ハッシュチェーン付き JSON Lines、`chattr +a`、root:root 0640。**実行意図（`opsd.exec`）を実行前に追記**し、
   書けなければ何も実行しない（`audit_unavailable` で reject、unit は exit 7）。実行後は `opsd.result`、それ以外は `opsd.<outcome>`。
   記録: id・verb・args・argv・requested_by（自己申告）・reason・ref・owner uid・sha256・exit code・所要時間。
+- **ログのローテーション**: `chattr +a` が付いているため logrotate や `mv`/truncate は失敗する（意図どおり）。ローテーションは手動で:
+  先に Stop Switch（`sudo touch /etc/hardshell-opsd/STOP`）で run を止め、実行中の run がないことを確認 →
+  `sudo chattr -a /var/log/hardshell-opsd/opsd.jsonl` → `sudo mv opsd.jsonl opsd.jsonl.<日付>` →
+  `sudo install -m 0640 -o root -g root /dev/null opsd.jsonl && sudo chattr +a opsd.jsonl`（ハッシュチェーンは新ファイルで GENESIS から始まる）→
+  旧ファイルにも `chattr +a` を付け直して保管 → `audit-verify` を両方に実行 → STOP を解除。`--verify` が append-only を再確認する。
 - 検証: `sudo /opt/hardshell-executor/venv/bin/hardshell opsd audit-verify`。状態: `hardshell opsd status`（読み取り専用）。
 - `results/<id>.json`（`orca-control` 可読）と、処理済みリクエスト本体は `done|rejected|quarantine/` に 90 日保持（tmpfiles）。
 - Pushgateway: `hardshell_opsd_requests_total{verb,outcome}`（verb は allowlist ＋ `invalid`、outcome は
   `ok|failed|timeout|rejected|rate_limited|quarantined|unknown` で、ラベル数は固定）、`hardshell_opsd_kill_switch_engaged`、
-  `hardshell_opsd_requests_pending`、`hardshell_opsd_last_run_ok`、`hardshell_opsd_last_run_timestamp`。
+  `hardshell_opsd_requests_pending`（run 後に requests に残った件数）、`hardshell_opsd_last_run_ok`、`hardshell_opsd_last_run_timestamp`。
 - 運用ルール（CLAUDE.md 共通運用）: 作業完了ごとに `scratch-log` で記録、Linear/Orca Item に `ref` を残す。
 
 ### 4.6 Tier 2 のまま残す判断
@@ -140,7 +173,7 @@ sudo rm /etc/aoifuture/hardshell-ops.STOP /etc/hardshell-opsd/STOP
 ```
 
 - 停止中に届いたリクエストは requests/ に残る。解除後 5 分以内（タイマー）に処理されるが、**1 時間（`max_request_age_seconds`）を超えたものは
-  `expired` で拒否**される（古い意図を後から実行しない）。requests/ は tmpfiles が 1 日で掃除する。
+  `expired` で拒否**される（古い意図を後から実行しない）。年齢は claim 前の ctime で測るので、停止中に溜まったものも確実に失効する（実ファイルの ctime で検証するテストあり）。requests/ は tmpfiles が 1 日で掃除する。
 - 実行直前にも再確認する（claim 後に STOP が置かれたら `stop_switch` で reject、結果ファイルあり）。実行中のコマンドは止めない。
 - 完全に無効化する: `sudo systemctl disable --now hardshell-opsd.path hardshell-opsd.timer`。
   `sudo gpasswd -d orca-control hardshell-ops-req` で依頼自体もできなくなる。
@@ -175,12 +208,16 @@ sshd・firewall・sudoers・パッケージへの変更、`--enable-queue` な�
 `systemd-analyze security` ≤ 2.0 かつ OK ／ oneshot・root ／ verb テーブル自己検査 ／ トリガーユニット（既定は inert、
 `--enable-queue` なら enabled・active・requests を監視）／ spool の owner・group・mode（requests 1730、results 2750、private 0700）／
 `hardshell-ops-req` が許可アカウントのみ（root・ログインユーザー不可）／ STOP パス ／ 監査ログ append-only ／
-wrapper・systemctl・`apply-monitoring.sh` が root 管理。
+wrapper・systemctl・`apply-monitoring.sh` が root 管理（スクリプトは `/` までの親ディレクトリも検査、4.2）。
+インストーラは preflight と `--verify` で **venv（`/opt/hardshell-executor/venv` とその親・中身）が root 所有かつ group/other 書込不可**であることも確認する（root が実行するため。満たさなければ中止）。
+`--enable-queue` の「既に有効」判定は `.path` と `.timer` の両方。
 
 ロールバック（インストーラも表示する）:
 
 ```sh
 sudo systemctl disable --now hardshell-opsd.path hardshell-opsd.timer
+sudo systemctl stop hardshell-opsd.service
+sudo systemctl reset-failed 'hardshell-opsd.*'
 sudo gpasswd -d orca-control hardshell-ops-req
 sudo rm -f /etc/systemd/system/hardshell-opsd.{service,path,timer} && sudo systemctl daemon-reload
 sudo rm -f /etc/sysusers.d/hardshell-opsd.conf /etc/tmpfiles.d/hardshell-opsd.conf
@@ -195,6 +232,20 @@ sudo rm -f /etc/sysusers.d/hardshell-opsd.conf /etc/tmpfiles.d/hardshell-opsd.co
 `ProtectHome=tmpfs` ＋ `BindPaths`、`PrivateDevices`、`MemoryDenyWriteExecute`、`SystemCallFilter=@system-service`（`@resources @mount @debug @module @clock` 等を除外）、
 ネットワークは `AF_UNIX AF_INET` ＋ `IPAddressDeny=any`/`IPAddressAllow=127.0.0.1`、`CPUQuota=50%`、`MemoryMax=512M`。
 `systemd-analyze security --offline` の露出スコアは **2.0 OK**（基準 ≤ 2.0）。
+
+`CAP_KILL` を追加した（タイムアウト時の `killpg` が uid を切り替えた子に対して EPERM にならないように。root は有効な ambient を必要としないので `AmbientCapabilities=` は空のまま）。
+追加後のスコアは未測定: 適用時に `--verify` で再確認する。サービスは `StartLimitIntervalSec=0`、path は `TriggerLimit` 60 秒 6 回（4.4）。
+
+### 有効化前チェックリスト（Shugo の判断事項。この PR では **変更していない**）
+
+`IPAddressDeny=any` と `NoNewPrivileges=yes` は意図的に厳しいまま出荷している。次を確認してから `--enable-queue` する:
+
+- [ ] **`sync-hardshell` のネットワーク要件**: wrapper が `git fetch` で外向き通信（GitHub など）を行うなら、`IPAddressDeny=any`/`IPAddressAllow=127.0.0.1` と
+      `RestrictAddressFamilies` ではそのまま失敗する（結果ファイルに出る）。必要な宛先を確認し、許可するかを決める。広げるのは Tier 2 判断で、`--verify` の露出スコアも変わる（4.6）。
+- [ ] **`sudo -u shugo` と `NoNewPrivileges=yes`**: wrapper が `sudo -u shugo` で git/compose を実行する場合、`NoNewPrivileges` 下では setuid/sudoers の昇格が効かず失敗する。
+      wrapper の実装（`sudo`/`setpriv`/`su` のどれか）を確認し、必要なら `NoNewPrivileges` を外す（Tier 2）か wrapper を直接 uid 切替に変える。
+- [ ] 初回は `ref` 付きの無害な verb（例 `timer-start hardshell-watch.timer`）で通し、`output_tail` と監査ログで sandbox の影響が無いことを確認する。
+- [ ] `--verify --enable-queue` のレシートが全て pass（CAP_KILL 追加後の露出スコア ≤ 2.0 を含む）。
 
 **未検証事項（ホスト未適用）**: この環境では wrapper を実行できないため、sandbox が wrapper の実際の動作
 （git as shugo、docker.sock、`/etc/systemd/system` への書込など）を妨げないかは、有効化後の最初の実行で確認が必要。
