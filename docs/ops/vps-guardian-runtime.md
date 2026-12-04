@@ -11,6 +11,7 @@
 | 修復 | 明示承認後の `shugo` 実行枠 | プレイブック記載の docker/image 更新と検証 | `orca-control` サンドボックスからの直接修復 |
 | 通知 | watch プロセス（ルールベース） | Discord HIGH / digest（`build/state/discord.env` + drop-in `20-discord.conf`） | webhook 未設定時はスキップ（失敗にしない） |
 | 監視 | Prometheus / Alertmanager + `hardshell-host-health.timer`（`orca-control`） | ルール評価と Discord 通知、ホスト・orca-server の健全性 push（[`monitoring.md`](monitoring.md)）。受けた後の対応とエスカレーション: [`runbook-alerts.md`](runbook-alerts.md) | 収集器からの docker 実行・root 実行 |
+| Tier 1 依頼 | `orca-control` → root `hardshell-opsd`（**未インストール・無効のまま出荷**） | 事前承認済み Tier 1 の 8 verb（`sync-hardshell` / `reload-alerts` / `apply-compose <allowlist>` / `apply-monitoring` / hardshell-* タイマー・サービスの start/restart）を spool 経由で依頼。レート制限 10 件/時間、Stop Switch、監査ログ。脅威モデルと有効化手順: [`ops-request-queue.md`](ops-request-queue.md) | Tier 2（firewall・sshd・ユーザー・sudoers・パッケージ・ツリー外パス）、任意コマンド |
 
 ## パス
 

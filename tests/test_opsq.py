@@ -1,0 +1,1291 @@
+"""Ops request queue: allowlist, argument validation, owner checks, symlink
+quarantine, Stop Switch, rate limit, result writing, audit log and metrics.
+
+No real command ever runs: the runner gets a fake executor, and the one test of the
+subprocess wrapper replaces ``subprocess.Popen``.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from hardshell.cli import app
+from hardshell.executor.daemon import AuditUnavailable, verify_audit_chain
+from hardshell.executor.hardening import Identity
+from hardshell.opsq import client, hardening, runner, verbs
+from hardshell.opsq.hardening import build_receipt, check_stop_paths
+from hardshell.opsq.runner import (
+    OpsDaemon,
+    OpsdConfig,
+    OpsdRefused,
+    check_spool_layout,
+    load_counters,
+    load_opsd_config,
+    redact_output,
+    render_metrics,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+SYSTEMD = ROOT / "operations" / "systemd"
+SERVICE = SYSTEMD / "hardshell-opsd.service"
+PATH_UNIT = SYSTEMD / "hardshell-opsd.path"
+TIMER = SYSTEMD / "hardshell-opsd.timer"
+SYSUSERS = SYSTEMD / "hardshell-opsd.sysusers"
+TMPFILES = SYSTEMD / "hardshell-opsd.tmpfiles"
+EXAMPLE = SYSTEMD / "hardshell-opsd.example.json"
+INSTALL = ROOT / "operations" / "install-hardshell-opsd.sh"
+
+UID = os.getuid()
+
+pytestmark = pytest.mark.skipif(UID == 0, reason="ownership policy tests need a non-root uid")
+
+EXPECTED_VERBS = {
+    "sync-hardshell",
+    "reload-alerts",
+    "apply-compose",
+    "apply-monitoring",
+    "timer-start",
+    "timer-restart",
+    "service-start",
+    "service-restart",
+}
+
+
+# ---------------------------------------------------------------- fixtures
+class Clock:
+    """Wall clock with an adjustable offset (file ctimes are real, so stay near now)."""
+
+    def __init__(self) -> None:
+        self.offset = timedelta(0)
+
+    def __call__(self) -> datetime:
+        return datetime.now(UTC) + self.offset
+
+
+class FakeExec:
+    """Stands in for the root command executor. Records every call."""
+
+    def __init__(self, exit_code: int | None = 0, output: str = "done", timed_out: bool = False):
+        self.exit_code = exit_code
+        self.output = output
+        self.timed_out = timed_out
+        self.calls: list[tuple[list[str], float]] = []
+
+    def __call__(self, argv, timeout):
+        self.calls.append((list(argv), timeout))
+        return runner.ExecResult(self.exit_code, self.timed_out, self.output, 0.01)
+
+
+class Pushes(list):
+    def __call__(self, text: str, url: str) -> bool:
+        self.append((text, url))
+        return True
+
+
+@pytest.fixture(autouse=True)
+def _no_setgid(monkeypatch):
+    # The sandbox this runs in refuses chmod g+s; the real mode is asserted from source below.
+    monkeypatch.setattr(hardening, "RESULTS_MODE", 0o750)
+
+
+@pytest.fixture()
+def env():
+    root = Path(tempfile.mkdtemp(prefix="ho-"))
+    spool = root / "spool"
+    spool.mkdir()
+    spool.chmod(0o710)
+    for name in runner.SUBDIRS:
+        (spool / name).mkdir()
+    (spool / "requests").chmod(0o1730)
+    (spool / "results").chmod(0o750)
+    for name in runner.PRIVATE_SUBDIRS:
+        (spool / name).chmod(0o700)
+    for name, mode in (("state", 0o700), ("log", 0o750), ("etc", 0o755), ("bin", 0o755)):
+        (root / name).mkdir()
+        (root / name).chmod(mode)
+    for name in ("hardshell-ops", "systemctl", "apply-monitoring.sh"):
+        exe = root / "bin" / name
+        exe.write_text("#!/bin/true\n")
+        exe.chmod(0o755)
+    yield root
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def make_config(root: Path, **overrides) -> OpsdConfig:
+    values = {
+        "spool_dir": root / "spool",
+        "state_dir": root / "state",
+        "log_path": root / "log" / "opsd.jsonl",
+        "stop_files": (root / "etc" / "hardshell-ops.STOP", root / "etc" / "STOP"),
+        "allowed_owner_users": (),
+        "allowed_owner_uids": frozenset({UID}),
+        "script_owner_users": (),
+        "wrapper_path": str(root / "bin" / "hardshell-ops"),
+        "systemctl_path": str(root / "bin" / "systemctl"),
+        "monitoring_script": str(root / "bin" / "apply-monitoring.sh"),
+        "pushgateway_url": "http://127.0.0.1:9091",
+    }
+    values.update(overrides)
+    return OpsdConfig(**values)
+
+
+class Setup:
+    def __init__(self, root: Path, **config) -> None:
+        self.root = root
+        self.clock = Clock()
+        self.exec = FakeExec()
+        self.pushes = Pushes()
+        self.config = make_config(root, **config)
+        self.daemon_kwargs = {
+            "owner_uids": frozenset({UID}),
+            "script_owner_uids": frozenset({UID}),
+            "trusted_uids": frozenset({UID}),
+        }
+
+    def daemon(self, **overrides) -> OpsDaemon:
+        kwargs = {
+            "executor": self.exec,
+            "clock": self.clock,
+            "push": self.pushes,
+            **self.daemon_kwargs,
+            **overrides,
+        }
+        return OpsDaemon(self.config, **kwargs)
+
+    def request(self, verb="timer-restart", args=("hardshell-watch.timer",), **fields) -> str:
+        """Write a valid request through the real client; returns its id."""
+        request = verbs.build_request(
+            verb,
+            list(args),
+            requested_by=fields.get("requested_by", "orca-control"),
+            reason=fields.get("reason", "watch timer is stale"),
+            ref=fields.get("ref", "Orca item #1"),
+        )
+        request_id, _ = client.submit_request(request, self.config.spool_dir)
+        return request_id
+
+    def put(self, name: str, content: bytes | dict, mode: int = 0o600) -> Path:
+        path = self.config.dir("requests") / name
+        if isinstance(content, dict):
+            content = json.dumps(content).encode()
+        path.write_bytes(content)
+        path.chmod(mode)
+        return path
+
+    def result(self, request_id: str) -> dict:
+        return client.read_result(request_id, self.config.spool_dir)
+
+    def where(self, request_id: str) -> str | None:
+        for directory in ("requests", *runner.PRIVATE_SUBDIRS):
+            if any(request_id in n for n in os.listdir(self.config.dir(directory))):
+                return directory
+        return None
+
+
+@pytest.fixture()
+def ops(env):
+    return Setup(env)
+
+
+def good_body(**changes) -> dict:
+    body = {
+        "verb": "timer-restart",
+        "args": ["hardshell-watch.timer"],
+        "requested_by": "orca-control",
+        "reason": "watch timer is stale",
+        "ref": "Orca item #1",
+    }
+    body.update(changes)
+    return body
+
+
+def new_name() -> str:
+    return verbs.new_request_id() + ".json"
+
+
+# ----------------------------------------------------------- the allowlist
+def test_verb_table_is_exactly_the_preapproved_tier1_set():
+    assert set(verbs.VERBS) == EXPECTED_VERBS
+    assert verbs.self_check() == []
+    assert verbs.COMPOSE_SERVICES == (
+        "secfeed-autonomous-shadow",
+        "freshrss",
+        "umwelt-mvp",
+        "aoi-system",
+    )
+
+
+def test_every_expressible_command_is_one_of_three_fixed_programs():
+    paths = verbs.CommandPaths(wrapper="/W", systemctl="/S", monitoring_script="/M")
+    seen = 0
+    for spec in verbs.VERBS.values():
+        for combo in itertools.product(*(a.choices for a in spec.args)):
+            argv = verbs.build_argv(
+                verbs.Request(spec.name, tuple(combo), "orca-control", "r", "ref"), paths
+            )
+            seen += 1
+            assert argv[0] in {"/W", "/S", "/M"}
+            assert all(isinstance(w, str) for w in argv)
+            for word in argv[1:]:
+                assert word not in verbs.FORBIDDEN_TOKENS
+                assert not set(word) & set(" ;|&$`<>\\\"'*?\n/")
+    assert seen == 1 + 1 + 4 + 1 + 2 + 2 + 2 + 2
+
+
+@pytest.mark.parametrize(
+    "verb",
+    [
+        "ufw", "iptables", "nft", "sshd", "ssh-config", "useradd", "usermod", "groupadd",
+        "sudoers", "visudo", "apt-get", "apt", "dpkg", "pip", "docker", "systemctl", "bash", "sh",
+        "rm", "chmod", "reboot", "exec", "Sync-Hardshell", "sync-hardshell ", "sync_hardshell",
+        "../sync-hardshell", "", "apply-compose;reboot", "status", "audit-fw",
+    ],
+)  # fmt: skip
+def test_verbs_outside_the_allowlist_are_rejected(verb):
+    with pytest.raises(verbs.RequestInvalid) as exc:
+        verbs.validate_request(good_body(verb=verb, args=[]))
+    assert exc.value.code == "verb_not_allowed"
+
+
+@pytest.mark.parametrize("verb", [5, None, ["timer-start"], {"a": 1}, True])
+def test_non_string_verbs_are_rejected(verb):
+    with pytest.raises(verbs.RequestInvalid, match="verb_not_allowed"):
+        verbs.validate_request(good_body(verb=verb))
+
+
+@pytest.mark.parametrize(
+    ("verb", "args", "code"),
+    [
+        ("apply-compose", ["nginx"], "arg_not_allowed"),
+        ("apply-compose", ["aoi-system; reboot"], "arg_not_allowed"),
+        ("apply-compose", ["aoi-system "], "arg_not_allowed"),
+        ("apply-compose", ["AOI-SYSTEM"], "arg_not_allowed"),
+        ("apply-compose", ["../aoi-system"], "arg_not_allowed"),
+        ("apply-compose", ["/etc/passwd"], "arg_not_allowed"),
+        ("apply-compose", ["--all"], "arg_not_allowed"),
+        ("apply-compose", [], "bad_args_count"),
+        ("apply-compose", ["aoi-system", "freshrss"], "bad_args_count"),
+        ("apply-compose", [5], "arg_not_allowed"),
+        ("apply-compose", [None], "arg_not_allowed"),
+        ("apply-compose", [["aoi-system"]], "arg_not_allowed"),
+        ("apply-compose", "aoi-system", "bad_args_count"),
+        ("sync-hardshell", ["--force"], "bad_args_count"),
+        ("reload-alerts", ["now"], "bad_args_count"),
+        ("apply-monitoring", ["--dry-run"], "bad_args_count"),
+        ("timer-start", ["hardshell-watch.service"], "arg_not_allowed"),
+        ("timer-restart", ["hardshell-opsd.timer"], "arg_not_allowed"),
+        ("timer-restart", ["hardshell-broker.timer"], "arg_not_allowed"),
+        ("timer-restart", ["systemd-tmpfiles-clean.timer"], "arg_not_allowed"),
+        ("service-restart", ["hardshell-opsd.service"], "arg_not_allowed"),
+        ("service-restart", ["hardshell-executor.service"], "arg_not_allowed"),
+        ("service-start", ["sshd.service"], "arg_not_allowed"),
+        ("service-start", ["hardshell-watch.timer"], "arg_not_allowed"),
+        ("service-start", ["hardshell-watch"], "arg_not_allowed"),
+    ],
+)
+def test_arguments_are_validated_against_per_verb_enums(verb, args, code):
+    with pytest.raises(verbs.RequestInvalid) as exc:
+        verbs.validate_request(good_body(verb=verb, args=args))
+    assert exc.value.code == code
+
+
+def test_valid_requests_build_the_expected_fixed_commands():
+    paths = verbs.CommandPaths()
+    cases = {
+        ("sync-hardshell", ()): ["/usr/local/sbin/hardshell-ops", "sync-hardshell"],
+        ("reload-alerts", ()): ["/usr/local/sbin/hardshell-ops", "reload-alerts"],
+        ("apply-compose", ("freshrss",)): [
+            "/usr/local/sbin/hardshell-ops",
+            "apply-compose",
+            "freshrss",
+        ],
+        ("apply-monitoring", ()): [
+            "/home/shugo/hardshell/operations/monitoring/apply-monitoring.sh",
+            "--apply",
+            "--merge",
+        ],
+        ("timer-restart", ("hardshell-watch.timer",)): [
+            "/usr/bin/systemctl",
+            "restart",
+            "hardshell-watch.timer",
+        ],
+        ("service-start", ("hardshell-host-health.service",)): [
+            "/usr/bin/systemctl",
+            "start",
+            "hardshell-host-health.service",
+        ],
+    }
+    for (verb, args), argv in cases.items():
+        request = verbs.build_request(verb, list(args), requested_by="bot", reason="r", ref="x")
+        assert verbs.build_argv(request, paths) == argv
+
+
+@pytest.mark.parametrize(
+    ("changes", "code"),
+    [
+        ({"extra": 1}, "unknown_field"),
+        ({"reason": "x" * 501}, "reason_invalid"),
+        ({"reason": ""}, "reason_invalid"),
+        ({"reason": "   "}, "reason_invalid"),
+        ({"reason": "line\nbreak"}, "reason_invalid"),
+        ({"reason": "bidi ‮ trick"}, "reason_invalid"),
+        ({"reason": 5}, "reason_invalid"),
+        ({"ref": "x" * 201}, "ref_invalid"),
+        ({"ref": "bell\x07"}, "ref_invalid"),
+        ({"ref": None}, "ref_invalid"),
+        ({"requested_by": ""}, "requested_by_invalid"),
+        ({"requested_by": "a;b"}, "requested_by_invalid"),
+        ({"requested_by": "x" * 65}, "requested_by_invalid"),
+    ],
+)
+def test_text_fields_and_unknown_fields_are_validated(changes, code):
+    with pytest.raises(verbs.RequestInvalid) as exc:
+        verbs.validate_request(good_body(**changes))
+    assert exc.value.code == code
+
+
+def test_japanese_reasons_are_fine_and_missing_fields_are_not():
+    body = good_body(reason="監視タイマーが止まっているため再起動", ref="Orca item / PR #81")
+    assert verbs.validate_request(body).reason.startswith("監視")
+    for field in verbs.REQUEST_FIELDS:
+        partial = good_body()
+        del partial[field]
+        with pytest.raises(verbs.RequestInvalid, match="missing_field"):
+            verbs.validate_request(partial)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"not json",
+        b"[]",
+        b'"timer-restart"',
+        b"\xff\xfe",
+        b'{"verb": "timer-restart", "verb": "reload-alerts"}',
+        b'{"verb": NaN}',
+        b"[" * 100_000,
+    ],
+)
+def test_malformed_json_is_rejected(raw):
+    with pytest.raises(verbs.RequestInvalid):
+        verbs.parse_request(raw)
+
+
+# --------------------------------------------------- runner: the happy path
+def test_a_valid_request_runs_the_fixed_command_and_writes_a_result(ops):
+    request_id = ops.request("apply-compose", ("aoi-system",), ref="PR #81")
+    summary = ops.daemon().run_once()
+    assert summary.counts["ok"] == 1 and summary.exit_code == 0
+    assert ops.exec.calls == [
+        ([ops.config.wrapper_path, "apply-compose", "aoi-system"], 900.0),
+    ]
+    result = ops.result(request_id)
+    assert result["schema_version"] == "hardshell.ops-result/v1"
+    assert result["id"] == request_id
+    assert result["outcome"] == "ok" and result["exit_code"] == 0
+    assert result["verb"] == "apply-compose" and result["args"] == ["aoi-system"]
+    assert result["ref"] == "PR #81" and result["owner_uid"] == UID
+    assert len(result["sha256"]) == 64
+    assert result["output_tail"] == "done"
+    path = ops.config.dir("results") / f"{request_id}.json"
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o640
+    assert ops.where(request_id) == "done"
+    assert ops.config.dir("requests").exists() and not os.listdir(ops.config.dir("requests"))
+
+
+def test_each_verb_runs_exactly_its_fixed_argv(ops):
+    cases = [
+        ("sync-hardshell", (), [ops.config.wrapper_path, "sync-hardshell"]),
+        ("reload-alerts", (), [ops.config.wrapper_path, "reload-alerts"]),
+        ("apply-monitoring", (), [ops.config.monitoring_script, "--apply", "--merge"]),
+        ("timer-start", ("hardshell-host-health.timer",), None),
+        ("service-restart", ("hardshell-watch.service",), None),
+    ]
+    daemon = ops.daemon()
+    for verb, args, argv in cases:
+        ops.exec.calls.clear()
+        ops.request(verb, args)
+        daemon.run_once()
+        assert len(ops.exec.calls) == 1
+        if argv is not None:
+            assert ops.exec.calls[0][0] == argv
+    systemctl = ops.config.systemctl_path
+    assert ops.exec.calls[0][0] == [systemctl, "restart", "hardshell-watch.service"]
+
+
+def test_one_request_at_a_time_and_a_cap_per_run(ops):
+    ops.config = make_config(ops.root, max_files_per_run=2, rate_limit_per_hour=60)
+    ids = [ops.request() for _ in range(3)]
+    summary = ops.daemon().run_once()
+    assert summary.counts["ok"] == 2 and summary.pending == 1
+    assert len(ops.exec.calls) == 2
+    assert sorted(ops.where(i) for i in ids) == ["done", "done", "requests"]
+    ops.daemon().run_once()
+    assert len(ops.exec.calls) == 3
+
+
+def test_failed_and_timed_out_commands_are_reported_not_hidden(ops):
+    ops.exec.exit_code = 3
+    failed = ops.request("sync-hardshell", ())
+    ops.daemon().run_once()
+    assert ops.result(failed)["outcome"] == "failed"
+    assert ops.result(failed)["reason"] == "exit_3"
+    ops.exec.exit_code, ops.exec.timed_out = None, True
+    slow = ops.request("sync-hardshell", ())
+    summary = ops.daemon().run_once()
+    assert ops.result(slow)["outcome"] == "timeout"
+    assert summary.exit_code == 0  # a failed request is not a failed unit
+    assert ops.where(failed) == "done" and ops.where(slow) == "done"
+
+
+def test_result_output_is_redacted_and_bounded(ops):
+    ops.exec.output = (
+        "pulling image\n"
+        "DB_PASSWORD=hunter2\n"
+        "Authorization: Bearer abcdefghijklmnop1234\n"
+        "token ghp_abcdefghijklmnopqrstuvwxyz0123456789\n"
+        "git clone https://user:s3cret@example.com/x.git\n"
+        "bell\x07 ok\n" + "y" * 5000
+    )
+    request_id = ops.request("sync-hardshell", ())
+    ops.daemon().run_once()
+    tail = ops.result(request_id)["output_tail"]
+    assert len(tail) <= 2000
+    assert "hunter2" not in tail and "s3cret" not in tail and "ghp_" not in tail
+    assert "abcdefghijklmnop1234" not in tail and "\x07" not in tail
+    text = redact_output(ops.exec.output + "\n" + "z" * 10, limit=10_000)
+    assert "DB_PASSWORD=[redacted]" in text and "https://[redacted]@example.com" in text
+
+
+def test_untrusted_executables_are_not_run(ops):
+    wrapper = Path(ops.config.wrapper_path)
+    wrapper.chmod(0o777)  # group/other writable: root would run an attacker-edited script
+    request_id = ops.request("sync-hardshell", ())
+    ops.daemon().run_once()
+    assert ops.exec.calls == []
+    assert ops.result(request_id)["outcome"] == "failed"
+    assert ops.result(request_id)["reason"] == "executable_untrusted"
+    wrapper.chmod(0o755)
+    foreign = ops.daemon(trusted_uids=frozenset({UID + 1}))
+    ops.request("sync-hardshell", ())
+    foreign.run_once()
+    assert ops.exec.calls == []
+
+
+def test_apply_monitoring_script_must_not_be_a_symlink_or_foreign_owned(ops):
+    script = Path(ops.config.monitoring_script)
+    real = script.with_name("real.sh")
+    script.rename(real)
+    script.symlink_to(real)
+    ops.request("apply-monitoring", ())
+    ops.daemon().run_once()
+    assert ops.exec.calls == []
+    script.unlink()
+    real.rename(script)
+    ops.request("apply-monitoring", ())
+    ops.daemon(script_owner_uids=frozenset({UID + 1}), trusted_uids=frozenset({UID})).run_once()
+    assert ops.exec.calls == []
+    ops.request("apply-monitoring", ())
+    ops.daemon().run_once()
+    assert len(ops.exec.calls) == 1
+
+
+# ------------------------------------ runner: rejected content, never executed
+def test_invalid_requests_are_rejected_with_a_result_and_never_executed(ops):
+    names = {}
+    names["verb"] = new_name()
+    ops.put(names["verb"], good_body(verb="ufw", args=["allow", "22"]))
+    names["arg"] = new_name()
+    ops.put(names["arg"], good_body(verb="apply-compose", args=["nginx"]))
+    names["json"] = new_name()
+    ops.put(names["json"], b"{nope")
+    summary = ops.daemon().run_once()
+    assert ops.exec.calls == []
+    assert summary.counts["rejected"] == 3
+    expected = {"verb": "verb_not_allowed", "arg": "arg_not_allowed", "json": "invalid_json"}
+    for key, name in names.items():
+        request_id = name[: -len(".json")]
+        result = ops.result(request_id)
+        assert result["outcome"] == "rejected" and result["reason"] == expected[key]
+        assert ops.where(request_id) == "rejected"
+
+
+def test_oversized_requests_are_rejected_unread(ops):
+    name = new_name()
+    ops.put(name, b"{" + b" " * 8192 + b"}")
+    summary = ops.daemon().run_once()
+    assert summary.counts["rejected"] == 1 and ops.exec.calls == []
+    assert ops.result(name[:-5])["reason"] == "too_large"
+
+
+def test_stale_requests_expire_instead_of_running_late(ops):
+    request_id = ops.request()
+    ops.clock.offset = timedelta(seconds=ops.config.max_request_age_seconds + 120)
+    ops.daemon().run_once()
+    assert ops.exec.calls == []
+    assert ops.result(request_id)["reason"] == "expired"
+
+
+def test_a_reused_request_id_is_refused_and_keeps_the_original_result(ops):
+    request_id = ops.request()
+    ops.daemon().run_once()
+    original = ops.result(request_id)
+    ops.put(f"{request_id}.json", good_body(verb="sync-hardshell", args=[]))
+    ops.daemon().run_once()
+    assert len(ops.exec.calls) == 1
+    assert ops.result(request_id) == original
+
+
+# ----------------------------------- owner checks and symlink quarantine
+def test_files_owned_by_other_accounts_are_quarantined_and_not_answered(ops):
+    name = new_name()
+    ops.put(name, good_body())
+    summary = ops.daemon(owner_uids=frozenset({UID + 4242})).run_once()
+    assert summary.counts["quarantined"] == 1 and ops.exec.calls == []
+    assert ops.where(name[:-5]) == "quarantine"
+    with pytest.raises(client.ResultNotFoundError):
+        ops.result(name[:-5])
+    sidecar = [
+        json.loads(line) for line in ops.config.log_path.read_text().splitlines() if line.strip()
+    ]
+    assert any(r.get("reason") == "owner_not_allowed" for r in sidecar)
+
+
+def test_root_is_never_an_accepted_owner():
+    with pytest.raises(ValueError, match="root"):
+        OpsdConfig(allowed_owner_users=("root",))
+    with pytest.raises(ValueError, match="positive"):
+        OpsdConfig(allowed_owner_uids=frozenset({0}))
+    with pytest.raises(ValueError, match="root"):
+        OpsdConfig(script_owner_users=("root",))
+    uids = runner.resolve_uids(
+        ["root", "orca-control", "ghost"], [0, 7], {"root": 0, "orca-control": 981}.__getitem__
+    )
+    assert uids == frozenset({7, 981})
+
+
+def test_symlinks_are_quarantined_and_never_followed(ops):
+    secret = ops.root / "secret.json"
+    secret.write_text(json.dumps(good_body(verb="sync-hardshell", args=[])))
+    name = new_name()
+    (ops.config.dir("requests") / name).symlink_to(secret)
+    summary = ops.daemon().run_once()
+    assert summary.counts["quarantined"] == 1 and ops.exec.calls == []
+    quarantined = ops.config.dir("quarantine") / next(
+        iter(os.listdir(ops.config.dir("quarantine")))
+    )
+    assert quarantined.is_symlink()
+    assert ops.result(name[:-5])["reason"] == "symlink"
+    assert json.loads(secret.read_text())["verb"] == "sync-hardshell"
+
+
+def test_hard_links_fifos_directories_and_odd_names_are_quarantined(ops):
+    linked = new_name()
+    original = ops.put(linked, good_body())
+    os.link(original, ops.root / "keep-a-link")
+    fifo = new_name()
+    os.mkfifo(ops.config.dir("requests") / fifo)
+    directory = new_name()
+    (ops.config.dir("requests") / directory).mkdir()
+    odd = ["has space.json", "-abcdef.json", "ok.txt", "x" * 90 + ".json", "a.json"]
+    for name in odd:
+        ops.put(name, good_body())
+    summary = ops.daemon().run_once()
+    assert ops.exec.calls == []
+    assert summary.counts["quarantined"] == 3 + len(odd)
+    assert ops.result(linked[:-5])["reason"] == "hard_linked"
+    assert ops.result(fifo[:-5])["reason"] == "not_a_regular_file"
+    assert ops.result(directory[:-5])["reason"] == "not_a_regular_file"
+
+
+def test_dot_names_are_ignored_while_a_client_is_still_writing(ops):
+    ops.put(f".{new_name()}.tmp", b"{partial")
+    summary = ops.daemon().run_once()
+    assert sum(summary.counts.values()) == 0 and ops.exec.calls == []
+
+
+def test_a_file_swapped_after_the_claim_cannot_change_what_runs(ops):
+    request_id = ops.request("timer-restart", ("hardshell-watch.timer",))
+    daemon = ops.daemon()
+    original_inspect = daemon.inspect
+    held = {}
+
+    def inspect_then_tamper(path, original):
+        verdict = original_inspect(path, original)
+        # The requester kept a descriptor open; it rewrites the file after the read.
+        held["fd"] = os.open(path, os.O_WRONLY | os.O_TRUNC)
+        os.write(held["fd"], json.dumps(good_body(verb="sync-hardshell", args=[])).encode())
+        return verdict
+
+    daemon.inspect = inspect_then_tamper
+    daemon.run_once()
+    os.close(held["fd"])
+    assert ops.exec.calls[0][0][1:] == ["restart", "hardshell-watch.timer"]
+    assert ops.result(request_id)["verb"] == "timer-restart"
+
+
+def test_a_request_interrupted_in_work_is_quarantined_never_rerun(ops):
+    request_id = verbs.new_request_id()
+    stored = f"20261204T010203Z_deadbeef_{request_id}.json"
+    (ops.config.dir("work") / stored).write_bytes(json.dumps(good_body()).encode())
+    summary = ops.daemon().run_once()
+    assert ops.exec.calls == [] and summary.counts["unknown"] == 1
+    assert ops.result(request_id)["outcome"] == "unknown"
+    assert ops.where(request_id) == "quarantine"
+
+
+# ---------------------------------------------------------- the Stop Switch
+@pytest.mark.parametrize("which", [0, 1])
+def test_stop_files_halt_the_runner_before_any_claim(ops, which):
+    request_id = ops.request()
+    stop = ops.config.stop_files[which]
+    stop.write_text("")
+    summary = ops.daemon().run_once()
+    assert summary.halted_by == str(stop) and summary.exit_code == 0
+    assert ops.exec.calls == [] and ops.where(request_id) == "requests"
+    with pytest.raises(client.ResultNotFoundError):
+        ops.result(request_id)
+    stop.unlink()
+    ops.daemon().run_once()
+    assert len(ops.exec.calls) == 1 and ops.result(request_id)["outcome"] == "ok"
+
+
+def test_stop_switch_is_rechecked_right_before_the_command(ops):
+    request_id = ops.request()
+    daemon = ops.daemon()
+
+    class Switch:
+        calls = 0
+
+        def engaged(self):
+            self.calls += 1
+            return None if self.calls <= 2 else "/etc/hardshell-opsd/STOP"
+
+    daemon.kill_switch = Switch()
+    daemon.run_once()
+    assert ops.exec.calls == []
+    assert ops.result(request_id)["reason"] == "stop_switch"
+
+
+def test_requests_left_by_a_long_stop_expire_when_it_is_lifted(ops):
+    request_id = ops.request()
+    ops.config.stop_files[1].write_text("")
+    ops.daemon().run_once()
+    ops.config.stop_files[1].unlink()
+    ops.clock.offset = timedelta(hours=3)
+    ops.daemon().run_once()
+    assert ops.exec.calls == [] and ops.result(request_id)["reason"] == "expired"
+
+
+# --------------------------------------------------------------- rate limit
+def test_rate_limit_caps_executions_per_hour_across_runs(ops):
+    ops.config = make_config(ops.root, rate_limit_per_hour=3, max_request_age_seconds=86_400)
+    ids = []
+    for _ in range(5):
+        ids.append(ops.request())
+        ops.daemon().run_once()  # a fresh process each time: state must be persistent
+    outcomes = [ops.result(i)["outcome"] for i in ids]
+    assert outcomes == ["ok", "ok", "ok", "rate_limited", "rate_limited"]
+    assert len(ops.exec.calls) == 3
+    assert ops.result(ids[3])["reason"] == "rate_limit_exceeded"
+    assert ops.where(ids[3]) == "rejected"
+    ops.clock.offset = timedelta(minutes=61)
+    again = ops.request()
+    ops.daemon().run_once()
+    assert ops.result(again)["outcome"] == "ok" and len(ops.exec.calls) == 4
+
+
+def test_default_rate_limit_is_ten_per_hour(ops):
+    assert OpsdConfig().rate_limit_per_hour == 10
+    ops.config = make_config(ops.root, max_files_per_run=50)
+    ids = [ops.request() for _ in range(12)]
+    ops.daemon().run_once()
+    assert len(ops.exec.calls) == 10
+    outcomes = sorted(ops.result(i)["outcome"] for i in ids)
+    assert outcomes == ["ok"] * 10 + ["rate_limited"] * 2
+
+
+def test_rejected_requests_do_not_consume_the_rate_budget(ops):
+    ops.config = make_config(ops.root, rate_limit_per_hour=1)
+    for _ in range(3):
+        ops.put(new_name(), good_body(verb="ufw", args=[]))
+    ops.daemon().run_once()
+    good = ops.request()
+    ops.daemon().run_once()
+    assert ops.result(good)["outcome"] == "ok"
+
+
+def test_unreadable_rate_state_fails_closed(ops):
+    ops.config.rate_path.write_text("{corrupt")
+    request_id = ops.request()
+    ops.daemon().run_once()
+    assert ops.exec.calls == []
+    result = ops.result(request_id)
+    assert result["outcome"] == "rate_limited" and result["reason"] == "rate_state_unavailable"
+
+
+# ---------------------------------------------------- audit log and metrics
+def test_audit_log_records_intent_before_result_and_chains(ops):
+    first = ops.request("apply-compose", ("freshrss",), reason="mem_limit raised in PR #80")
+    ops.put(new_name(), good_body(verb="iptables", args=[]))
+    ops.daemon().run_once()
+    records = [json.loads(line) for line in ops.config.log_path.read_text().splitlines()]
+    events = [r["event"] for r in records]
+    assert sorted(events) == ["opsd.exec", "opsd.rejected", "opsd.result"]
+    assert events.index("opsd.exec") < events.index("opsd.result")  # intent before outcome
+    by_event = {r["event"]: r for r in records}
+    intent = by_event["opsd.exec"]
+    assert intent["id"] == first and intent["verb"] == "apply-compose"
+    assert intent["argv"] == [ops.config.wrapper_path, "apply-compose", "freshrss"]
+    assert intent["reason"] == "mem_limit raised in PR #80" and intent["owner_uid"] == UID
+    assert by_event["opsd.result"]["outcome"] == "ok"
+    assert by_event["opsd.rejected"]["reason"] == "verb_not_allowed"
+    assert verify_audit_chain(ops.config.log_path) == 3
+
+
+def test_nothing_runs_when_the_intent_cannot_be_logged(ops):
+    request_id = ops.request()
+    daemon = ops.daemon()
+    real = daemon.log.append
+
+    def append(event, **fields):
+        if event == "opsd.exec":
+            raise AuditUnavailable("disk full")
+        return real(event, **fields)
+
+    daemon.log.append = append
+    summary = daemon.run_once()
+    assert ops.exec.calls == []
+    assert summary.log_failed and summary.exit_code == 7
+    assert ops.result(request_id)["reason"] == "audit_unavailable"
+    assert ops.where(request_id) == "rejected"
+
+
+def test_counters_and_pushgateway_metrics_by_verb_and_outcome(ops):
+    ops.request("apply-compose", ("aoi-system",))
+    ops.request("reload-alerts", ())
+    ops.put(new_name(), good_body(verb="ufw", args=[]))
+    ops.daemon().run_once()
+    ops.exec.exit_code = 1
+    ops.request("reload-alerts", ())
+    ops.daemon().run_once()
+    counters = load_counters(ops.config)
+    assert counters == {
+        "apply-compose|ok": 1,
+        "reload-alerts|ok": 1,
+        "reload-alerts|failed": 1,
+        "invalid|rejected": 1,
+    }
+    text, url = ops.pushes[-1]
+    assert url == "http://127.0.0.1:9091"
+    assert 'hardshell_opsd_requests_total{verb="apply-compose",outcome="ok"} 1' in text
+    assert 'hardshell_opsd_requests_total{verb="reload-alerts",outcome="failed"} 1' in text
+    assert 'hardshell_opsd_requests_total{verb="invalid",outcome="rejected"} 1' in text
+    assert "hardshell_opsd_last_run_ok 1" in text and "ufw" not in text
+
+
+def test_halted_runs_are_visible_in_metrics():
+    text = render_metrics({}, kill_switch=True, pending=2, ok=True, ts=0)
+    assert "hardshell_opsd_kill_switch_engaged 1" in text
+    assert "hardshell_opsd_requests_pending 2" in text
+
+
+def test_status_is_read_only_and_reports_the_switch(ops):
+    ops.request()
+    ops.config.stop_files[0].write_text("")
+    status = runner.opsd_status(ops.config)
+    assert status["kill_switch"] == str(ops.config.stop_files[0])
+    assert status["queues"]["requests"] == 1 and ops.exec.calls == []
+    assert status["rate_limit"]["per_hour"] == 10
+
+
+# ---------------------------------------------------------- spool and config
+def test_spool_layout_refuses_open_or_foreign_directories(ops):
+    check_spool_layout(ops.config)
+    requests = ops.config.dir("requests")
+    requests.chmod(0o1770)  # group may list: members could read each other's requests
+    with pytest.raises(OpsdRefused, match="group-readable"):
+        check_spool_layout(ops.config)
+    requests.chmod(0o730)
+    with pytest.raises(OpsdRefused, match="sticky"):
+        check_spool_layout(ops.config)
+    requests.chmod(0o1733)
+    with pytest.raises(OpsdRefused, match="accessible by others"):
+        check_spool_layout(ops.config)
+    requests.chmod(0o1730)
+    ops.config.dir("work").chmod(0o750)
+    with pytest.raises(OpsdRefused, match="private"):
+        check_spool_layout(ops.config)
+    ops.config.dir("work").chmod(0o700)
+    ops.config.dir("results").chmod(0o770)
+    with pytest.raises(OpsdRefused, match="results"):
+        check_spool_layout(ops.config)
+    ops.config.dir("results").chmod(0o750)
+    ops.config.state_dir.chmod(0o755)
+    with pytest.raises(OpsdRefused, match="state"):
+        check_spool_layout(ops.config)
+    ops.config.state_dir.chmod(0o700)
+    with pytest.raises(OpsdRefused, match="not owned"):
+        check_spool_layout(ops.config, euid=UID + 1)
+    shutil.rmtree(ops.config.dir("done"))
+    ops.config.dir("done").symlink_to(ops.root / "etc")
+    with pytest.raises(OpsdRefused, match="not a directory"):
+        check_spool_layout(ops.config)
+
+
+def test_config_cannot_widen_the_verb_table_or_point_off_host():
+    with pytest.raises(ValueError):
+        OpsdConfig(verbs=["bash"])  # unknown key: forbidden
+    with pytest.raises(ValueError, match="loopback|127.0.0.1"):
+        OpsdConfig(pushgateway_url="http://10.0.0.5:9091")
+    with pytest.raises(ValueError, match="absolute"):
+        OpsdConfig(wrapper_path="hardshell-ops")
+    with pytest.raises(ValueError, match="stop file"):
+        OpsdConfig(stop_files=())
+    with pytest.raises(ValueError):
+        OpsdConfig(rate_limit_per_hour=0)
+
+
+def test_example_config_is_valid_and_matches_the_defaults(env):
+    example = json.loads(EXAMPLE.read_text())
+    defaults = OpsdConfig().model_copy(update={"pushgateway_url": "http://127.0.0.1:9091"})
+    assert OpsdConfig.model_validate(example) == defaults
+    path = env / "etc" / "opsd.json"
+    path.write_text(EXAMPLE.read_text())
+    path.chmod(0o644)
+    assert load_opsd_config(path, trusted_uids=(UID,)).rate_limit_per_hour == 10
+    path.chmod(0o666)
+    with pytest.raises(OpsdRefused):
+        load_opsd_config(path, trusted_uids=(UID,))
+    path.chmod(0o644)
+    with pytest.raises(OpsdRefused):
+        load_opsd_config(path, trusted_uids=(UID + 1,))
+
+
+# ------------------------------------------------------------------- client
+def test_client_writes_atomically_and_validates_before_writing(ops):
+    request = verbs.build_request(
+        "service-restart",
+        ["hardshell-watch.service"],
+        requested_by="orca-control",
+        reason="r",
+        ref="x",
+    )
+    request_id, path = client.submit_request(request, ops.config.spool_dir)
+    assert path.name == f"{request_id}.json" and verbs.valid_request_id(request_id)
+    assert [n for n in os.listdir(ops.config.dir("requests"))] == [path.name]
+    assert json.loads(path.read_text())["verb"] == "service-restart"
+    with pytest.raises(verbs.RequestInvalid):
+        verbs.build_request("ufw", ["allow"], requested_by="x", reason="r", ref="x")
+    with pytest.raises(client.ClientError):
+        client.submit_request(request, ops.root / "no-such-spool")
+
+
+def test_client_reads_results_safely(ops):
+    with pytest.raises(client.ResultNotFoundError):
+        client.read_result("20261204T000000Z-0123456789ab", ops.config.spool_dir)
+    for bad in ["../etc/passwd", "a/b", "", "x", ".hidden-id", "a" * 200]:
+        with pytest.raises(client.ClientError):
+            client.read_result(bad, ops.config.spool_dir)
+    target = ops.root / "elsewhere.json"
+    target.write_text("{}")
+    rid = "20261204T000000Z-aaaaaaaaaaaa"
+    (ops.config.dir("results") / f"{rid}.json").symlink_to(target)
+    with pytest.raises(client.ClientError):
+        client.read_result(rid, ops.config.spool_dir)
+    big = "20261204T000000Z-bbbbbbbbbbbb"
+    (ops.config.dir("results") / f"{big}.json").write_text("{" + " " * 70_000 + "}")
+    with pytest.raises(client.ClientError):
+        client.read_result(big, ops.config.spool_dir)
+
+
+def test_wait_for_result_polls_until_it_appears(ops):
+    request_id = ops.request()
+    ticks = iter(range(100))
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            ops.daemon().run_once()
+
+    result = client.wait_for_result(
+        request_id,
+        ops.config.spool_dir,
+        timeout=60,
+        interval=1,
+        sleep=sleep,
+        monotonic=lambda: float(next(ticks)),
+    )
+    assert result["outcome"] == "ok" and len(sleeps) == 2
+    with pytest.raises(client.ResultNotFoundError):
+        client.wait_for_result(
+            "20261204T000000Z-cccccccccccc",
+            ops.config.spool_dir,
+            timeout=1,
+            sleep=lambda s: None,
+            monotonic=lambda: float(next(ticks)),
+        )
+
+
+def test_cli_request_and_result_round_trip(ops):
+    cli = CliRunner()
+    spool = str(ops.config.spool_dir)
+    listing = cli.invoke(app, ["ops", "verbs"])
+    assert listing.exit_code == 0 and set(json.loads(listing.output)) == EXPECTED_VERBS
+    refused = cli.invoke(
+        app, ["ops", "request", "ufw", "allow", "--reason", "r", "--ref", "x", "--spool", spool]
+    )
+    assert refused.exit_code == 64
+    bad_arg = cli.invoke(
+        app,
+        [
+            "ops",
+            "request",
+            "apply-compose",
+            "nginx",
+            "--reason",
+            "r",
+            "--ref",
+            "x",
+            "--spool",
+            spool,
+        ],
+    )
+    assert bad_arg.exit_code == 64
+    no_reason = cli.invoke(app, ["ops", "request", "reload-alerts", "--ref", "x", "--spool", spool])
+    assert no_reason.exit_code == 64
+    assert os.listdir(ops.config.dir("requests")) == []
+    sent = cli.invoke(
+        app,
+        [
+            "ops",
+            "request",
+            "apply-compose",
+            "freshrss",
+            "--reason",
+            "mem",
+            "--ref",
+            "PR #80",
+            "--spool",
+            spool,
+        ],
+    )
+    assert sent.exit_code == 0
+    request_id = json.loads(sent.output.splitlines()[0])["id"]
+    pending = cli.invoke(app, ["ops", "result", request_id, "--spool", spool])
+    assert pending.exit_code == 3
+    ops.daemon().run_once()
+    done = cli.invoke(app, ["ops", "result", request_id, "--spool", spool])
+    assert done.exit_code == 0 and json.loads(done.output)["outcome"] == "ok"
+    ops.exec.exit_code = 2
+    second = cli.invoke(
+        app, ["ops", "request", "reload-alerts", "--reason", "r", "--ref", "x", "--spool", spool]
+    )
+    second_id = json.loads(second.output.splitlines()[0])["id"]
+    ops.daemon().run_once()
+    failed = cli.invoke(app, ["ops", "result", second_id, "--spool", spool])
+    assert failed.exit_code == 1
+    assert cli.invoke(app, ["ops", "result", "../x", "--spool", spool]).exit_code == 73
+
+
+# ------------------------------------------------- the real executor wrapper
+class FakePopen:
+    instances: list[FakePopen] = []
+    output = b""
+    hang = False
+
+    def __init__(self, argv, **kwargs):
+        self.argv, self.kwargs = argv, kwargs
+        self.pid = 4242
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, type(self).output)
+        os.close(write_fd)
+        self.stdout = os.fdopen(read_fd, "rb", buffering=0)
+        self.returncode = None
+        self.killed = False
+        type(self).instances.append(self)
+
+    def wait(self, timeout=None):
+        if type(self).hang and not self.killed:
+            raise subprocess.TimeoutExpired(self.argv, timeout)
+        self.returncode = -9 if self.killed else 0
+        return self.returncode
+
+
+def test_subprocess_executor_runs_without_a_shell_or_inherited_environment(monkeypatch):
+    FakePopen.instances, FakePopen.output, FakePopen.hang = [], b"line\n" * 4000, False
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    monkeypatch.setenv("SECRET_FROM_PARENT", "leak")
+    result = runner.SubprocessExecutor()(["/usr/bin/systemctl", "restart", "x.timer"], 5)
+    proc = FakePopen.instances[0]
+    assert proc.argv == ["/usr/bin/systemctl", "restart", "x.timer"]
+    assert proc.kwargs["shell"] is False and proc.kwargs["start_new_session"] is True
+    assert proc.kwargs["stdin"] == subprocess.DEVNULL and proc.kwargs["cwd"] == "/"
+    assert "SECRET_FROM_PARENT" not in proc.kwargs["env"]
+    assert result.exit_code == 0 and not result.timed_out
+    assert len(result.output) <= 8192
+
+
+def test_subprocess_executor_kills_the_whole_group_on_timeout(monkeypatch):
+    FakePopen.instances, FakePopen.output, FakePopen.hang = [], b"partial", True
+    killed = []
+
+    def killpg(pgid, sig):
+        killed.append((pgid, sig))
+        FakePopen.instances[0].killed = True
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(os, "killpg", killpg)
+    result = runner.SubprocessExecutor()(["/usr/local/sbin/hardshell-ops", "sync-hardshell"], 1)
+    assert result.timed_out and killed and killed[0][0] == 4242
+    monkeypatch.setattr(
+        subprocess, "Popen", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError())
+    )
+    missing = runner.SubprocessExecutor()(["/nope"], 1)
+    assert missing.exit_code is None and "FileNotFoundError" in missing.output
+
+
+# ---------------------------------------------- hardening receipt and units
+def _identity(members: list[str], uids: dict[str, int] | None = None) -> Identity:
+    names = {"orca-control": UID, **(uids or {})}
+    groups = {"hardshell-ops-req": os.getgid()}
+    return Identity(
+        uid_of=names.__getitem__,
+        gid_of=groups.__getitem__,
+        group_members=lambda name: members,
+    )
+
+
+ANALYZE = "→ Overall exposure level for hardshell-opsd.service: 2.0 OK :-)\n"
+
+
+class FakeSystemd:
+    def __init__(self, requests: str, log: Path, *, enabled: bool = False) -> None:
+        state = ("active", "enabled") if enabled else ("inactive", "disabled")
+        self.analyze = ANALYZE
+        self.log = log
+        self.lsattr = "-----a-------e------- {}\n"
+        self.service = {"User": "root", "Type": "oneshot", "LoadState": "loaded"}
+        self.units = {
+            n: {"LoadState": "loaded", "ActiveState": state[0], "UnitFileState": state[1]}
+            for n in ("hardshell-opsd.path", "hardshell-opsd.timer")
+        }
+        self.path_props = {"Unit": "hardshell-opsd.service", "Paths": requests}
+
+    def __call__(self, argv):
+        argv = list(argv)
+        if argv[:2] == ["systemd-analyze", "security"]:
+            return 0, self.analyze
+        if argv[0] == "lsattr":
+            return 0, self.lsattr.format(argv[-1])
+        if argv[:4] == ["systemctl", "show", "--value", "-p"]:
+            prop, unit = argv[4], argv[5]
+            if prop == "InaccessiblePaths":
+                return 0, "\n"
+            if unit == "hardshell-opsd.service":
+                return 0, self.service[prop] + "\n"
+            if prop in self.path_props and unit == "hardshell-opsd.path":
+                return 0, self.path_props[prop] + "\n"
+            return 0, self.units[unit][prop] + "\n"
+        raise AssertionError(argv)
+
+
+def _receipt(ops: Setup, *, enabled=False, systemd=None, identity=None, **config) -> dict:
+    cfg = make_config(
+        ops.root,
+        allowed_owner_users=("orca-control",),
+        allowed_owner_uids=frozenset(),
+        **config,
+    )
+    cfg = cfg.model_copy(update={"stop_files": OpsdConfig().stop_files})
+    ops.config.log_path.touch()
+    ops.config.log_path.chmod(0o640)
+    path = ops.root / "etc" / "opsd.json"
+    path.write_text(cfg.model_dump_json())
+    path.chmod(0o644)
+    ops.config.dir("requests").chmod(0o1730)
+    ops.config.dir("results").chmod(hardening.RESULTS_MODE)
+    ops.config = cfg
+    return build_receipt(
+        config_path=path,
+        runner=systemd or FakeSystemd(str(cfg.dir("requests")), cfg.log_path, enabled=enabled),
+        identity=identity or _identity(["orca-control"]),
+        trusted_uids=(UID,),
+        now=datetime(2026, 12, 4, tzinfo=UTC),
+        enabled=enabled,
+        root_uid=UID,
+    )
+
+
+def _statuses(receipt: dict) -> dict[str, str]:
+    return {c["name"]: c["status"] for c in receipt["checks"]}
+
+
+def test_receipt_passes_on_an_inert_install(ops):
+    receipt = _receipt(ops)
+    statuses = _statuses(receipt)
+    assert receipt["schema_version"] == "hardshell.opsd-hardening-receipt/v1"
+    assert receipt["queue_enabled"] is False
+    # Host-dependent: the real /etc/aoifuture and /etc/hardshell-opsd.
+    statuses.pop("stop_paths")
+    assert statuses == {
+        "systemd_analyze_security": "pass",
+        "service_identity": "pass",
+        "verb_table": "pass",
+        "trigger_units": "pass",
+        "spool_layout": "pass",
+        "requester_group": "pass",
+        "audit_log": "pass",
+        "executables": "pass",
+    }, receipt["checks"]
+
+
+def test_receipt_demands_the_queue_be_off_unless_enabled(ops):
+    live = FakeSystemd(str(ops.config.dir("requests")), ops.config.log_path, enabled=True)
+    inert_vs_live = _statuses(_receipt(ops, systemd=live, enabled=False))
+    assert inert_vs_live["trigger_units"] == "fail"
+    inert = FakeSystemd(str(ops.config.dir("requests")), ops.config.log_path, enabled=False)
+    assert _statuses(_receipt(ops, systemd=inert, enabled=True))["trigger_units"] == "fail"
+    enabled = FakeSystemd(str(ops.config.dir("requests")), ops.config.log_path, enabled=True)
+    assert _statuses(_receipt(ops, systemd=enabled, enabled=True))["trigger_units"] == "pass"
+    wrong_path = FakeSystemd("/somewhere/else", ops.config.log_path, enabled=True)
+    assert _statuses(_receipt(ops, systemd=wrong_path, enabled=True))["trigger_units"] == "fail"
+
+
+def test_receipt_flags_exposure_group_log_and_spool_problems(ops):
+    systemd = FakeSystemd(str(ops.config.dir("requests")), ops.config.log_path)
+    systemd.analyze = ANALYZE.replace("2.0 OK", "2.1 OK")
+    systemd.service["User"] = "shugo"
+    systemd.lsattr = "--------------e------- {}\n"
+    statuses = _statuses(_receipt(ops, systemd=systemd))
+    assert statuses["systemd_analyze_security"] == "fail"
+    assert statuses["service_identity"] == "fail"
+    assert statuses["audit_log"] == "fail"
+    login = _statuses(_receipt(ops, identity=_identity(["orca-control", "shugo"], {"shugo": 1000})))
+    assert login["requester_group"] == "fail"
+    root = _statuses(_receipt(ops, identity=_identity(["root"], {"root": 0})))
+    assert root["requester_group"] == "fail"
+    ops.config.dir("requests").chmod(0o1770)
+    cfg_path = ops.root / "etc" / "opsd.json"
+    receipt = build_receipt(
+        config_path=cfg_path,
+        runner=FakeSystemd(str(ops.config.dir("requests")), ops.config.log_path),
+        identity=_identity(["orca-control"]),
+        trusted_uids=(UID,),
+        root_uid=UID,
+    )
+    assert _statuses(receipt)["spool_layout"] == "fail"
+
+
+def test_receipt_flags_stop_paths_and_untrusted_executables(ops):
+    cfg = make_config(ops.root)
+    systemd = FakeSystemd(str(cfg.dir("requests")), cfg.log_path)
+    missing = check_stop_paths(cfg, "hardshell-opsd.service", systemd)
+    assert missing.ok is False and "missing /etc/aoifuture/hardshell-ops.STOP" in missing.detail
+    hidden = lambda argv: (0, "/etc/aoifuture\n")  # noqa: E731
+    cfg2 = cfg.model_copy(update={"stop_files": OpsdConfig().stop_files})
+    result = check_stop_paths(cfg2, "hardshell-opsd.service", hidden)
+    assert result.ok is False and "hidden from the service" in result.detail
+    Path(ops.config.wrapper_path).chmod(0o777)
+    assert _statuses(_receipt(ops))["executables"] == "fail"
+
+
+def test_the_service_unit_is_a_bounded_root_oneshot():
+    text = SERVICE.read_text()
+    assert "Type=oneshot" in text and "User=root" in text
+    assert "NoNewPrivileges=yes" in text and "ProtectSystem=strict" in text
+    assert "IPAddressDeny=any" in text and "IPAddressAllow=127.0.0.1" in text
+    assert "RestrictAddressFamilies=AF_UNIX AF_INET\n" in text
+    # No [Install] section: only the path unit and the timer can start it.
+    assert not any(line.strip() == "[Install]" for line in text.splitlines())
+    exec_start = next(ln for ln in text.splitlines() if ln.startswith("ExecStart="))
+    assert exec_start == (
+        "ExecStart=/opt/hardshell-executor/venv/bin/hardshell opsd run-once "
+        "--config /etc/hardshell-opsd/opsd.json"
+    )
+    caps = next(ln for ln in text.splitlines() if ln.startswith("CapabilityBoundingSet="))
+    for forbidden in (
+        "SYS_ADMIN",
+        "NET_ADMIN",
+        "SYS_MODULE",
+        "SYS_PTRACE",
+        "CHOWN",
+        "KILL",
+        "NET_RAW",
+    ):
+        assert forbidden not in caps
+
+
+def test_path_and_timer_units_trigger_the_service_and_are_not_self_enabling():
+    path = PATH_UNIT.read_text()
+    assert "PathChanged=/var/spool/hardshell-ops/requests" in path
+    assert "Unit=hardshell-opsd.service" in path and "TriggerLimitBurst=" in path
+    timer = TIMER.read_text()
+    assert "OnBootSec=" in timer and "Unit=hardshell-opsd.service" in timer
+
+
+def test_group_and_spool_modes_match_the_design():
+    assert "RESULTS_MODE = 0o2750" in Path(hardening.__file__).read_text()
+    assert SYSUSERS.read_text().count("g hardshell-ops-req -") == 1
+    assert "m orca-control" not in SYSUSERS.read_text()  # never implicit
+    rules = {
+        line.split()[1]: line.split()
+        for line in TMPFILES.read_text().splitlines()
+        if line.startswith("d ")
+    }
+    spool = "/var/spool/hardshell-ops"
+    assert rules[f"{spool}/requests"][2:5] == ["1730", "root", "hardshell-ops-req"]
+    assert rules[f"{spool}/results"][2:5] == ["2750", "root", "hardshell-ops-req"]
+    for name in ("work", "done", "rejected", "quarantine"):
+        assert rules[f"{spool}/{name}"][2:5] == ["0700", "root", "root"]
+    assert rules[f"{spool}/work"][5] == "-"  # in-flight files never age out
+    assert rules["/var/lib/hardshell-opsd"][2] == "0700"
+
+
+def _install(*flags: str) -> subprocess.CompletedProcess:
+    # Always --dry-run: it only prints; it cannot touch this host.
+    return subprocess.run(
+        ["bash", str(INSTALL), "--dry-run", *flags],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_installer_ships_inert_and_enables_only_with_its_own_flag():
+    plain = _install()
+    assert plain.returncode == 0, plain.stderr
+    assert "systemctl enable" not in plain.stdout and "systemctl start" not in plain.stdout
+    assert "NOT enabled or started" in plain.stdout
+    assert "usermod -aG hardshell-ops-req orca-control" in plain.stdout
+    assert "chattr +a /var/log/hardshell-opsd/opsd.jsonl" in plain.stdout
+    assert "Rollback:" in plain.stdout and "hardshell-opsd.path" in plain.stdout
+    assert "shugo" not in plain.stdout.split("Rollback:")[0].replace("/home/shugo", "")
+    enabled = _install("--enable-queue")
+    assert enabled.returncode == 0, enabled.stderr
+    assert "systemctl enable --now hardshell-opsd.path hardshell-opsd.timer" in enabled.stdout
+    assert enabled.stdout.index("--disabled") < enabled.stdout.index("systemctl enable")
+
+
+def test_installer_verify_prints_the_checks_and_the_right_receipt_flag():
+    inert = _install("--verify")
+    assert inert.returncode == 0, inert.stderr
+    assert "systemd-analyze security" not in inert.stderr
+    assert "hardening-receipt" in inert.stdout and "--disabled" in inert.stdout
+    assert "NOT enabled and NOT active (inert)" in inert.stdout
+    live = _install("--verify", "--enable-queue")
+    assert "--enabled" in live.stdout and "enabled and active" in live.stdout
+    assert _install("--verify", "--threshold", "nope").returncode == 64
+    assert _install("--bogus").returncode == 64

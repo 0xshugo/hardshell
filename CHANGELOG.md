@@ -34,6 +34,21 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Ops request queue (shipped disabled)**: a root-side queue so the bot can run the
+  pre-approved Tier-1 operations without waiting for a human. `orca-control` drops a
+  JSON request (`hardshell ops request <verb> [args] --reason ... --ref ...`) into
+  `/var/spool/hardshell-ops/requests` (1730, group `hardshell-ops-req`); the hardened
+  root oneshot `hardshell-opsd` (`.path`-triggered, systemd-analyze 2.0 OK) claims it
+  with the broker's private-rename, owner and symlink checks, validates it against a
+  fixed 8-verb allowlist (`sync-hardshell`, `reload-alerts`, `apply-compose
+  <svc>`, `apply-monitoring`, `timer-start|restart`, `service-start|restart`) with
+  per-verb argument enums, honours both Stop Switch files, applies a persistent
+  10/hour rate limit and writes `results/<id>.json`, a hash-chained append-only audit
+  log and Pushgateway counters by verb and outcome. `hardshell ops result <id>` reads
+  the answer back. `operations/install-hardshell-opsd.sh` supports `--dry-run`,
+  `--verify` (hardening receipt) and prints the rollback; enabling is a separate
+  `--enable-queue`. Threat model, audit trail and the Stop Switch:
+  `docs/ops/ops-request-queue.md`.
 - `hardshell executor serve|submit|audit-verify`: HCAP G2 executor daemon skeleton
   on a peer-credential-checked unix socket. Dry-run by default; adds size and rate
   limits, a durable apply quota, a kill switch (`hardshell-ops.STOP` plus its own

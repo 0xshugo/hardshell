@@ -1,0 +1,21 @@
+{
+  "schema_version": "hardshell.opsd/v1",
+  "spool_dir": "/var/spool/hardshell-ops",
+  "state_dir": "/var/lib/hardshell-opsd",
+  "log_path": "/var/log/hardshell-opsd/opsd.jsonl",
+  "stop_files": [
+    "/etc/aoifuture/hardshell-ops.STOP",
+    "/etc/hardshell-opsd/STOP"
+  ],
+  "allowed_owner_users": ["orca-control"],
+  "allowed_owner_uids": [],
+  "script_owner_users": ["shugo"],
+  "max_file_bytes": 4096,
+  "max_files_per_run": 10,
+  "max_request_age_seconds": 3600,
+  "rate_limit_per_hour": 10,
+  "wrapper_path": "/usr/local/sbin/hardshell-ops",
+  "systemctl_path": "/usr/bin/systemctl",
+  "monitoring_script": "/home/shugo/hardshell/operations/monitoring/apply-monitoring.sh",
+  "pushgateway_url": "http://127.0.0.1:9091"
+}

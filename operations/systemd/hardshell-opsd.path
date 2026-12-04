@@ -1,0 +1,22 @@
+# Runs hardshell-opsd.service when the request spool changes. NOT enabled by the
+# installer: enabling the queue is a separate explicit step
+# (operations/install-hardshell-opsd.sh --enable-queue; docs/ops/ops-request-queue.md).
+#
+# PathChanged= on the directory fires on create, close-after-write and rename into
+# it. The client writes under a dot-name and renames into place; the runner ignores
+# dot-names, so a half-written request is never read.
+[Unit]
+Description=Watch the Hardshell ops request spool
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/ops-request-queue.md
+ConditionPathExists=/etc/hardshell-opsd/opsd.json
+
+[Path]
+PathChanged=/var/spool/hardshell-ops/requests
+Unit=hardshell-opsd.service
+# A flood of requests cannot spin the runner: the rate limit (10/hour) and
+# max_files_per_run bound what a run does, and this bounds how often it starts.
+TriggerLimitIntervalSec=60s
+TriggerLimitBurst=20
+
+[Install]
+WantedBy=paths.target

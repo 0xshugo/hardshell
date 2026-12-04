@@ -1,0 +1,9 @@
+# /etc/sysusers.d/hardshell-opsd.conf
+# Write-only requester group for the ops request spool
+# (/var/spool/hardshell-ops/requests is 1730 root:hardshell-ops-req): members can
+# create request files there but cannot list, read back or remove anyone else's, and
+# can read results. It ships EMPTY. orca-control is added by
+# operations/install-hardshell-opsd.sh (usermod -aG), never by this file, so a
+# missing account is never created implicitly. Login users, including shugo, are
+# never members, and the runner rejects request files they own even if they got in.
+g hardshell-ops-req -

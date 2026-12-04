@@ -1,0 +1,14 @@
+# Backstop for hardshell-opsd.path: picks up requests that landed while a run was
+# in progress, and ones left behind by a Stop Switch that has since been removed.
+# NOT enabled by the installer (see hardshell-opsd.path). An empty run is a no-op.
+[Unit]
+Description=Backstop for the Hardshell ops request runner
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/ops-request-queue.md
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+Unit=hardshell-opsd.service
+
+[Install]
+WantedBy=timers.target

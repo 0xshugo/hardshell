@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# One-time root setup for the ops request queue (hardshell-opsd.service/.path/.timer).
+# Install the executor first (operations/install-hardshell-executor.sh): it provides
+# the root-owned venv the runner starts from.
+#
+# Review, then run from a reviewed checkout (Shugo or hardshell-ops only):
+#   sudo operations/install-hardshell-opsd.sh --dry-run
+#   sudo operations/install-hardshell-opsd.sh                    # inert install
+#   sudo operations/install-hardshell-opsd.sh --verify           # inert receipt
+#
+# Turning the queue ON is a separate, explicit step (nothing else enables it):
+#   sudo operations/install-hardshell-opsd.sh --enable-queue --dry-run
+#   sudo operations/install-hardshell-opsd.sh --enable-queue
+#   sudo operations/install-hardshell-opsd.sh --enable-queue --verify
+#
+# What it does (idempotent):
+#   1. sysusers: write-only requester group hardshell-ops-req (created EMPTY)
+#   2. tmpfiles: /etc/hardshell-opsd (root), spool (requests 1730 root:req,
+#      results 2750 root:req, work/done/rejected/quarantine 0700 root), state dir
+#      0700, log dir 0750
+#   3. example config -> /etc/hardshell-opsd/opsd.json ONLY if absent
+#   4. audit log with the append-only inode flag (chattr +a)
+#   5. unit files (.service + .path + .timer) + systemctl daemon-reload
+#   6. adds orca-control (and only orca-control) to hardshell-ops-req. Running
+#      processes keep their old groups: restart the Orca bot service afterwards.
+#   With --enable-queue only: systemctl enable --now hardshell-opsd.path .timer, after
+#   the inert receipt passes (it refuses to enable an install that does not verify).
+#
+# --dry-run prints every step above without changing anything.
+# --verify runs read-only checks and writes a JSON hardening receipt (default
+# /var/lib/hardshell-opsd/hardening-receipt.json): systemd-analyze security <= 2.0 and
+# "OK", oneshot unit, the verb table self-check, trigger units (inert, or live with
+# --enable-queue), spool owners and modes, the requester group holding only allow-listed
+# accounts (never root or shugo), both STOP paths configured and visible, the audit log
+# append-only, and the three programs a verb can reach root-controlled.
+#
+# What it never does: write a request, run a verb, add a login user (shugo) to any
+# group, touch sshd, the firewall, sudoers or packages, or enable anything without
+# --enable-queue.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SRC_UNIT="$SCRIPT_DIR/systemd/hardshell-opsd.service"
+SRC_PATH="$SCRIPT_DIR/systemd/hardshell-opsd.path"
+SRC_TIMER="$SCRIPT_DIR/systemd/hardshell-opsd.timer"
+SRC_SYSUSERS="$SCRIPT_DIR/systemd/hardshell-opsd.sysusers"
+SRC_TMPFILES="$SCRIPT_DIR/systemd/hardshell-opsd.tmpfiles"
+SRC_CONFIG="$SCRIPT_DIR/systemd/hardshell-opsd.example.json"
+
+UNIT_NAME=hardshell-opsd.service
+PATH_NAME=hardshell-opsd.path
+TIMER_NAME=hardshell-opsd.timer
+UNIT=/etc/systemd/system/$UNIT_NAME
+PATH_UNIT=/etc/systemd/system/$PATH_NAME
+TIMER_UNIT=/etc/systemd/system/$TIMER_NAME
+SYSUSERS=/etc/sysusers.d/hardshell-opsd.conf
+TMPFILES=/etc/tmpfiles.d/hardshell-opsd.conf
+ETC_DIR=/etc/hardshell-opsd
+CONFIG=$ETC_DIR/opsd.json
+VENV=/opt/hardshell-executor/venv
+OPSD_LOG=/var/log/hardshell-opsd/opsd.jsonl
+REQUESTER_USER=orca-control
+REQUESTER_GROUP=hardshell-ops-req
+RECEIPT=/var/lib/hardshell-opsd/hardening-receipt.json
+THRESHOLD=2.0
+
+DRY_RUN=0
+VERIFY=0
+ENABLE_QUEUE=0
+
+usage() {
+  cat <<EOF
+Usage: sudo $0 [--enable-queue] [--dry-run]
+       sudo $0 --verify [--enable-queue] [--receipt PATH] [--threshold SCORE] [--dry-run]
+
+  --dry-run            print every step without changing anything (root not required)
+  --enable-queue       also enable and start $PATH_NAME and $TIMER_NAME (default: installed
+                       but NOT enabled). With --verify: check the live state instead of
+                       checking that the queue is inert
+  --verify             read-only post-install checks; writes a JSON receipt, exit 6 on failure
+  --receipt PATH       receipt path for --verify (default $RECEIPT)
+  --threshold SCORE    max systemd-analyze security exposure for --verify (default $THRESHOLD)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1 ;;
+    --verify) VERIFY=1 ;;
+    --enable-queue) ENABLE_QUEUE=1 ;;
+    --receipt) RECEIPT="${2:?--receipt needs a path}"; shift ;;
+    --threshold) THRESHOLD="${2:?--threshold needs a score}"; shift ;;
+    -h | --help) usage; exit 0 ;;
+    *) echo "unknown option: $1" >&2; usage >&2; exit 64 ;;
+  esac
+  shift
+done
+
+run() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run]'
+    printf ' %q' "$@"
+    printf '\n'
+  else
+    "$@"
+  fi
+}
+
+step() {
+  printf '==> %s\n' "$*"
+}
+
+if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+  echo "must run as root (or pass --dry-run)" >&2
+  exit 1
+fi
+
+receipt_state_flag() {
+  if [[ "$ENABLE_QUEUE" -eq 1 ]]; then echo --enabled; else echo --disabled; fi
+}
+
+run_receipt() {
+  run "$VENV/bin/hardshell" opsd hardening-receipt \
+    --config "$CONFIG" --unit "$UNIT_NAME" --path-unit "$PATH_NAME" --timer-unit "$TIMER_NAME" \
+    --threshold "$THRESHOLD" --receipt "$RECEIPT" "$1"
+}
+
+# ----------------------------------------------------------------- --verify
+if [[ "$VERIFY" -eq 1 ]]; then
+  if [[ ! "$THRESHOLD" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "--threshold must be a number" >&2
+    exit 64
+  fi
+  step "verify: read-only hardening checks for $UNIT_NAME (threshold $THRESHOLD, label OK)"
+  step "verify: oneshot unit; verb table self-check (no forbidden words, closed enums)"
+  if [[ "$ENABLE_QUEUE" -eq 1 ]]; then
+    step "verify: $PATH_NAME and $TIMER_NAME enabled and active, watching /var/spool/hardshell-ops/requests"
+  else
+    step "verify: $PATH_NAME and $TIMER_NAME installed but NOT enabled and NOT active (inert)"
+  fi
+  step "verify: spool requests 1730 root:$REQUESTER_GROUP, results 2750, private dirs 0700, log 0750"
+  step "verify: $REQUESTER_GROUP has only allow-listed accounts (never root or a login user)"
+  step "verify: both STOP paths configured, root-controlled and visible to the unit"
+  step "verify: $OPSD_LOG is append-only (chattr +a)"
+  step "verify: wrapper, systemctl and apply-monitoring.sh are root-controlled"
+  step "verify: write receipt $RECEIPT"
+  if [[ "$DRY_RUN" -eq 0 && ! -x "$VENV/bin/hardshell" ]]; then
+    echo "missing $VENV/bin/hardshell; install the executor first" >&2
+    exit 1
+  fi
+  run_receipt "$(receipt_state_flag)"
+  exit 0
+fi
+
+# ------------------------------------------------------------------ install
+step "0. preflight: source files present; executor install provides $VENV"
+for f in "$SRC_UNIT" "$SRC_PATH" "$SRC_TIMER" "$SRC_SYSUSERS" "$SRC_TMPFILES" "$SRC_CONFIG"; do
+  [[ -f "$f" ]] || { echo "missing source file: $f" >&2; exit 1; }
+done
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  getent passwd "$REQUESTER_USER" >/dev/null || {
+    echo "user $REQUESTER_USER missing: nothing to grant the queue to" >&2
+    exit 1
+  }
+  [[ -x "$VENV/bin/hardshell" ]] || {
+    echo "missing $VENV/bin/hardshell: run install-hardshell-executor.sh --wheel first" >&2
+    exit 1
+  }
+  [[ -x /usr/local/sbin/hardshell-ops ]] || {
+    echo "warning: /usr/local/sbin/hardshell-ops not found; wrapper verbs will fail until it is installed" >&2
+  }
+fi
+
+# 1. Identity: the requester group only (created empty).
+step "1. identity: write-only requester group $REQUESTER_GROUP (created empty)"
+run install -d -m 0755 -o root -g root "$(dirname "$SYSUSERS")"
+run install -m 0644 -o root -g root "$SRC_SYSUSERS" "$SYSUSERS"
+run systemd-sysusers "$SYSUSERS"
+
+# 2. Directories: root-owned config, spool, state and log.
+step "2. directories via tmpfiles"
+run install -d -m 0755 -o root -g root "$(dirname "$TMPFILES")"
+run install -m 0644 -o root -g root "$SRC_TMPFILES" "$TMPFILES"
+run systemd-tmpfiles --create "$TMPFILES"
+
+# 3. Config: never overwrite an operator-edited file.
+if [[ -e "$CONFIG" ]]; then
+  step "3. config: keeping existing $CONFIG"
+else
+  step "3. config: install example as $CONFIG"
+  run install -m 0644 -o root -g root "$SRC_CONFIG" "$CONFIG"
+fi
+
+# 4. Audit log with the append-only flag, so the runner can add but not rewrite.
+if [[ -e "$OPSD_LOG" ]]; then
+  step "4. audit log: keeping existing $OPSD_LOG, ensuring append-only"
+else
+  step "4. audit log: create $OPSD_LOG append-only"
+  run install -m 0640 -o root -g root /dev/null "$OPSD_LOG"
+fi
+run chattr +a "$OPSD_LOG"
+
+# 5. Units, installed but not enabled or started.
+step "5. units $UNIT + $PATH_UNIT + $TIMER_UNIT + daemon-reload (not enabled, not started)"
+run install -m 0644 -o root -g root "$SRC_UNIT" "$UNIT"
+run install -m 0644 -o root -g root "$SRC_PATH" "$PATH_UNIT"
+run install -m 0644 -o root -g root "$SRC_TIMER" "$TIMER_UNIT"
+run systemctl daemon-reload
+
+# 6. The requester. Only orca-control; never a login user.
+step "6. requester: add $REQUESTER_USER to $REQUESTER_GROUP (restart its service to pick it up)"
+run usermod -aG "$REQUESTER_GROUP" "$REQUESTER_USER"
+
+# 7. Enable, only on explicit request and only if the inert install verifies.
+if [[ "$ENABLE_QUEUE" -eq 1 ]]; then
+  if [[ "$DRY_RUN" -eq 0 ]] && systemctl is-enabled --quiet "$PATH_NAME"; then
+    step "7. queue: $PATH_NAME already enabled"
+  else
+    step "7. queue: inert receipt must pass before enabling"
+    run_receipt --disabled
+    step "7. queue: enable and start $PATH_NAME and $TIMER_NAME"
+    run systemctl enable --now "$PATH_NAME" "$TIMER_NAME"
+  fi
+else
+  step "7. queue: NOT enabled (pass --enable-queue; nothing will run requests yet)"
+fi
+
+cat <<EOF
+
+Done$([[ "$DRY_RUN" -eq 1 ]] && echo " (dry-run: nothing changed)").
+$([[ "$ENABLE_QUEUE" -eq 1 ]] && echo "The queue is ENABLED (--enable-queue): requests are now run." || echo "The units are installed but NOT enabled or started: requests can be written into
+the spool, but nothing reads them until the queue is enabled.")
+
+Next:
+  1. restart the Orca bot service so $REQUESTER_USER picks up the new group
+  2. sudo $0 --verify$([[ "$ENABLE_QUEUE" -eq 1 ]] && echo " --enable-queue")   (writes $RECEIPT)$([[ "$ENABLE_QUEUE" -eq 0 ]] && printf '\n  3. to turn the queue on:  sudo %s --enable-queue --dry-run, then without --dry-run' "$0")
+
+Stop Switch (either file halts the runner before the next request; docs/ops/ops-request-queue.md):
+  sudo touch /etc/aoifuture/hardshell-ops.STOP
+  sudo touch $ETC_DIR/STOP
+
+Rollback:
+  sudo systemctl disable --now $PATH_NAME $TIMER_NAME
+  sudo gpasswd -d $REQUESTER_USER $REQUESTER_GROUP
+  sudo rm -f $UNIT $PATH_UNIT $TIMER_UNIT && sudo systemctl daemon-reload
+  sudo rm -f $SYSUSERS $TMPFILES
+  # keep /var/spool/hardshell-ops (done/rejected/quarantine/results) and $OPSD_LOG as evidence
+EOF

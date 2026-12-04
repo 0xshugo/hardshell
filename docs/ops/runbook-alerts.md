@@ -17,6 +17,7 @@ Discord に届く Prometheus アラートを受けたときに、誰が・何分
 |---|---|---|
 | **bot**（Orca の `Security check VPS`、ユーザー `orca-control`） | 下記の診断コマンド、`/var/lib/hardshell-shared/` の読み取り、Prometheus `127.0.0.1:9099` / Alertmanager `127.0.0.1:9093` の GET、`docker ps` / `inspect` / `stats`、PR 作成、Linear `AOI` / Orca Item 起票 | sudo、`journalctl`（`systemd-journal` 非所属）、`/home/shugo` の読み取り、docker recreate、Alertmanager の silence 作成 |
 | **あらもと wrapper**（`sudo /usr/local/sbin/hardshell-ops`） | `status` / `audit-fw`（read-only）、`sync-hardshell`（マージ済み `main` の fast-forward）、`reload-alerts`（promtool 合格後に HUP）、`apply-compose <secfeed-autonomous-shadow\|freshrss\|umwelt-mvp\|aoi-system>` | 任意コマンド、`systemctl restart`、上記 4 サービス以外の compose。kill switch（`/etc/aoifuture/hardshell-ops.STOP`）が ON なら書き込み系は exit 78 |
+| **ops request queue**（`hardshell ops request <verb> ...`、root `hardshell-opsd`。有効化後） | Tier 1 の 8 verb のみ（wrapper の `sync-hardshell` / `reload-alerts` / `apply-compose`、`apply-monitoring.sh --apply --merge`、hardshell-* タイマー/サービスの start/restart）。結果は `hardshell ops result <id>`。10 件/時間、Stop Switch で停止 | 上記以外すべて。詳細: [`ops-request-queue.md`](ops-request-queue.md) |
 | **Shugo sudo** | 上記以外すべて（`systemctl`、`journalctl`、cron、drop-in、Coolify、イメージ更新プレイブック） | — |
 
 ### Tier（delegation-policy.md の要約）
