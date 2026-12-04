@@ -1,6 +1,6 @@
 # RSI stage 0 — Security check VPS (specification)
 
-Status: **specification only. Nothing here is implemented or enabled.** No code, config, timer or systemd change is part of this document. Stage 0 means "score and log, change nothing".
+Status: **specification, plus the stage-0 data collection described in §10** (the seeded ledger and the read-only score report). Stages 1 and 2 are not implemented or enabled. No timer, service or systemd change is part of this document. Stage 0 means "score and log, change nothing".
 Scope: the HardShell operations bot `Security check VPS` (Orca, user `orca-control`) and the detection and reporting rules it operates on this VPS.
 Origin: request from Shugo via あらもと (approved). Pattern borrowed from aoi-nexus `docs/rsi.md` and `docs/governance.md` (immutable scope), adapted to this bot.
 Related: [`../ops/runbook-alerts.md`](../ops/runbook-alerts.md) (SLAs, Needs-you escalation), [`../ops/monitoring.md`](../ops/monitoring.md) (metrics), [`../ops/weekly-ops.md`](../ops/weekly-ops.md), [`../ops/vps-guardian-runtime.md`](../ops/vps-guardian-runtime.md), [`../autonomous-defense/o0-trust-boundaries.md`](../autonomous-defense/o0-trust-boundaries.md) (SignalEvent).
@@ -194,3 +194,26 @@ Method rules: no write to production, no sudo, no change to the bot's behaviour 
 ## 9. Change process for this document
 
 This spec changes by PR with owner approval. The first implementation steps (the ledger file, a score-report script, any new metric) are **separate PRs**, each of which must reference this spec and stay within §6.
+
+## 10. Running the stage-0 baseline
+
+This section describes how the data collection of §8 runs. It adds no behaviour change and no new host timer, service or cron (§8). Nothing in §1, §2, §4, §5 or §6 is changed by it.
+
+What exists:
+- `docs/rsi/ledger.jsonl` — the §2 ledger. It was seeded on 2026-12-05 with the five owner-approved changes adopted on 2026-12-04/05, each as `proposed`, `approved` and `adopted` lines. The seed is retroactive: dates come from PR creation and merge, and every `baseline` is `unknown` (allowed at stage 0). Entries are only ever appended, by PR. A new RSI change adds its lines in the same PR as the change.
+- `scripts/rsi/validate_ledger.py [PATH]` — checks the ledger format (valid JSON per line, `rsi-YYYYMMDD-NNN` ids, allowed events, all §2 fields, boolean `reduces_detection`, event order per id). CI runs it through `tests/test_rsi_ledger.py`.
+- `scripts/rsi/score_report.py` — read-only, Python 3.12 stdlib only. It reads Prometheus `127.0.0.1:9099`, Alertmanager `127.0.0.1:9093` and `/var/lib/hardshell-shared/{early-warning,daily-latest,weekly-latest,version}.json`, and prints one `hardshell.rsi-score/v0` JSON record. Network access is 127.0.0.1 only, with timeouts. With `--out DIR` it also writes `DIR/rsi-score-YYYYMMDD.json` (JST date, mode 0600) and refuses production paths.
+
+How it runs:
+- The bot runs `python3 scripts/rsi/score_report.py --out "$HOME/rsi-scores"` once a day from its own Orca automation, in its workspace checkout of this repo. Records accrue under the bot's home. Nothing is written to `/var/lib/hardshell-shared`, `/home/shugo/hardshell` or any other production path.
+- Prometheus keeps 15 days of alert history (§1.1), so a daily run with 24 h and 7 d windows keeps overlapping coverage. Keep the records; retention is an open item (§7).
+- A run that finds a source down still writes a record, with that part marked as a gap. A missing day is itself a gap.
+
+What a record holds (§8 steps):
+1. `scores.source_inventory`: each source as `ok` or `gap`.
+2. `scores.scan_health` (§1.3): watch, daily and weekly freshness, last report, last success and `HardshellWatchStale` / `HardshellScanStale` fires.
+3. `scores.alert_volume` (§1.2): firing series, episodes and firing seconds by alertname and severity for 24 h and 7 d from `ALERTS`, chronic alerts (over 24 h and over 72 h) from `ALERTS_FOR_STATE`, and a current Alertmanager snapshot.
+4. `scores.cases` (§1.1): case counts by status and reason, plus each `case_id` with its status. This is the per-run snapshot that case reversal and confirmation need (§8 step 4); only counts and hashes are kept, not the file.
+5. Anything without a source (labels, owner ack time from Orca or Linear, Discord) is `{"value": "unknown", "gap": "<why>"}` under `scores.unscored`. The record also lists every gap in `gaps`. Labels (§8 step 5) are not part of this run.
+
+Limits: the report computes no threshold and decides no stage change (§7). `scan_delay`, `scan_coverage` and `ai_readiness_share` have sources but are not computed in v0 and are listed as gaps. Changing the scoring itself is a PR approved only by the owner (§5).
