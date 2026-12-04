@@ -8,6 +8,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Autonomous Defense
 
+- **RSI stage 0 specification for the Security check VPS bot** (docs only):
+  scoring loop, improvement ledger, stages 0-2, meta-loop, immutable scope,
+  open items and read-only baseline plan in `docs/rsi/security-check-vps.md`.
+  Nothing is implemented or enabled.
 - **SignalEvent v1 (O0, observe-only)** (#32): versioned event/evidence schema
   (`schemas/signal-event.v1.schema.json`, `hardshell.events`), with
   OBSERVED/PARTIAL/STALE/UNKNOWN states, self-reported/witnessed/signed trust

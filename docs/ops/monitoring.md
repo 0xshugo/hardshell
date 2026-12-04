@@ -20,6 +20,9 @@ Pushgateway 127.0.0.1:9091、Grafana、cadvisor）に対する HardShell 側の�
 アラートを受けたときの対応手順（診断コマンド・修正の実行者・Tier・誤検知）とエスカレーションは
 [`runbook-alerts.md`](runbook-alerts.md) にまとめてある（全グループの全アラート）。
 
+監視データをもとにした検知・報告の採点と改善の仕様（段階0、仕様のみ）は
+[`../rsi/security-check-vps.md`](../rsi/security-check-vps.md)。
+
 ## 通知先（Discord）
 
 Alertmanager は `severity` ラベルだけでルーティングする。これ以外の値は Discord に届かない。
