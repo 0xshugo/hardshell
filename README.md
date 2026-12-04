@@ -236,6 +236,7 @@ PHPがPATHにないコンテナ、nginxバイナリを確認できないnginx系
 | 公開エッジ | aoi-system `factory-nginx` |
 | nginx 修復プレイブック | `operations/playbooks/nginx-upgrade.md` |
 | 週次運用 | `docs/ops/weekly-ops.md` |
+| RSI（自己改善）段階0 仕様 | `docs/rsi/security-check-vps.md` |
 | 本番反映 | `bin/deploy-production.sh`（**shugo** / docker fallback） |
 
 導線: `install → timer → hardshell watch → Discord HIGH → approve_then_apply → receipt`。
