@@ -1,8 +1,9 @@
 """Requester side of the ops request queue: what ``hardshell ops request|result`` do.
 
-Runs as the bot (``orca-control``), no root. It can only create files in the
-write-only ``requests`` directory (the spool is 1730 root:hardshell-ops-req, so no
-listing and no removal of other files) and read ``results`` (group read).
+Runs as the bot (``orca-control``), no root. The spool root is 0710
+root:hardshell-ops-req (search-only for the group), ``requests`` is 1730 (create only: no
+listing, no removal of other files) and ``results`` is 2750. So the client only ever uses
+direct paths below the spool: never list or probe readability of the spool or ``requests``.
 """
 
 from __future__ import annotations
