@@ -55,7 +55,8 @@ REAPER_METRICS = {
 }
 
 PROMQL_WORDS = {
-    "absent", "and", "bool", "by", "increase", "offset", "or", "rate", "time", "unless",
+    "absent", "and", "bool", "by", "increase", "label_replace", "offset", "or", "rate", "time",
+    "unless",
     "without", "on", "ignoring", "group_left", "group_right", "max", "min", "sum", "d", "h",
     "m", "s",
 }  # fmt: skip
@@ -143,21 +144,10 @@ def test_resource_rules_use_working_set_and_keep_cpu_rule() -> None:
         assert "working set" in text
 
 
-# Live rules in aoi-system's container_alerts / app_alerts groups as of 2026-11-29
-# (GET /api/v1/rules; both groups have interval 30s). Carried over unchanged.
+# Live rules in aoi-system's app_alerts group as of 2026-11-29
+# (GET /api/v1/rules; interval 30s). Carried over unchanged. ContainerDown was narrowed on
+# 2026-12-04 and is pinned by test_container_down_* below.
 LIVE_CARRIED = {
-    "ContainerDown": {
-        "alert": "ContainerDown",
-        "expr": '(time() - max by (name) (container_last_seen{image!="",name=~".+"})) > 60',
-        "for": "2m",
-        "labels": {"severity": "critical"},
-        "annotations": {
-            "summary": "コンテナ停止: {{ $labels.name }}",
-            "description": (
-                "{{ $labels.name }} が {{ $value | humanizeDuration }} 以上停止しています"
-            ),
-        },
-    },
     "ScrapeTargetDown": {
         "alert": "ScrapeTargetDown",
         "expr": "up == 0",
@@ -188,13 +178,34 @@ def test_container_rules_keep_container_down_and_use_pushed_health() -> None:
     assert group["interval"] == "30s"
     rules = {r["alert"]: r for r in _alerts(CONTAINER_RULES)}
     assert set(rules) == {"ContainerDown", "ContainerUnhealthy"}
-    assert rules["ContainerDown"] == LIVE_CARRIED["ContainerDown"]
 
     unhealthy = rules["ContainerUnhealthy"]
     assert unhealthy["expr"] == 'host_container_health{status="unhealthy"} == 1'
     assert "container_health_status" not in unhealthy["expr"], "cadvisor does not export it"
     assert unhealthy["for"] == "3m"
     assert unhealthy["labels"] == {"severity": "warning"}
+
+
+def test_container_down_only_covers_expected_containers_and_waits_5m() -> None:
+    rules = {r["alert"]: r for r in _alerts(CONTAINER_RULES)}
+    down = rules["ContainerDown"]
+    expr = " ".join(down["expr"].split())
+    assert down["for"] == "5m"
+    assert down["labels"] == {"severity": "critical"}
+    # Starts from the collector's gauge, so unlabelled `docker run --rm` jobs never match.
+    assert "label_replace(host_container_expected," in expr
+    assert "container_last_seen" in expr
+    # Coolify `<id>-<YYYYMMDDTHHMMSS>` is masked while a same-prefix container is up.
+    assert "unless on(series)" in expr
+    assert r"(.+)-[0-9]{8}T[0-9]{6}" in expr
+    assert "$value" not in down["annotations"]["description"]
+
+
+def test_systemd_unit_inactive_honours_the_paused_list() -> None:
+    inactive = [r for r in _alerts(HOST_RULES) if r["alert"] == "SystemdUnitInactive"]
+    assert len(inactive) == 2
+    for rule in inactive:
+        assert "unless on(unit) (systemd_unit_paused == 1)" in " ".join(rule["expr"].split())
 
 
 def test_app_rules_drop_dead_rules_and_keep_the_rest_unchanged() -> None:
@@ -397,6 +408,13 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
         'case "$1" in\n'
         "  ps) printf '%s\\n' aaaaaaaaaaaa bbbbbbbbbbbb cccccccccccc dddddddddddd eeeeeeeeeeee ;;\n"
         "  inspect)\n"
+        '    if [[ "$*" == *RestartPolicy* ]]; then\n'
+        "      printf '%s\\n' '/task-api always - -' '/freshrss no myproj -'\n"
+        "      printf '%s\\n' '/dify-api unless-stopped - -'\n"
+        "      printf '%s\\n' '/eager_curie no - -' '/abc123-20261204T020000 no - true'\n"
+        "      printf '%s\\n' '/rand_name always - -' '/plain no - -' '/bad\"name always - -'\n"
+        "      exit 0\n"
+        "    fi\n"
         "    printf '%s\\n' '/task-api unhealthy' '/task-redis healthy' '/dify-api starting'\n"
         "    printf '%s\\n' '/freshrss none' '/bad\"name healthy'\n"
         "    exit 1 ;;\n"
@@ -410,6 +428,11 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
         'printf "%s\\n" "$*" >> "$SS_LOG"\n'
         "cat <<'EOF'\n" + SS_FIXTURE + "EOF\n",
         0o755,
+    )
+    paused = _write(
+        tmp_path / "etc" / "paused-units",
+        "# planned stops\n\nsecfeed-monitor.timer  # periodic-jobs stop\n"
+        "  docker.service\nsecfeed-monitor.timer\nbad unit name\nlast.timer",
     )
     curl_log = tmp_path / "curl.log"
     curl = _write(
@@ -426,6 +449,7 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
         HOST_HEALTH_CURL=str(curl),
         HOST_HEALTH_DOCKER=str(docker),
         HOST_HEALTH_SS=str(ss),
+        HOST_HEALTH_PAUSED_UNITS=str(paused),
         SS_LOG=str(tmp_path / "ss.log"),
         DOCKER_LOG=str(tmp_path / "docker.log"),
         HOST_HEALTH_PUSHGATEWAY_URL="http://pushgateway.invalid:9091/",
@@ -484,6 +508,49 @@ def test_collector_print_produces_expected_metrics(fixture_env: dict[str, str]) 
     assert s["host_health_docker_readable"] == 1
     assert "# TYPE orca_server_pids_events_max_total counter" in result.stdout
     assert not Path(fixture_env["CURL_LOG"]).exists(), "--print must not push"
+
+
+def test_collector_exports_paused_units_from_the_paused_file(fixture_env: dict[str, str]) -> None:
+    result = _run_collector(fixture_env, "--print")
+    s = _samples(result.stdout)
+    paused = {k for k in s if k.startswith("systemd_unit_paused{")}
+    assert paused == {
+        'systemd_unit_paused{unit="secfeed-monitor.timer"}',
+        'systemd_unit_paused{unit="docker.service"}',
+        'systemd_unit_paused{unit="last.timer"}',  # no trailing newline in the file
+    }
+    assert all(s[k] == 1 for k in paused)
+    assert "ignoring invalid unit name in" in result.stderr
+    # systemd_unit_active still reports the real state; the rule does the masking.
+    assert s['systemd_unit_active{unit="secfeed-monitor.timer"}'] == 0
+
+
+def test_collector_without_paused_file_exports_no_paused_series(
+    fixture_env: dict[str, str], tmp_path: Path
+) -> None:
+    fixture_env["HOST_HEALTH_PAUSED_UNITS"] = str(tmp_path / "missing" / "paused-units")
+    result = _run_collector(fixture_env, "--print")
+    assert result.returncode == 0
+    assert "systemd_unit_paused" not in result.stdout
+    assert "systemd_unit_active" in result.stdout
+
+
+def test_collector_marks_only_deployed_containers_as_expected(
+    fixture_env: dict[str, str],
+) -> None:
+    result = _run_collector(fixture_env, "--print")
+    expected = {k for k in _samples(result.stdout) if k.startswith("host_container_expected{")}
+    assert expected == {
+        'host_container_expected{name="task-api"}',  # restart policy
+        'host_container_expected{name="freshrss"}',  # compose project label
+        'host_container_expected{name="dify-api"}',  # restart policy
+        'host_container_expected{name="abc123-20261204T020000"}',  # Coolify label
+    }
+    # Not expected: random adjective_surname job, restart-policy-only random name, plain
+    # container without policy or labels, invalid name.
+    assert "eager_curie" not in result.stdout
+    assert "rand_name" not in result.stdout
+    assert 'name="plain"' not in result.stdout
 
 
 def test_collector_reports_only_public_listeners(fixture_env: dict[str, str]) -> None:
@@ -575,10 +642,14 @@ def test_collector_push_failure_still_exits_zero(fixture_env: dict[str, str]) ->
 def test_collector_docker_calls_are_read_only_and_bounded(fixture_env: dict[str, str]) -> None:
     assert _run_collector(fixture_env, "--print").returncode == 0
     calls = Path(fixture_env["DOCKER_LOG"]).read_text().splitlines()
-    assert len(calls) == 2
     assert calls[0] == "ps -q --no-trunc"
     assert calls[1].startswith("inspect --format ")
     assert calls[1].endswith("-- aaaaaaaaaaaa bbbbbbbbbbbb cccccccccccc dddddddddddd eeeeeeeeeeee")
+    # host_container_expected: the same read-only pair over `docker ps -a`.
+    assert len(calls) == 4
+    assert calls[2] == "ps -aq --no-trunc"
+    assert calls[3].startswith("inspect --format ")
+    assert "RestartPolicy.Name" in calls[3]
 
 
 def test_collector_caps_the_number_of_containers(fixture_env: dict[str, str]) -> None:
@@ -607,10 +678,9 @@ def test_host_rule_metrics_are_emitted_by_collector(fixture_env: dict[str, str])
     printed = _run_collector(fixture_env, "--print").stdout
     emitted = set(re.findall(r"^([a-z_]+)[{ ]", printed, re.M)) | {"push_time_seconds"}
     used: set[str] = set()
-    for rule in _alerts(HOST_RULES) + [
-        r for r in _alerts(CONTAINER_RULES) if r["alert"] == "ContainerUnhealthy"
-    ]:
+    for rule in _alerts(HOST_RULES) + _alerts(CONTAINER_RULES):
         used |= _metric_names(rule["expr"])
+    used.discard("container_last_seen")  # cadvisor, not this collector
     # orca_session_reaper_* is pushed by orca-session-reaper (orca-fleet), not this collector.
     used = {m for m in used if not m.startswith(REAPER_PREFIX)}
     assert used <= emitted, f"not emitted by host-health-push.sh: {sorted(used - emitted)}"

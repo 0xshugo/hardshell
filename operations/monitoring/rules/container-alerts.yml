@@ -5,8 +5,20 @@
 # (merge-alert-groups.py swaps the group by name and keeps every other group).
 # Install: operations/monitoring/apply-monitoring.sh. Runbook: docs/ops/runbook-alerts.md.
 #
-# ContainerDown is carried over unchanged from the live group (expression, for, labels,
-# annotations and the 30s group interval as of 2026-11-29, GET /api/v1/rules).
+# ContainerDown started as the live rule (cadvisor container_last_seen older than 60s, for 2m)
+# and is narrowed so that routine churn no longer pages anyone (owner decision 2026-12-04):
+#   - it starts from host_container_expected{name} (pushed by host-health-push.sh from
+#     `docker inspect` of `docker ps -a`): containers with a restart policy other than "no" or
+#     compose/Coolify labels, running or stopped. `docker run --rm` jobs with random
+#     adjective_surname names are never expected, and a container removed with `docker rm`
+#     (redeploy, cleanup) leaves the gauge at once, so it cannot alert.
+#   - an expected container is "down" when cadvisor has not seen it for 60s (or never lists it).
+#   - a Coolify timestamped name `<id>-<YYYYMMDDTHHMMSS>` that is still present but stopped is
+#     not reported while another container with the same `<id>` prefix is up (a redeploy
+#     replaced it).
+#   - `for: 5m` instead of 2m.
+# The `series` label exists only inside the expression (the outer max by (name) drops it).
+# The annotations no longer use $value: the value is a plain 1 now.
 #
 # ContainerUnhealthy is rewritten: the live rule used container_health_status, which cadvisor
 # does not export, so it could never fire. It now uses host_container_health, pushed every
@@ -18,13 +30,29 @@ groups:
     interval: 30s
     rules:
       - alert: ContainerDown
-        expr: (time() - max by (name) (container_last_seen{image!="",name=~".+"})) > 60
-        for: 2m
+        expr: >-
+          max by (name) (
+            (
+              label_replace(
+                label_replace(host_container_expected, "series", "$1", "name", "(.*)"),
+                "series", "$1", "name", "(.+)-[0-9]{8}T[0-9]{6}")
+              unless on(name)
+              ((time() - max by (name) (container_last_seen{image!="",name=~".+"})) <= 60)
+            )
+            unless on(series)
+            label_replace(
+              (time() - max by (name) (container_last_seen{image!="",name=~".+"})) <= 60,
+              "series", "$1", "name", "(.+)-[0-9]{8}T[0-9]{6}")
+          )
+        for: 5m
         labels:
           severity: critical
         annotations:
           summary: 'コンテナ停止: {{ $labels.name }}'
-          description: '{{ $labels.name }} が {{ $value | humanizeDuration }} 以上停止しています'
+          description: >-
+            {{ $labels.name }} (restart policy または compose/Coolify ラベル付き) が 5 分以上
+            動いていません。再デプロイで置き換わった旧名は対象外。
+            Runbook: docs/ops/runbook-alerts.md#containerdown
 
       - alert: ContainerUnhealthy
         expr: host_container_health{status="unhealthy"} == 1

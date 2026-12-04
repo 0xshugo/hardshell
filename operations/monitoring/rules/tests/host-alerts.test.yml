@@ -434,3 +434,67 @@ tests:
           address and is not one of the expected public ports (22, 80, 443). Bind it to
           127.0.0.1 or Tailscale, or ask the owner to add it to the allowlist.
           Runbook: docs/ops/monitoring.md#publiclistenerunexpected
+
+# SystemdUnitInactive honours /etc/hardshell/paused-units (systemd_unit_paused{unit} 1): a
+# planned stop of secfeed-monitor.timer stays quiet, an unpaused inactive unit still fires.
+- interval: 1m
+  input_series:
+  - series: systemd_unit_active{job="host_health",unit="secfeed-monitor.timer"}
+    values: 0x20
+  - series: systemd_unit_paused{job="host_health",unit="secfeed-monitor.timer"}
+    values: 1x20
+  - series: systemd_unit_active{job="host_health",unit="orca-server.service"}
+    values: 0x20
+  - series: systemd_unit_paused{job="host_health",unit="orca-server.service"}
+    values: 1x20
+  - series: systemd_unit_active{job="host_health",unit="hardshell-watch.timer"}
+    values: 0x20
+  - series: systemd_unit_active{job="host_health",unit="docker.service"}
+    values: 0x20
+  - series: systemd_unit_paused{job="host_health",unit="unrelated.service"}
+    values: 1x20
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: SystemdUnitInactive
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        job: host_health
+        unit: docker.service
+      exp_annotations:
+        summary: docker.service is not active
+        description: '`systemctl is-active docker.service` has not been active for 5 minutes. Check `systemctl
+          status docker.service` and its journal before restarting. Runbook: docs/ops/monitoring.md#systemdunitinactive'
+    - exp_labels:
+        severity: warning
+        job: host_health
+        unit: hardshell-watch.timer
+      exp_annotations:
+        summary: hardshell-watch.timer is not active
+        description: '`systemctl is-active hardshell-watch.timer` has not been active for 5 minutes, so
+          its job no longer runs. Check `systemctl status hardshell-watch.timer` and `systemctl list-timers`.
+          Runbook: docs/ops/monitoring.md#systemdunitinactive'
+
+# Removing the unit from the paused list (the series stops being pushed) re-arms the alert.
+- interval: 1m
+  input_series:
+  - series: systemd_unit_active{job="host_health",unit="secfeed-monitor.timer"}
+    values: 0x20
+  - series: systemd_unit_paused{job="host_health",unit="secfeed-monitor.timer"}
+    values: 1x5 stale
+  alert_rule_test:
+  - eval_time: 8m
+    alertname: SystemdUnitInactive
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: SystemdUnitInactive
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: host_health
+        unit: secfeed-monitor.timer
+      exp_annotations:
+        summary: secfeed-monitor.timer is not active
+        description: '`systemctl is-active secfeed-monitor.timer` has not been active for 5 minutes, so
+          its job no longer runs. Check `systemctl status secfeed-monitor.timer` and `systemctl list-timers`.
+          Runbook: docs/ops/monitoring.md#systemdunitinactive'

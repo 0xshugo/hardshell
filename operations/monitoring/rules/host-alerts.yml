@@ -193,8 +193,13 @@ groups:
             `systemd-cgtop -m` and cadvisor in Grafana. Runbook: docs/ops/monitoring.md#hostmemoryavailablelow
 
       # --- systemd units (pushed 0/1 from `systemctl is-active`; timers report active) --------
+      # A planned stop is recorded by adding the unit to /etc/hardshell/paused-units (root-owned,
+      # one unit per line); the collector then pushes systemd_unit_paused{unit} 1 and these rules
+      # stay quiet for it. Remove the line when the unit is started again.
       - alert: SystemdUnitInactive
-        expr: systemd_unit_active{unit=~".+\\.service"} == 0
+        expr: >-
+          (systemd_unit_active{unit=~".+\\.service"} == 0)
+          unless on(unit) (systemd_unit_paused == 1)
         for: 5m
         labels:
           severity: critical
@@ -206,7 +211,9 @@ groups:
             Runbook: docs/ops/monitoring.md#systemdunitinactive
 
       - alert: SystemdUnitInactive
-        expr: systemd_unit_active{unit=~".+\\.timer"} == 0
+        expr: >-
+          (systemd_unit_active{unit=~".+\\.timer"} == 0)
+          unless on(unit) (systemd_unit_paused == 1)
         for: 5m
         labels:
           severity: warning

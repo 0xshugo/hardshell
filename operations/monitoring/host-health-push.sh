@@ -6,9 +6,10 @@
 # hardshell-host-health.timer as an unprivileged user. Reads only world-readable files
 # (/sys/fs/cgroup, /proc/meminfo, /proc/loadavg), `df`, `systemctl is-active` and, for
 # listener drift, `ss -ltnHp` (names only for sockets the user may read) and, for
-# container health, the read-only Docker CLI calls `docker ps -q` and `docker inspect
+# container health, the read-only Docker CLI calls `docker ps -q[a]` and `docker inspect
 # --format` (the user is in the docker group; no exec/run/stop, bounded by timeout and
-# output caps). It never writes anything except the HTTP PUT to the Pushgateway.
+# output caps). It also reads the paused-units file (planned unit stops). It never writes
+# anything except the HTTP PUT to the Pushgateway.
 #
 # Usage:
 #   host-health-push.sh            collect and PUT to $HOST_HEALTH_PUSHGATEWAY_URL
@@ -28,6 +29,7 @@
 #   HOST_HEALTH_MAX_CONTAINERS   default 200 (containers beyond this are not reported)
 #   HOST_HEALTH_SS               default ss ("" or "none" disables listener drift metrics)
 #   HOST_HEALTH_MAX_LISTENERS    default 200 (listeners beyond this are not reported)
+#   HOST_HEALTH_PAUSED_UNITS     default /etc/hardshell/paused-units (root-owned; may be absent)
 #
 # Exit status is always 0. Problems are logged to stderr (journal) with a reason.
 
@@ -45,6 +47,7 @@ DOCKER="${HOST_HEALTH_DOCKER-docker}"
 MAX_CONTAINERS="${HOST_HEALTH_MAX_CONTAINERS:-200}"
 SS="${HOST_HEALTH_SS-ss}"
 MAX_LISTENERS="${HOST_HEALTH_MAX_LISTENERS:-200}"
+PAUSED_UNITS_FILE="${HOST_HEALTH_PAUSED_UNITS:-/etc/hardshell/paused-units}"
 DOCKER_TIMEOUT=10
 
 MODE="push"
@@ -52,7 +55,7 @@ case "${1:-}" in
   --print) MODE="print" ;;
   "") ;;
   -h|--help)
-    sed -n '2,32p' "$0"
+    sed -n '2,34p' "$0"
     exit 0
     ;;
   *)
@@ -218,6 +221,33 @@ collect_units() {
   done
 }
 
+# --- planned unit stops --------------------------------------------------------------------
+# $PAUSED_UNITS_FILE (root-owned, one unit name per line, "#" starts a comment, may be absent)
+# lists units that were stopped on purpose. Each valid line becomes systemd_unit_paused{unit} 1,
+# and SystemdUnitInactive does not fire for it. Invalid lines are ignored with a log line.
+collect_paused_units() {
+  local line unit header=0
+  local -A seen=()
+  [[ -r "$PAUSED_UNITS_FILE" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    unit="${line%%#*}"
+    unit="${unit#"${unit%%[![:space:]]*}"}"
+    unit="${unit%"${unit##*[![:space:]]}"}"
+    [[ -n "$unit" ]] || continue
+    if [[ ! "$unit" =~ ^[A-Za-z0-9@._:-]+$ ]]; then
+      log "ignoring invalid unit name in $PAUSED_UNITS_FILE: $unit"
+      continue
+    fi
+    [[ -z "${seen[$unit]:-}" ]] || continue
+    seen[$unit]=1
+    if (( header == 0 )); then
+      meta systemd_unit_paused gauge "1 for a unit listed in the paused-units file (stopped on purpose)"
+      header=1
+    fi
+    emit "systemd_unit_paused{unit=\"$unit\"} 1"
+  done < "$PAUSED_UNITS_FILE"
+}
+
 # --- container health (Docker healthcheck) ------------------------------------------------
 # One series per running container: host_container_health{name,status} 1, where status is
 # healthy | unhealthy | starting | none (no healthcheck). Read-only: `docker ps -q` and
@@ -270,6 +300,50 @@ collect_containers() {
     log "docker inspect returned no usable lines; skipping host_container_health"
     return 1
   fi
+  return 0
+}
+
+# --- containers that must be running ------------------------------------------------------
+# host_container_expected{name} 1 for every container (running or stopped) that has a restart
+# policy other than "no", or a compose / Coolify label. ContainerDown only alerts for these;
+# throwaway `docker run --rm` containers (random adjective_surname names, no policy, no labels)
+# are never expected. A random-looking name is also skipped when only the restart policy marks
+# it, because compose/Coolify labels are the signal that someone deployed it.
+collect_expected_containers() {
+  local ids line name policy compose coolify count=0 header=0
+  local -a id_list=()
+  if [[ -z "$DOCKER" || "$DOCKER" == "none" ]]; then
+    return 1
+  fi
+  if ! ids="$(timeout "$DOCKER_TIMEOUT" "$DOCKER" ps -aq --no-trunc 2>/dev/null | head -c 65536)"; then
+    log "docker ps -a failed; skipping host_container_expected"
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ "$line" =~ ^[0-9a-f]{12,64}$ ]] || continue
+    id_list+=("$line")
+    (( ${#id_list[@]} < MAX_CONTAINERS )) || break
+  done <<< "$ids"
+  (( ${#id_list[@]} > 0 )) || return 0
+  while IFS=' ' read -r name policy compose coolify; do
+    name="${name#/}"
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
+    if [[ "$compose" != "-" || "$coolify" != "-" ]]; then
+      :
+    elif [[ "$policy" != "no" && -n "$policy" && ! "$name" =~ ^[a-z]+_[a-z]+$ ]]; then
+      :
+    else
+      continue
+    fi
+    if (( header == 0 )); then
+      meta host_container_expected gauge "1 per container (running or stopped) with a restart policy or compose/Coolify labels"
+      header=1
+    fi
+    emit "host_container_expected{name=\"$name\"} 1"
+    count=$(( count + 1 ))
+  done < <(timeout "$DOCKER_TIMEOUT" "$DOCKER" inspect \
+             --format '{{.Name}} {{or .HostConfig.RestartPolicy.Name "no"}} {{or (index .Config.Labels "com.docker.compose.project") "-"}} {{or (index .Config.Labels "coolify.managed") "-"}}' \
+             -- "${id_list[@]}" 2>/dev/null | head -n "$MAX_CONTAINERS" | head -c 65536)
   return 0
 }
 
@@ -351,8 +425,10 @@ collect_rootfs
 collect_memory
 collect_load
 collect_units
+collect_paused_units
 collect_containers
 docker_ok=$?
+collect_expected_containers
 meta host_health_docker_readable gauge "1 if container health was read from the Docker API"
 emit "host_health_docker_readable $(( docker_ok == 0 ? 1 : 0 ))"
 collect_listeners
