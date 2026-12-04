@@ -5,6 +5,7 @@
 # runs with docker_only=true so systemd services are invisible). Runs every 60s from
 # hardshell-host-health.timer as an unprivileged user. Reads only world-readable files
 # (/sys/fs/cgroup, /proc/meminfo, /proc/loadavg), `df`, `systemctl is-active` and, for
+# listener drift, `ss -ltnHp` (names only for sockets the user may read) and, for
 # container health, the read-only Docker CLI calls `docker ps -q` and `docker inspect
 # --format` (the user is in the docker group; no exec/run/stop, bounded by timeout and
 # output caps). It never writes anything except the HTTP PUT to the Pushgateway.
@@ -25,6 +26,8 @@
 #   HOST_HEALTH_CURL             default curl
 #   HOST_HEALTH_DOCKER           default docker ("" or "none" disables container health)
 #   HOST_HEALTH_MAX_CONTAINERS   default 200 (containers beyond this are not reported)
+#   HOST_HEALTH_SS               default ss ("" or "none" disables listener drift metrics)
+#   HOST_HEALTH_MAX_LISTENERS    default 200 (listeners beyond this are not reported)
 #
 # Exit status is always 0. Problems are logged to stderr (journal) with a reason.
 
@@ -40,6 +43,8 @@ SYSTEMCTL="${HOST_HEALTH_SYSTEMCTL:-systemctl}"
 CURL="${HOST_HEALTH_CURL:-curl}"
 DOCKER="${HOST_HEALTH_DOCKER-docker}"
 MAX_CONTAINERS="${HOST_HEALTH_MAX_CONTAINERS:-200}"
+SS="${HOST_HEALTH_SS-ss}"
+MAX_LISTENERS="${HOST_HEALTH_MAX_LISTENERS:-200}"
 DOCKER_TIMEOUT=10
 
 MODE="push"
@@ -47,7 +52,7 @@ case "${1:-}" in
   --print) MODE="print" ;;
   "") ;;
   -h|--help)
-    sed -n '2,29p' "$0"
+    sed -n '2,32p' "$0"
     exit 0
     ;;
   *)
@@ -268,6 +273,76 @@ collect_containers() {
   return 0
 }
 
+# --- listener drift (ss) -------------------------------------------------------------------
+# host_public_listener{port,proto,addr_scope,process} 1 for each listening TCP socket that is
+# not loopback, Tailscale, private (RFC1918/ULA) or link-local. addr_scope is "all" for
+# wildcard binds (0.0.0.0, ::, *) and "public" for a specific routable address. Run without
+# root: `ss -p` only names processes the user may read (others report process="unknown").
+# Bounded by timeout, line and byte caps; identical label sets are emitted once (0.0.0.0 and
+# [::] on the same port would otherwise be a duplicate series, which the Pushgateway rejects).
+listener_scope() {
+  # listener_scope <host>: prints all|public, or nothing for addresses that are not exposed.
+  local h="${1#[}"
+  h="${h%]}"
+  h="${h%%\%*}"
+  case "$h" in
+    ""|"*"|"0.0.0.0"|"::") echo all ;;
+    127.*|::1|::ffff:127.*) ;;
+    10.*|192.168.*|169.254.*) ;;
+    172.1[6-9].*|172.2[0-9].*|172.3[01].*) ;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) ;;
+    [fF][eE]80:*|[fF][cCdD][0-9a-fA-F][0-9a-fA-F]:*) ;;
+    *) echo public ;;
+  esac
+}
+
+collect_listeners() {
+  local out state rq sq local_addr peer rest host port scope proc count=0 header=0 key
+  local -A seen=()
+  if [[ -z "$SS" || "$SS" == "none" ]]; then
+    log "listener metrics disabled (HOST_HEALTH_SS empty); skipping host_public_listener"
+    return 1
+  fi
+  if ! is_uint "$MAX_LISTENERS" || (( MAX_LISTENERS == 0 )); then
+    log "invalid HOST_HEALTH_MAX_LISTENERS=$MAX_LISTENERS; using 200"
+    MAX_LISTENERS=200
+  fi
+  if ! out="$(timeout "$DOCKER_TIMEOUT" "$SS" -ltnHp 2>/dev/null | head -n 1000 | head -c 262144)"; then
+    log "ss failed; skipping host_public_listener"
+    return 1
+  fi
+  if [[ -z "$out" ]]; then
+    log "ss returned no listeners; skipping host_public_listener"
+    return 1
+  fi
+  while read -r state rq sq local_addr peer rest; do
+    [[ "$state" == "LISTEN" && -n "$local_addr" ]] || continue
+    port="${local_addr##*:}"
+    host="${local_addr%:*}"
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] || continue
+    scope="$(listener_scope "$host")"
+    [[ -n "$scope" ]] || continue
+    proc="unknown"
+    if [[ "$rest" =~ \(\"([A-Za-z0-9_.-]{1,32})\" ]]; then
+      proc="${BASH_REMATCH[1]}"
+    fi
+    key="$port/$scope/$proc"
+    [[ -z "${seen[$key]:-}" ]] || continue
+    seen[$key]=1
+    if (( count >= MAX_LISTENERS )); then
+      log "more than $MAX_LISTENERS public listeners; reporting the first $MAX_LISTENERS"
+      break
+    fi
+    if (( header == 0 )); then
+      meta host_public_listener gauge "1 per listening TCP socket on a non-loopback, non-Tailscale, non-private address"
+      header=1
+    fi
+    emit "host_public_listener{port=\"$((10#$port))\",proto=\"tcp\",addr_scope=\"$scope\",process=\"$proc\"} 1"
+    count=$(( count + 1 ))
+  done <<< "$out"
+  return 0
+}
+
 collect_cgroup
 cgroup_ok=$?
 meta host_health_orca_server_cgroup_readable gauge "1 if orca-server.service cgroup files were readable"
@@ -280,6 +355,10 @@ collect_containers
 docker_ok=$?
 meta host_health_docker_readable gauge "1 if container health was read from the Docker API"
 emit "host_health_docker_readable $(( docker_ok == 0 ? 1 : 0 ))"
+collect_listeners
+listeners_ok=$?
+meta host_health_listeners_readable gauge "1 if listening sockets were read with ss"
+emit "host_health_listeners_readable $(( listeners_ok == 0 ? 1 : 0 ))"
 
 if [[ "$MODE" == "print" ]]; then
   printf '%s' "$OUT"

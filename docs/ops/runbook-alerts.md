@@ -77,6 +77,8 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [HostRootDiskHigh](#hostrootdiskhigh) | warning / critical | host_health_alerts | Shugo sudo | 0 / 2 |
 | [HostMemoryAvailableLow](#hostmemoryavailablelow) | warning | host_health_alerts | あらもと / Shugo sudo | 0 / 1–2 |
 | [SystemdUnitInactive](#systemdunitinactive) | critical（service）/ warning（timer） | host_health_alerts | Shugo sudo | 0 / 2 |
+| [PublicListenerNew](#publiclistenernew) | warning | host_health_alerts | Shugo sudo（ポートの停止・firewall） | 0 / 2 |
+| [PublicListenerUnexpected](#publiclistenerunexpected) | warning | host_health_alerts | Shugo sudo（停止・allowlist 変更） | 0 / 2 |
 | [HighMemoryUsage](#highmemoryusage) | warning | resource_alerts | あらもと（allowlist）/ Shugo sudo | 0 / 1–2 |
 | [HighCPUUsage](#highcpuusage) | warning | resource_alerts | 観察のみ / Shugo sudo | 0 / 0–2 |
 | [ScrapeTargetDown](#scrapetargetdown) | critical | app_alerts | あらもと（aoi-system）/ Shugo sudo | 0 / 1–2 |
@@ -429,6 +431,36 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **修正**: `sudo journalctl -u <unit> -n 50` で理由を確認し、`sudo systemctl start <unit>`（Shugo）。
 - **Tier**: 0 / 2
 - **誤検知**: 計画メンテナンス中の手動停止（silence を付ける）。
+
+### PublicListenerNew
+
+- **意味**: 非 loopback・非 Tailscale・非プライベートのアドレスで listen している TCP ポートが、24 時間前にはなかった（allowlist の 22/80/443 を除く）。新しいポートが外から届く状態になった合図。ラベル `port` / `addr_scope`（`all` = 0.0.0.0/::、`public` = 個別の公開アドレス）/ `process`（`unknown` は root 所有で読めない）を見る。
+- **診断**:
+  ```bash
+  ss -ltnp "sport = :<port>"
+  docker ps --filter publish=<port> --format '{{.Names}}\t{{.Image}}\t{{.Ports}}'
+  pq 'host_public_listener{port="<port>"}'
+  ```
+- **原因**: コンテナを `network_mode: host` や `ports: "<port>:..."`（0.0.0.0 公開）で起動した、socat/ncat などの中継（例: `supabase-proxy` が 15432 で外部 Postgres へ転送）、デバッグ用サービスの起動。DB・中継ポートは最も危険（認証なしでバックエンドに届く）。
+- **修正**: 意図したものでなければ loopback / Tailscale にバインドし直す、またはコンテナを止める（`docker stop` / compose 変更は Shugo、Tier 2）。意図したものなら `PublicListenerUnexpected` の対応（allowlist）に進む。bot は `hardshell` の SYS-PORT-* 所見（DB・中継ポートは high）と突き合わせて Orca Item を出すところまで。
+- **Tier**: 0 / 2
+- **誤検知**: collector を入れて 24 時間以内（既存の listener がすべて新規に見える）、`ss` が一時的に読めなかった直後（`host_health_listeners_readable == 0` のとき系列が消えて戻るだけ）、コンテナ再作成でのプロセス名変化（`process` は照合に使わない）。
+
+### PublicListenerUnexpected
+
+- **意味**: 公開アドレスで listen しているポートが **期待する公開ポートの allowlist（22, 80, 443）にない**状態が 30 分続いた。`PublicListenerNew` と違い、24 時間以上前からあるポート（3080 / 8081 / 8890 など）も拾う。
+- **診断**:
+  ```bash
+  ss -ltnp "sport = :<port>"
+  docker ps --filter publish=<port> --format '{{.Names}}\t{{.Image}}\t{{.Ports}}'
+  pq 'host_public_listener{port!~"22|80|443"}'
+  ```
+- **原因**: 既存サービスが 0.0.0.0 で公開されている（Docker の `ports:` / host ネットワーク）、socat/ncat/SOCKS の中継、DB ポートの公開。
+- **修正**: 第一選択は loopback / Tailscale へのバインド変更（Shugo、Tier 2）。外部に公開する必要があるポートだけ allowlist に足す。
+  - **期待する公開ポートの allowlist**: `22, 80, 443`。`operations/monitoring/rules/host-alerts.yml` の `PublicListenerNew` / `PublicListenerUnexpected` の `port!~"22|80|443"` に同じ正規表現が 2 か所ある（片方だけ変えるとテスト `test_listener_alerts_share_one_allowlist_of_22_80_443` が落ちる）。
+  - **変更方法**: **オーナー（Shugo）の判断**。bot は「ポート・プロセス・公開する理由・代替（Tailscale / リバースプロキシ）」を Orca Item（`Needs you`）で出すだけで、勝手に allowlist を広げない。承認後に両方の正規表現を変える PR（Tier 0）を作り、マージ後に `apply-monitoring.sh --merge` でルールを反映する。DB・中継ポート（5432, 15432, 3306, 6379, 27017, 9200, 11211）は allowlist に入れず、公開自体をやめる。
+- **Tier**: 0 / 2
+- **誤検知**: 計画した一時公開（silence を付けて期限を決める）。
 
 ### HighMemoryUsage
 

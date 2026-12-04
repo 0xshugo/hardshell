@@ -354,3 +354,83 @@ tests:
         description: 'Stale terminals are no longer being closed, so orca-server.service memory can grow
           to MemoryMax. Check `systemctl status orca-session-reaper.timer orca-session-reaper.service`.
           Runbook: docs/ops/monitoring.md#orcasessionreaperstale'
+# Listener drift: 3080 has listened since t=0 (public address); 8081 (socat) appears at t=1450m;
+# 22 also appears at t=1450m but is allowlisted; 24 h (offset 1d) = 1440 samples at 1m.
+- interval: 1m
+  input_series:
+  - series: host_public_listener{job="host_health",port="3080",proto="tcp",addr_scope="public",process="unknown"}
+    values: '1x1500'
+  - series: host_public_listener{job="host_health",port="8081",proto="tcp",addr_scope="all",process="socat"}
+    values: '_x1450 1x60'
+  - series: host_public_listener{job="host_health",port="22",proto="tcp",addr_scope="all",process="sshd"}
+    values: '_x1450 1x60'
+  alert_rule_test:
+  - eval_time: 1455m
+    alertname: PublicListenerNew
+    exp_alerts: []
+  - eval_time: 1462m
+    alertname: PublicListenerNew
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: host_health
+        port: "8081"
+        proto: tcp
+        addr_scope: all
+        process: socat
+      exp_annotations:
+        summary: New public listener on port 8081 (socat)
+        description: >-
+          A TCP socket on port 8081 (all addresses, process socat) was not listening 24 hours
+          ago. Find the owner with `ss -ltnp 'sport = :8081'` and
+          `docker ps --filter publish=8081`; a socat/ncat relay or a database port is the worst
+          case. On the first day after the collector is installed every existing listener also
+          counts as new. Runbook: docs/ops/monitoring.md#publiclistenernew
+  - eval_time: 1462m
+    alertname: PublicListenerUnexpected
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: host_health
+        port: "3080"
+        proto: tcp
+        addr_scope: public
+        process: unknown
+      exp_annotations:
+        summary: Unexpected public listener on port 3080 (unknown)
+        description: >-
+          Port 3080 (public addresses, process unknown) listens on a non-loopback,
+          non-Tailscale address and is not one of the expected public ports (22, 80, 443). Bind
+          it to 127.0.0.1 or Tailscale, or ask the owner to add it to the allowlist.
+          Runbook: docs/ops/monitoring.md#publiclistenerunexpected
+  - eval_time: 1490m
+    alertname: PublicListenerUnexpected
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: host_health
+        port: "3080"
+        proto: tcp
+        addr_scope: public
+        process: unknown
+      exp_annotations:
+        summary: Unexpected public listener on port 3080 (unknown)
+        description: >-
+          Port 3080 (public addresses, process unknown) listens on a non-loopback,
+          non-Tailscale address and is not one of the expected public ports (22, 80, 443). Bind
+          it to 127.0.0.1 or Tailscale, or ask the owner to add it to the allowlist.
+          Runbook: docs/ops/monitoring.md#publiclistenerunexpected
+    - exp_labels:
+        severity: warning
+        job: host_health
+        port: "8081"
+        proto: tcp
+        addr_scope: all
+        process: socat
+      exp_annotations:
+        summary: Unexpected public listener on port 8081 (socat)
+        description: >-
+          Port 8081 (all addresses, process socat) listens on a non-loopback, non-Tailscale
+          address and is not one of the expected public ports (22, 80, 443). Bind it to
+          127.0.0.1 or Tailscale, or ask the owner to add it to the allowlist.
+          Runbook: docs/ops/monitoring.md#publiclistenerunexpected
