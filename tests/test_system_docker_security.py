@@ -165,3 +165,60 @@ async def test_listening_ports_elevates_database_and_solo_stack_ports(monkeypatc
     assert by_id["SYS-PORT-443"].severity == Severity.INFO
     assert by_id["SYS-PORT-9090"].severity == Severity.MEDIUM
     assert "SYS-PORT-3306" not in by_id
+
+
+async def test_listening_ports_relay_and_database_relay_ports_are_high(monkeypatch):
+    scanner = SystemScanner()
+    ss_output = "\n".join(
+        [
+            "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process",
+            'LISTEN 0 5 0.0.0.0:15432 0.0.0.0:* users:(("socat",pid=1,fd=5))',
+            "LISTEN 0 5 [::]:15432 [::]:*",
+            'LISTEN 0 5 *:9200 *:* users:(("java",pid=2,fd=5))',
+            'LISTEN 0 5 0.0.0.0:11211 0.0.0.0:* users:(("memcached",pid=3,fd=5))',
+            'LISTEN 0 5 0.0.0.0:3080 0.0.0.0:* users:(("ncat",pid=4,fd=5))',
+            'LISTEN 0 5 0.0.0.0:1080 0.0.0.0:* users:(("microsocks",pid=5,fd=5))',
+            'LISTEN 0 5 0.0.0.0:8081 0.0.0.0:* users:(("node",pid=6,fd=5))',
+            'LISTEN 0 5 0.0.0.0:5432 0.0.0.0:* users:(("socat",pid=7,fd=5))',
+            'LISTEN 0 5 [::]:3000 [::]:* users:(("node",pid=8,fd=5))',
+        ]
+    )
+    monkeypatch.setattr("shutil.which", lambda cmd: "/usr/bin/ss" if cmd == "ss" else None)
+
+    async def fake_run(*argv: str):
+        return (0, ss_output, "")
+
+    monkeypatch.setattr(scanner, "_run", fake_run)
+    findings = await scanner._check_listening_ports()
+    by_id = {f.id: f for f in findings}
+
+    assert [f.id for f in findings].count("SYS-PORT-15432") == 1  # 0.0.0.0 + [::] deduped
+    assert by_id["SYS-PORT-15432"].severity == Severity.HIGH
+    assert "socat" in by_id["SYS-PORT-15432"].title
+    assert by_id["SYS-PORT-9200"].severity == Severity.HIGH
+    assert by_id["SYS-PORT-11211"].severity == Severity.HIGH
+    assert by_id["SYS-PORT-3080"].severity == Severity.HIGH  # ncat on an ordinary port
+    assert by_id["SYS-PORT-1080"].severity == Severity.HIGH  # socks proxy
+    assert by_id["SYS-PORT-8081"].severity == Severity.MEDIUM  # unchanged
+    assert by_id["SYS-PORT-3000"].severity == Severity.MEDIUM  # [::] now detected
+    assert by_id["SYS-PORT-5432"].severity == Severity.CRITICAL  # never lowered
+    assert "firewall" in by_id["SYS-PORT-15432"].remediation
+
+
+def test_docker_hostnet_severity_follows_relay_image():
+    scanner = SystemScanner()
+    host_config = {"NetworkMode": "host", "IpcMode": "private"}
+
+    def hostnet(image: str, entrypoint: str = ""):
+        findings = scanner._docker_container_findings("c", host_config, [], image, entrypoint)
+        (found,) = [f for f in findings if f.id == "SYS-DOCKER-HOSTNET"]
+        return found
+
+    assert hostnet("alpine/socat:latest").severity == Severity.HIGH
+    assert hostnet("registry.example/tools/ncat").severity == Severity.HIGH
+    assert hostnet("busybox", "/usr/bin/socat").severity == Severity.HIGH
+    assert hostnet("nginx:1.27").severity == Severity.MEDIUM
+    assert hostnet("").severity == Severity.MEDIUM
+    assert hostnet("ghcr.io/acme/netcat-tools:1").severity == Severity.HIGH
+    assert hostnet("grafana/grafana").severity == Severity.MEDIUM  # no substring false positive
+    assert "relay" in hostnet("alpine/socat").remediation

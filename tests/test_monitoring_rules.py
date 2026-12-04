@@ -75,6 +75,7 @@ def _metric_names(expr: str) -> set[str]:
     expr = re.sub(r'"[^"]*"', "", expr)
     expr = re.sub(r"\{[^}]*\}", "", expr)
     expr = re.sub(r"\[[^\]]*\]", "", expr)
+    expr = re.sub(r"\b(?:on|ignoring|by|without)\s*\([^)]*\)", "", expr)  # label lists
     names = set(re.findall(r"[A-Za-z_:][A-Za-z0-9_:]*", expr))
     return {n for n in names if n not in PROMQL_WORDS and not re.fullmatch(r"\d+[smhd]", n)}
 
@@ -337,6 +338,30 @@ def _write(path: Path, text: str, mode: int | None = None) -> Path:
     return path
 
 
+# `ss -ltnHp` as seen by the unprivileged collector: wildcard and specific binds, loopback,
+# Tailscale (CGNAT + fd7a), RFC1918/ULA/link-local, IPv4 + IPv6 twins of one port, and
+# sockets whose process is unreadable.
+SS_FIXTURE = """\
+LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))
+LISTEN 0 4096 [::]:22 [::]:*
+LISTEN 0 4096 0.0.0.0:80 0.0.0.0:*
+LISTEN 0 4096 *:443 *:*
+LISTEN 0 4096 127.0.0.1:5432 0.0.0.0:*
+LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:*
+LISTEN 0 4096 [::1]:6379 [::]:*
+LISTEN 0 4096 100.101.102.103:41641 0.0.0.0:*
+LISTEN 0 4096 [fd7a:115c:a1e0::1]:8443 [::]:*
+LISTEN 0 4096 172.17.0.1:2375 0.0.0.0:*
+LISTEN 0 4096 192.168.1.5:9000 0.0.0.0:*
+LISTEN 0 4096 [fe80::1%eth0]:9001 [::]:*
+LISTEN 0 4096 0.0.0.0:15432 0.0.0.0:* users:(("socat",pid=9,fd=3))
+LISTEN 0 4096 [::]:15432 [::]:*
+LISTEN 0 4096 203.0.113.5:8081 0.0.0.0:*
+LISTEN 0 4096 [2001:db8::1]:3080 [::]:*
+LISTEN 0 4096 0.0.0.0:8890 0.0.0.0:* users:(("we\"ird name",pid=3,fd=3))
+"""
+
+
 @pytest.fixture
 def fixture_env(tmp_path: Path) -> dict[str, str]:
     cg = tmp_path / "cgroup"
@@ -379,6 +404,13 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
         "esac\n",
         0o755,
     )
+    ss = _write(
+        tmp_path / "bin" / "ss",
+        "#!/usr/bin/env bash\n"
+        'printf "%s\\n" "$*" >> "$SS_LOG"\n'
+        "cat <<'EOF'\n" + SS_FIXTURE + "EOF\n",
+        0o755,
+    )
     curl_log = tmp_path / "curl.log"
     curl = _write(
         tmp_path / "bin" / "curl",
@@ -393,6 +425,8 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
         HOST_HEALTH_SYSTEMCTL=str(systemctl),
         HOST_HEALTH_CURL=str(curl),
         HOST_HEALTH_DOCKER=str(docker),
+        HOST_HEALTH_SS=str(ss),
+        SS_LOG=str(tmp_path / "ss.log"),
         DOCKER_LOG=str(tmp_path / "docker.log"),
         HOST_HEALTH_PUSHGATEWAY_URL="http://pushgateway.invalid:9091/",
         CURL_LOG=str(curl_log),
@@ -450,6 +484,62 @@ def test_collector_print_produces_expected_metrics(fixture_env: dict[str, str]) 
     assert s["host_health_docker_readable"] == 1
     assert "# TYPE orca_server_pids_events_max_total counter" in result.stdout
     assert not Path(fixture_env["CURL_LOG"]).exists(), "--print must not push"
+
+
+def test_collector_reports_only_public_listeners(fixture_env: dict[str, str]) -> None:
+    result = _run_collector(fixture_env, "--print")
+    assert result.returncode == 0, result.stderr
+    s = _samples(result.stdout)
+    listeners = {k for k in s if k.startswith("host_public_listener{")}
+    pre = "host_public_listener"
+    assert listeners == {
+        pre + '{port="22",proto="tcp",addr_scope="all",process="sshd"}',
+        pre + '{port="22",proto="tcp",addr_scope="all",process="unknown"}',
+        pre + '{port="80",proto="tcp",addr_scope="all",process="unknown"}',
+        pre + '{port="443",proto="tcp",addr_scope="all",process="unknown"}',
+        pre + '{port="15432",proto="tcp",addr_scope="all",process="socat"}',
+        pre + '{port="15432",proto="tcp",addr_scope="all",process="unknown"}',
+        pre + '{port="8081",proto="tcp",addr_scope="public",process="unknown"}',
+        pre + '{port="3080",proto="tcp",addr_scope="public",process="unknown"}',
+        pre + '{port="8890",proto="tcp",addr_scope="all",process="we"}',
+    }
+    assert all(s[k] == 1 for k in listeners)
+    assert s["host_health_listeners_readable"] == 1
+    assert "# TYPE host_public_listener gauge" in result.stdout
+    # Loopback, Tailscale, RFC1918/ULA and link-local sockets never become series.
+    for port in ("5432", "53", "6379", "41641", "8443", "2375", "9000", "9001"):
+        assert f'port="{port}"' not in result.stdout, port
+    assert Path(fixture_env["SS_LOG"]).read_text().splitlines() == ["-ltnHp"]
+
+
+def test_collector_caps_listeners_and_survives_ss_failure(fixture_env: dict[str, str]) -> None:
+    fixture_env["HOST_HEALTH_MAX_LISTENERS"] = "3"
+    capped = _run_collector(fixture_env, "--print")
+    assert capped.returncode == 0
+    assert len(re.findall(r"^host_public_listener\{", capped.stdout, re.M)) == 3
+    assert "more than 3 public listeners" in capped.stderr
+    fixture_env["HOST_HEALTH_SS"] = "false"
+    failed = _run_collector(fixture_env, "--print")
+    assert failed.returncode == 0
+    assert "ss failed" in failed.stderr
+    s = _samples(failed.stdout)
+    assert s["host_health_listeners_readable"] == 0
+    assert not any(k.startswith("host_public_listener") for k in s)
+    assert "host_load1" in s
+
+
+def test_listener_alerts_share_one_allowlist_of_22_80_443() -> None:
+    rules = {r["alert"]: r for r in _alerts(HOST_RULES)}
+    allow = set()
+    for name in ("PublicListenerNew", "PublicListenerUnexpected"):
+        (regex,) = re.findall(r'port!~"([^"]+)"', rules[name]["expr"])
+        allow.add(regex)
+        assert rules[name]["labels"]["severity"] == "warning"
+    assert allow == {"22|80|443"}
+    assert rules["PublicListenerNew"]["for"] == "10m"
+    assert rules["PublicListenerUnexpected"]["for"] == "30m"
+    assert "offset 1d" in rules["PublicListenerNew"]["expr"]
+    assert "unless" in rules["PublicListenerNew"]["expr"]
 
 
 def test_collector_pushes_with_put_to_host_health_job(fixture_env: dict[str, str]) -> None:

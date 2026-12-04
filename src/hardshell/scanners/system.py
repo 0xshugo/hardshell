@@ -12,6 +12,30 @@ from pathlib import Path
 from hardshell.config import ScanConfig
 from hardshell.models import Finding, Severity
 
+# Database/cache/search ports that are HIGH when exposed on all interfaces. The classic
+# CRITICAL set (5432, 3306, 6379, 27017) lives in _check_listening_ports and is not lowered.
+# 15432 is the usual alternate Postgres port used by socat/proxy forwards.
+RELAY_DB_PORTS: dict[str, str] = {
+    "15432": "PostgreSQL (alternate/relay port)",
+    "9200": "Elasticsearch/OpenSearch HTTP",
+    "9300": "Elasticsearch transport",
+    "11211": "Memcached",
+    "1433": "SQL Server",
+    "5984": "CouchDB",
+    "9042": "Cassandra",
+    "2379": "etcd",
+}
+_RELAY_NAME = re.compile(
+    r"(?:^|[/:_.\- ])(?:socat|ncat|netcat|nc|socks\w*|microsocks|3proxy|danted|gost"
+    r"|rinetd|redsocks)(?:$|[/:_.\- ])",
+    re.IGNORECASE,
+)
+
+
+def is_relay_process(name: str) -> bool:
+    """True for process or image names of generic TCP relays/SOCKS proxies."""
+    return bool(_RELAY_NAME.search(name or ""))
+
 
 class SystemScanner:
     name = "system"
@@ -122,6 +146,7 @@ class SystemScanner:
         if rc != 0:
             return findings
 
+        seen_ports: set[str] = set()
         for line in out.strip().splitlines()[1:]:  # skip header
             parts = line.split()
             if len(parts) < 5:
@@ -133,9 +158,13 @@ class SystemScanner:
                 local_addr.startswith("0.0.0.0:")
                 or local_addr.startswith("*:")
                 or local_addr.startswith(":::")
+                or local_addr.startswith("[::]:")
             )
             if is_wildcard:
                 port = local_addr.rsplit(":", 1)[-1]
+                if port in seen_ports:  # same port on 0.0.0.0 and [::]: one finding
+                    continue
+                seen_ports.add(port)
                 process = parts[-1] if len(parts) > 5 else "unknown"
 
                 # Extract process name from users:(("sshd",pid=...))
@@ -182,6 +211,24 @@ class SystemScanner:
                         f"Bind {service_label} to 127.0.0.1:{port}, place behind a reverse proxy "
                         "with authentication or Tailscale/Cloudflare Access, and restrict via "
                         "provider firewall."
+                    )
+                elif port in RELAY_DB_PORTS or is_relay_process(proc_name):
+                    if port in RELAY_DB_PORTS:
+                        service_label = RELAY_DB_PORTS[port]
+                        title = (
+                            f"Database/relay port {port} ({service_label} / {proc_name}) "
+                            "exposed on all interfaces"
+                        )
+                    else:
+                        title = (
+                            f"Relay process {proc_name} listening on port {port} on all interfaces"
+                        )
+                    sev = Severity.HIGH
+                    remediation = (
+                        f"Bind to 127.0.0.1:{port} or a Tailscale address. An open TCP relay "
+                        "(socat/ncat/socks) or database port forwards unauthenticated traffic "
+                        "to its backend: stop the relay container/process or restrict it with "
+                        "the provider firewall and a DOCKER-USER drop rule."
                     )
                 elif port in well_known:
                     sev = Severity.INFO
@@ -527,6 +574,8 @@ class SystemScanner:
         container: str,
         host_config: dict[str, object],
         mounts: list[dict[str, object]],
+        image: str = "",
+        entrypoint: str = "",
     ) -> list[Finding]:
         findings: list[Finding] = []
 
@@ -544,14 +593,26 @@ class SystemScanner:
 
         network_mode = str(host_config.get("NetworkMode") or "")
         if network_mode == "host":
+            relay = is_relay_process(image) or is_relay_process(entrypoint)
             findings.append(
                 Finding(
                     id="SYS-DOCKER-HOSTNET",
                     scanner="system",
-                    severity=Severity.MEDIUM,
-                    title=f"Container '{container}' uses host network",
+                    severity=Severity.HIGH if relay else Severity.MEDIUM,
+                    title=(
+                        f"Container '{container}' runs a TCP relay image ({image or entrypoint}) "
+                        "on the host network"
+                        if relay
+                        else f"Container '{container}' uses host network"
+                    ),
                     affected=container,
-                    remediation="Use bridge networking with explicit port mappings.",
+                    remediation=(
+                        "A relay (socat/ncat/socks) on the host network exposes its backend on "
+                        "every host address. Remove it or bind the listener to "
+                        "127.0.0.1/Tailscale; use bridge networking with explicit port mappings."
+                        if relay
+                        else "Use bridge networking with explicit port mappings."
+                    ),
                 )
             )
 
@@ -815,25 +876,36 @@ class SystemScanner:
                     continue
                 inspect_fmt = (
                     "{{json .HostConfig}}|||{{json .Mounts}}|||{{json .NetworkSettings.Ports}}"
+                    "|||{{json .Config.Image}}|||{{json .Path}}"
                 )
                 rc2, inspect_out, _ = await self._run(
                     "docker", "inspect", "--format", inspect_fmt, container
                 )
                 if rc2 != 0 or inspect_out.count("|||") < 1:
                     continue
-                parts = inspect_out.strip().split("|||", 2)
+                parts = inspect_out.strip().split("|||", 4)
                 host_raw = parts[0]
                 mounts_raw = parts[1]
-                ports_raw = parts[2] if len(parts) == 3 else "{}"
+                ports_raw = parts[2] if len(parts) >= 3 else "{}"
+                image = ""
+                entrypoint = ""
                 try:
                     host_config = json.loads(host_raw)
                     mounts = json.loads(mounts_raw)
                     ports = json.loads(ports_raw) if ports_raw and ports_raw != "null" else {}
+                    if len(parts) >= 4:
+                        image = str(json.loads(parts[3]) or "")
+                    if len(parts) >= 5:
+                        entrypoint = str(json.loads(parts[4]) or "")
                 except json.JSONDecodeError as exc:
                     raise RuntimeError("docker_inspect_parse_failed") from exc
                 if not isinstance(host_config, dict) or not isinstance(mounts, list):
                     raise RuntimeError("docker_inspect_shape_invalid")
-                findings.extend(self._docker_container_findings(container, host_config, mounts))
+                findings.extend(
+                    self._docker_container_findings(
+                        container, host_config, mounts, image, entrypoint
+                    )
+                )
                 if isinstance(ports, dict):
                     container_ports[container] = ports
 

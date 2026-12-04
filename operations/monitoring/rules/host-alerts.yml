@@ -216,3 +216,39 @@ groups:
             `systemctl is-active {{ $labels.unit }}` has not been active for 5 minutes, so its
             job no longer runs. Check `systemctl status {{ $labels.unit }}` and
             `systemctl list-timers`. Runbook: docs/ops/monitoring.md#systemdunitinactive
+
+      # --- listener drift (host_public_listener from `ss -ltnHp`) ----------------------------
+      # Expected public ports: 22, 80, 443. The allowlist is the regex below and is repeated in
+      # both rules (tests/test_monitoring_rules.py fails if the two copies differ). Changing it
+      # is an owner (Shugo) decision: docs/ops/runbook-alerts.md#publiclistenerunexpected.
+      # Prometheus anchors regexes, so "22" never matches 2222.
+      - alert: PublicListenerNew
+        expr: >-
+          host_public_listener{port!~"22|80|443"}
+          unless on(port, proto, addr_scope) (host_public_listener offset 1d)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "New public listener on port {{ $labels.port }} ({{ $labels.process }})"
+          description: >-
+            A TCP socket on port {{ $labels.port }} ({{ $labels.addr_scope }} addresses, process
+            {{ $labels.process }}) was not listening 24 hours ago. Find the owner with
+            `ss -ltnp 'sport = :{{ $labels.port }}'` and `docker ps --filter publish={{ $labels.port }}`;
+            a socat/ncat relay or a database port is the worst case. On the first day after the
+            collector is installed every existing listener also counts as new.
+            Runbook: docs/ops/monitoring.md#publiclistenernew
+
+      - alert: PublicListenerUnexpected
+        expr: host_public_listener{port!~"22|80|443"}
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Unexpected public listener on port {{ $labels.port }} ({{ $labels.process }})"
+          description: >-
+            Port {{ $labels.port }} ({{ $labels.addr_scope }} addresses, process
+            {{ $labels.process }}) listens on a non-loopback, non-Tailscale address and is not
+            one of the expected public ports (22, 80, 443). Bind it to 127.0.0.1 or Tailscale,
+            or ask the owner to add it to the allowlist.
+            Runbook: docs/ops/monitoring.md#publiclistenerunexpected

@@ -114,6 +114,8 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | HostRootDiskHigh | / 使用率 > 0.85 10m（warning）、> 0.92 5m（critical） | warning / critical |
 | HostMemoryAvailableLow | MemAvailable / MemTotal < 0.10 10m | warning |
 | SystemdUnitInactive | `systemd_unit_active == 0` 5m（service は critical、timer は warning） | critical / warning |
+| PublicListenerNew | 24h 前にはなかった公開 listener（22/80/443 を除く）10m | warning |
+| PublicListenerUnexpected | allowlist（22/80/443）外の公開 listener 30m | warning |
 | HighMemoryUsage | working set / メモリ上限 > 0.9（上限ありのコンテナのみ）5m | warning |
 | HighCPUUsage | `rate(container_cpu_usage_seconds_total[5m]) > 0.8` 5m | warning |
 | ContainerDown | cadvisor が 60 秒超見ていないコンテナ 2m | critical |
@@ -274,6 +276,18 @@ systemctl status orca-session-reaper.timer orca-session-reaper.service
 `systemctl is-active` が 5 分間 active でない。service（`orca-server.service`, `docker.service`）は
 critical、timer（`hardshell-watch.timer`, `secfeed-monitor.timer`）は warning。
 `systemctl status <unit>` と journal を見てから再起動する。timer は `systemctl list-timers` も確認する。
+
+### PublicListenerNew
+
+`host-health-push.sh` が `ss -ltnHp` から作る `host_public_listener{port,proto,addr_scope,process}` が、24 時間前には
+なかった。loopback・Tailscale・プライベート（RFC1918/ULA）・link-local は対象外。`addr_scope` は `all`（0.0.0.0 / ::）か
+`public`（個別の公開アドレス）。collector を入れた直後の 24 時間は既存の listener もすべて「新規」になる。
+所有者の特定と判断手順は [runbook](runbook-alerts.md#publiclistenernew)。
+
+### PublicListenerUnexpected
+
+allowlist（22, 80, 443）以外のポートが公開アドレスで listen している。30m 続くと発火する。
+allowlist の変更はオーナー判断（[runbook](runbook-alerts.md#publiclistenerunexpected)）。
 
 ### HighMemoryUsage
 
