@@ -13,6 +13,11 @@
 #   sudo operations/install-hardshell-opsd.sh --enable-queue
 #   sudo operations/install-hardshell-opsd.sh --enable-queue --verify
 #
+# A sandboxed requester (a service with ProtectSystem=strict, e.g. the Orca bot) can only
+# write where its unit allows. Give its unit name to install a drop-in that makes only the
+# requests/ dir writable for it (never the spool root or results/); restart that unit after:
+#   sudo operations/install-hardshell-opsd.sh --requester-unit orca-server.service
+#
 # What it does (idempotent):
 #   1. sysusers: write-only requester group hardshell-ops-req (created EMPTY)
 #   2. tmpfiles: /etc/hardshell-opsd (root), spool (requests 1730 root:req,
@@ -23,6 +28,8 @@
 #   5. unit files (.service + .path + .timer) + systemctl daemon-reload
 #   6. adds orca-control (and only orca-control) to hardshell-ops-req. Running
 #      processes keep their old groups: restart the Orca bot service afterwards.
+#   6b. with --requester-unit UNIT only: drop-in /etc/systemd/system/UNIT.d/50-hardshell-ops-queue.conf
+#      (ReadWritePaths=/var/spool/hardshell-ops/requests) + daemon-reload. Never restarts UNIT.
 #   With --enable-queue only: systemctl enable --now hardshell-opsd.path .timer, after
 #   the inert receipt passes (it refuses to enable an install that does not verify).
 #   Preflight and --verify also refuse a venv (or any parent) that is not root-owned or
@@ -59,6 +66,12 @@ SYSUSERS=/etc/sysusers.d/hardshell-opsd.conf
 TMPFILES=/etc/tmpfiles.d/hardshell-opsd.conf
 ETC_DIR=/etc/hardshell-opsd
 CONFIG=$ETC_DIR/opsd.json
+SRC_DROPIN="$SCRIPT_DIR/systemd/50-hardshell-ops-queue.conf"
+DROPIN_NAME=50-hardshell-ops-queue.conf
+REQUESTS_DIR=/var/spool/hardshell-ops/requests
+REQUESTER_UNIT=""
+DROPIN_DIR=""
+DROPIN=""
 VENV=/opt/hardshell-executor/venv
 OPSD_LOG=/var/log/hardshell-opsd/opsd.jsonl
 REQUESTER_USER=orca-control
@@ -82,6 +95,8 @@ Usage: sudo $0 [--enable-queue] [--dry-run]
   --verify             read-only post-install checks; writes a JSON receipt, exit 6 on failure
   --receipt PATH       receipt path for --verify (default $RECEIPT)
   --threshold SCORE    max systemd-analyze security exposure for --verify (default $THRESHOLD)
+  --requester-unit UNIT  unit of a sandboxed requester (e.g. orca-server.service): install a
+                       drop-in that lets it write $REQUESTS_DIR only; restart UNIT afterwards
 EOF
 }
 
@@ -92,11 +107,21 @@ while [[ $# -gt 0 ]]; do
     --enable-queue) ENABLE_QUEUE=1 ;;
     --receipt) RECEIPT="${2:?--receipt needs a path}"; shift ;;
     --threshold) THRESHOLD="${2:?--threshold needs a score}"; shift ;;
+    --requester-unit) REQUESTER_UNIT="${2:?--requester-unit needs a unit name}"; shift ;;
     -h | --help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 64 ;;
   esac
   shift
 done
+
+if [[ -n "$REQUESTER_UNIT" ]]; then
+  if [[ ! "$REQUESTER_UNIT" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.service$ ]]; then
+    echo "--requester-unit must be a plain unit name such as orca-server.service: $REQUESTER_UNIT" >&2
+    exit 64
+  fi
+  DROPIN_DIR="/etc/systemd/system/$REQUESTER_UNIT.d"
+  DROPIN="$DROPIN_DIR/$DROPIN_NAME"
+fi
 
 run() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -154,6 +179,25 @@ run_receipt() {
     --threshold "$THRESHOLD" --receipt "$RECEIPT" "$1"
 }
 
+# Read-only: can the requester unit write requests/? A warning, never a failure.
+check_requester_rw() {
+  if [[ -z "$REQUESTER_UNIT" ]]; then
+    echo "warning: no --requester-unit given: a sandboxed requester cannot write $REQUESTS_DIR unless its unit allows it"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] check: systemctl show -p ReadWritePaths --value %s must list %s\n' "$REQUESTER_UNIT" "$REQUESTS_DIR"
+    return 0
+  fi
+  local rw
+  rw="$(systemctl show -p ReadWritePaths --value "$REQUESTER_UNIT" 2>/dev/null || true)"
+  if [[ " $rw " == *" $REQUESTS_DIR "* ]]; then
+    echo "verify: $REQUESTER_UNIT ReadWritePaths includes $REQUESTS_DIR"
+  else
+    echo "warning: $REQUESTER_UNIT ReadWritePaths does not include $REQUESTS_DIR (run install with --requester-unit $REQUESTER_UNIT, then restart it)"
+  fi
+}
+
 # ----------------------------------------------------------------- --verify
 if [[ "$VERIFY" -eq 1 ]]; then
   if [[ ! "$THRESHOLD" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
@@ -182,13 +226,15 @@ if [[ "$VERIFY" -eq 1 ]]; then
   if [[ "$DRY_RUN" -eq 0 ]]; then
     check_venv || exit 6
   fi
+  step "verify: requester unit ${REQUESTER_UNIT:-(none given)} can write $REQUESTS_DIR (warning only)"
+  check_requester_rw
   run_receipt "$(receipt_state_flag)"
   exit 0
 fi
 
 # ------------------------------------------------------------------ install
 step "0. preflight: source files present; $VENV provided by the executor install, root-owned and not group/other-writable"
-for f in "$SRC_UNIT" "$SRC_PATH" "$SRC_TIMER" "$SRC_SYSUSERS" "$SRC_TMPFILES" "$SRC_CONFIG"; do
+for f in "$SRC_UNIT" "$SRC_PATH" "$SRC_TIMER" "$SRC_SYSUSERS" "$SRC_TMPFILES" "$SRC_CONFIG" "$SRC_DROPIN"; do
   [[ -f "$f" ]] || { echo "missing source file: $f" >&2; exit 1; }
 done
 if [[ "$DRY_RUN" -eq 0 ]]; then
@@ -196,6 +242,12 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
     echo "user $REQUESTER_USER missing: nothing to grant the queue to" >&2
     exit 1
   }
+  if [[ -n "$REQUESTER_UNIT" ]]; then
+    systemctl cat "$REQUESTER_UNIT" >/dev/null 2>&1 || {
+      echo "requester unit $REQUESTER_UNIT is not known to systemd" >&2
+      exit 1
+    }
+  fi
   [[ -x "$VENV/bin/hardshell" ]] || {
     echo "missing $VENV/bin/hardshell: run install-hardshell-executor.sh --wheel first" >&2
     exit 1
@@ -249,6 +301,19 @@ run systemctl daemon-reload
 step "6. requester: add $REQUESTER_USER to $REQUESTER_GROUP (restart its service to pick it up)"
 run usermod -aG "$REQUESTER_GROUP" "$REQUESTER_USER"
 
+# 6b. Optional: a sandboxed requester unit may write requests/ only (never the spool root or results/).
+REQUESTER_NOTE=""
+REQUESTER_ROLLBACK=""
+if [[ -n "$REQUESTER_UNIT" ]]; then
+  step "6b. requester unit: drop-in $DROPIN (ReadWritePaths=$REQUESTS_DIR), daemon-reload (unit NOT restarted)"
+  run install -d -m 0755 -o root -g root "$DROPIN_DIR"
+  run install -m 0644 -o root -g root "$SRC_DROPIN" "$DROPIN"
+  run systemctl daemon-reload
+  REQUESTER_NOTE="Requester unit: restart $REQUESTER_UNIT (not done here); its ReadWritePaths drop-in is inactive until it restarts."
+  REQUESTER_ROLLBACK="  sudo rm -f $DROPIN && sudo rmdir --ignore-fail-on-non-empty $DROPIN_DIR && sudo systemctl daemon-reload
+  sudo systemctl restart $REQUESTER_UNIT   # after the drop-in is removed"
+fi
+
 # 7. Enable, only on explicit request and only if the inert install verifies.
 if [[ "$ENABLE_QUEUE" -eq 1 ]]; then
   if [[ "$DRY_RUN" -eq 0 ]] && systemctl is-enabled --quiet "$PATH_NAME" \
@@ -270,6 +335,8 @@ Done$([[ "$DRY_RUN" -eq 1 ]] && echo " (dry-run: nothing changed)").
 $([[ "$ENABLE_QUEUE" -eq 1 ]] && echo "The queue is ENABLED (--enable-queue): requests are now run." || echo "The units are installed but NOT enabled or started: requests can be written into
 the spool, but nothing reads them until the queue is enabled.")
 
+$REQUESTER_NOTE
+
 Next:
   1. restart the Orca bot service so $REQUESTER_USER picks up the new group
   2. sudo $0 --verify$([[ "$ENABLE_QUEUE" -eq 1 ]] && echo " --enable-queue")   (writes $RECEIPT)$([[ "$ENABLE_QUEUE" -eq 0 ]] && printf '\n  3. to turn the queue on:  sudo %s --enable-queue --dry-run, then without --dry-run' "$0")
@@ -285,5 +352,6 @@ Rollback:
   sudo gpasswd -d $REQUESTER_USER $REQUESTER_GROUP
   sudo rm -f $UNIT $PATH_UNIT $TIMER_UNIT && sudo systemctl daemon-reload
   sudo rm -f $SYSUSERS $TMPFILES
+$REQUESTER_ROLLBACK
   # keep /var/spool/hardshell-ops (done/rejected/quarantine/results) and $OPSD_LOG as evidence
 EOF
