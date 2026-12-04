@@ -8,6 +8,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Autonomous Defense
 
+- **Jev-first AI triage**: the local LLM now runs only for cases Jev marks
+  `review`/`uncertain` (or when Jev is unavailable); `model_state()` accepts
+  nginx and distro-package cases with strict, normalized fields; backlogs are
+  ordered by exposure/severity and spread over the daily caps with a reported
+  deferral list; new `hardshell_watch_ai_*` cost metrics. See
+  `docs/ops/monitoring.md`.
 - **RSI stage 0 specification for the Security check VPS bot** (docs only):
   scoring loop, improvement ledger, stages 0-2, meta-loop, immutable scope,
   open items and read-only baseline plan in `docs/rsi/security-check-vps.md`.
