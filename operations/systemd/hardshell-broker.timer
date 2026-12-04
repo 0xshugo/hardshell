@@ -9,6 +9,8 @@ ConditionPathExists=/etc/hardshell-broker/broker.json
 
 [Timer]
 OnBootSec=2min
+# Schedules a run on a fresh enable or start without a reboot (see hardshell-auto-sync.timer).
+OnActiveSec=2min
 OnUnitInactiveSec=5min
 Unit=hardshell-broker.service
 RandomizedDelaySec=30s

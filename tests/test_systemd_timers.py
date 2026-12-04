@@ -28,6 +28,11 @@ TRIGGER_KEYS = frozenset(
 )
 # Triggers that fire without the unit having run before.
 FIRST_RUN_KEYS = frozenset({"OnBootSec", "OnActiveSec", "OnCalendar"})
+# Triggers relative to the last run. After a disable and re-enable without a
+# reboot the last run may never happen, so they need an anchor that fires on
+# enable/start (OnActiveSec) or a calendar (OnCalendar).
+LAST_RUN_KEYS = frozenset({"OnUnitActiveSec", "OnUnitInactiveSec"})
+ENABLE_ANCHOR_KEYS = frozenset({"OnActiveSec", "OnCalendar"})
 
 
 def _timer_assignments(text: str) -> list[tuple[str, str]]:
@@ -92,11 +97,34 @@ def test_timer_has_first_run_trigger(timer: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("timer", TIMERS, ids=lambda p: str(p.relative_to(ROOT)))
+def test_last_run_timer_has_enable_anchor(timer: Path) -> None:
+    triggers = effective_triggers(_unit_sources(timer))
+    keys = {key for key, _ in triggers}
+    if not keys & LAST_RUN_KEYS:
+        return
+    assert keys & ENABLE_ANCHOR_KEYS, (
+        f"{timer.name}: effective triggers {triggers} use OnUnitActiveSec/"
+        "OnUnitInactiveSec but have no OnActiveSec/OnCalendar, so a re-enable "
+        "without a reboot may schedule no run. Add OnActiveSec=2min."
+    )
+
+
 def test_watch_timer_effective_schedule() -> None:
     timer = OPERATIONS / "systemd" / "hardshell-watch.timer"
     assert effective_triggers(_unit_sources(timer)) == [
         ("OnBootSec", "2m"),
         ("OnUnitInactiveSec", "25m"),
+        ("OnActiveSec", "2m"),
+    ]
+
+
+def test_auto_sync_timer_effective_schedule() -> None:
+    timer = OPERATIONS / "systemd" / "hardshell-auto-sync.timer"
+    assert effective_triggers(_unit_sources(timer)) == [
+        ("OnBootSec", "3min"),
+        ("OnActiveSec", "2min"),
+        ("OnUnitActiveSec", "10min"),
     ]
 
 

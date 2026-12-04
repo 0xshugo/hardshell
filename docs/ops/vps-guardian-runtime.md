@@ -92,6 +92,8 @@ Workspace の `build/early-warning.json` はプレースホルダなので使わ
 
 11/26 04:02 のカーネル更新再起動後、`hardshell-watch` が 3.5 日間一度も動かなかった。原因はリポジトリ外のホスト専用 drop-in `hardshell-watch.timer.d/10-interval.conf` が `OnUnitInactiveSec=`（空）で間隔を変えていたこと。systemd では空の `On*Sec=` / `OnCalendar=` は**そのユニットの全トリガーを消す**ため、ベースの `OnBootSec=2m` も消え、再起動後の初回実行が誰にもスケジュールされなかった。`HardshellWatchStale` がこの間ずっと発火しており、検知はできていた（263 回通知されたが誰も対応しなかった。受けた後の手順と未 ack 時のエスカレーション案は [`runbook-alerts.md`](runbook-alerts.md)）。規約: drop-in で空代入リセットするなら `OnBootSec` を必ず再記述する。drop-in はリポジトリ（`operations/systemd/hardshell-watch.timer.d/`）に置き、`tests/test_systemd_timers.py` が全 timer の実効トリガーに `OnBootSec` / `OnActiveSec` / `OnCalendar` のいずれかがあることを検査する。
 
+同じ規約をもう一段広げる（2026-12-04 インシデント: `hardshell-auto-sync.timer` を数日止めて再 enable したら次回実行が予約されず、本番の自動同期が止まった）。`OnUnitActiveSec=` / `OnUnitInactiveSec=` は直前の service 実行を起点に数えるため、timer を止めた後に再起動なしで enable / start すると、その実行が二度と起きず次回が予約されないことがある。このため、これらを使う timer には `OnActiveSec=`（または `OnCalendar=`）も必ず置く。`OnActiveSec=2min` は enable / start のたびに 2 分後の実行を入れる。`tests/test_systemd_timers.py` がこれを検査する。`hardshell-auto-sync.service` はホスト上にあり `hardshell-ops` が管理するため、リポジトリに置くのは `.timer` のみ。
+
 ## 制御モード
 
 当面は `recommend` + `approve_then_apply` のみ。公開面の破壊的変更は人間承認必須。全体自動修復スイッチは持たない。

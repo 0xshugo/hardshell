@@ -4,6 +4,8 @@ Documentation=file:///home/shugo/hardshell/docs/ops/monitoring.md
 
 [Timer]
 OnBootSec=60s
+# Schedules a run on a fresh enable or start without a reboot (see hardshell-auto-sync.timer).
+OnActiveSec=60s
 OnUnitActiveSec=60s
 AccuracySec=5s
 
