@@ -1,0 +1,26 @@
+# Timer for the HardShell pull-based main auto-sync. Install as
+# /etc/systemd/system/hardshell-auto-sync.timer.
+#
+# OnUnitActiveSec= counts from the last run of the service. If the timer was
+# disabled for days and then enabled or started again without a reboot, that
+# run may never happen, so no next run is scheduled (incident 2026-12-04:
+# production stopped syncing). OnActiveSec=2min makes every fresh enable or
+# start schedule a run 2 minutes later, and OnBootSec covers the boot case.
+#
+# hardshell-auto-sync.service is NOT in this repo. It lives on the host and is
+# managed by hardshell-ops, so do not add a .service file here.
+#
+# tests/test_systemd_timers.py enforces OnActiveSec (or OnCalendar) for every
+# timer that uses OnUnitActiveSec or OnUnitInactiveSec.
+[Unit]
+Description=Run HardShell Pull-based main auto-sync every 10 minutes
+
+[Timer]
+OnBootSec=3min
+OnActiveSec=2min
+OnUnitActiveSec=10min
+RandomizedDelaySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
