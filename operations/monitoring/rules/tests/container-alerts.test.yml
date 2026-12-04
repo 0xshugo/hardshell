@@ -47,19 +47,51 @@ tests:
     alertname: ContainerUnhealthy
     exp_alerts: []
 
-# ContainerDown is unchanged from the live rule: a container cadvisor last saw at t=0 is
-# reported after 60s + for 2m; a container seen every minute never fires.
+# ContainerDown: host_container_expected{name} comes from host-health-push.sh (docker ps -a
+# with a restart policy or compose/Coolify labels). cadvisor's container_last_seen is the
+# liveness signal. Stale for 60s + for 5m fires; everything below must stay quiet.
 - interval: 1m
   input_series:
+  # expected and no longer seen by cadvisor since t=0 -> fires
+  - series: host_container_expected{job="host_health",instance="",name="freshrss"}
+    values: 1x20
   - series: container_last_seen{image="freshrss:latest",name="freshrss"}
-    values: 0x10
+    values: 0x20
+  # expected, never listed by cadvisor (gone) -> fires
+  - series: host_container_expected{job="host_health",instance="",name="dify-api"}
+    values: 1x20
+  # expected and seen every minute -> quiet
+  - series: host_container_expected{job="host_health",instance="",name="task-api"}
+    values: 1x20
   - series: container_last_seen{image="task-api:latest",name="task-api"}
-    values: 0+60x10
+    values: 0+60x20
+  # redeploy: the old Coolify name is stopped but still present, the new timestamp is up -> quiet
+  - series: host_container_expected{job="host_health",instance="",name="abc123-20261201T010000"}
+    values: 1x20
+  - series: container_last_seen{image="app:old",name="abc123-20261201T010000"}
+    values: 0x20
+  - series: host_container_expected{job="host_health",instance="",name="abc123-20261204T020000"}
+    values: 1x20
+  - series: container_last_seen{image="app:new",name="abc123-20261204T020000"}
+    values: 0+60x20
+  # a timestamped container with no newer series is a real outage -> fires
+  - series: host_container_expected{job="host_health",instance="",name="def456-20261201T010000"}
+    values: 1x20
+  - series: container_last_seen{image="app:old",name="def456-20261201T010000"}
+    values: 0x20
+  # `docker run --rm` job: random name, not expected, last seen 3m ago -> quiet
+  - series: container_last_seen{image="alpine:3",name="eager_curie"}
+    values: 0 60 120 stale
+  # removed on purpose (docker rm): leaves the expected gauge, cadvisor stops listing it -> quiet
+  - series: host_container_expected{job="host_health",instance="",name="old-batch"}
+    values: 1 1 1 stale
+  - series: container_last_seen{image="batch:1",name="old-batch"}
+    values: 0 60 120 stale
   alert_rule_test:
-  - eval_time: 2m
+  - eval_time: 3m
     alertname: ContainerDown
     exp_alerts: []
-  - eval_time: 5m
+  - eval_time: 8m
     alertname: ContainerDown
     exp_alerts:
     - exp_labels:
@@ -67,4 +99,32 @@ tests:
         name: freshrss
       exp_annotations:
         summary: 'コンテナ停止: freshrss'
-        description: freshrss が 5m 0s 以上停止しています
+        description: 'freshrss (restart policy または compose/Coolify ラベル付き) が 5 分以上 動いていません。再デプロイで置き換わった旧名は対象外。
+          Runbook: docs/ops/runbook-alerts.md#containerdown'
+    - exp_labels:
+        severity: critical
+        name: dify-api
+      exp_annotations:
+        summary: 'コンテナ停止: dify-api'
+        description: 'dify-api (restart policy または compose/Coolify ラベル付き) が 5 分以上 動いていません。再デプロイで置き換わった旧名は対象外。
+          Runbook: docs/ops/runbook-alerts.md#containerdown'
+    - exp_labels:
+        severity: critical
+        name: def456-20261201T010000
+      exp_annotations:
+        summary: 'コンテナ停止: def456-20261201T010000'
+        description: 'def456-20261201T010000 (restart policy または compose/Coolify ラベル付き) が 5 分以上 動いていません。再デプロイで置き換わった旧名は対象外。
+          Runbook: docs/ops/runbook-alerts.md#containerdown'
+
+# A restart that is back within 5m (planned replacement of a container by the same name)
+# never fires: cadvisor sees it again before `for` elapses.
+- interval: 1m
+  input_series:
+  - series: host_container_expected{job="host_health",instance="",name="freshrss"}
+    values: 1x20
+  - series: container_last_seen{image="freshrss:latest",name="freshrss"}
+    values: 0 60 120 _ _ _ _ 420+60x13
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: ContainerDown
+    exp_alerts: []

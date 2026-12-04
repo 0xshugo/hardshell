@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -131,9 +132,12 @@ def test_refire_with_new_active_at_runs(env):
 def test_resolved_alert_is_dropped_so_a_later_refire_triggers(env):
     _serve(env, _alert("HardshellWatchStale", active_at="2026-11-26T01:00:00Z"))
     assert _run(env).returncode == 0
-    _serve(env)  # resolved
-    assert _run(env).returncode == 1
+    _serve(env)  # resolved: one run so the agent can close its item, then quiet
+    res = _run(env)
+    assert res.returncode == 0
+    assert "decision=run reason=resolved resolved=1 alerts=HardshellWatchStale" in _last_line(res)
     assert json.loads((_state(env) / "seen.json").read_text()) == {}
+    assert _run(env).returncode == 1
     # Same activeAt is enough: once dropped, it is new again.
     _serve(env, _alert("HardshellWatchStale", active_at="2026-11-26T01:00:00Z"))
     res = _run(env)
@@ -202,3 +206,69 @@ def test_state_dir_defaults_under_home(env):
     state = Path(env["HOME"]) / ".local" / "state" / "hardshell-alert-triage"
     assert (state / "pending.json").exists()
     assert not (state / ".alerts-response.json").exists()
+
+
+def _ago(**delta: float) -> str:
+    return (datetime.now(UTC) - timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+
+
+def test_alert_younger_than_15_minutes_does_not_run(env):
+    _serve(env, _alert("ContainerDown", active_at=_ago(minutes=14)))
+    res = _run(env)
+    assert res.returncode == 1
+    assert "decision=skip reason=waiting_min_age firing_critical=0 waiting=1 min_age=900" in (
+        _last_line(res)
+    )
+    assert not (_state(env) / "pending.json").exists()
+    assert json.loads((_state(env) / "seen.json").read_text()) == {}
+
+
+def test_alert_older_than_15_minutes_runs(env):
+    _serve(env, _alert("ContainerDown", active_at=_ago(minutes=16)))
+    res = _run(env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "decision=run reason=new_critical new=1" in _last_line(res)
+    [alert] = _pending(env)["alerts"]
+    assert alert["alertname"] == "ContainerDown"
+
+
+def test_flap_that_resolves_before_15_minutes_never_runs(env):
+    _serve(env, _alert("ContainerDown", active_at=_ago(minutes=6)))
+    assert _run(env).returncode == 1
+    _serve(env)  # self-resolved
+    res = _run(env)
+    assert res.returncode == 1
+    assert "reason=nothing_new" in _last_line(res)
+    assert not (_state(env) / "pending.json").exists()
+
+
+def test_young_alert_runs_on_the_first_check_after_it_aged(env):
+    active_at = _ago(minutes=10)
+    _serve(env, _alert("ContainerDown", active_at=active_at))
+    assert _run(env).returncode == 1
+    assert _run(env, HARDSHELL_ALERT_TRIAGE_MIN_AGE_SECONDS="60").returncode == 0
+
+
+def test_min_age_is_configurable_and_zero_disables_the_wait(env):
+    _serve(env, _alert("ContainerDown", active_at=_ago(seconds=5)))
+    assert _run(env).returncode == 1
+    res = _run(env, HARDSHELL_ALERT_TRIAGE_MIN_AGE_SECONDS="0")
+    assert res.returncode == 0
+    assert "reason=new_critical" in _last_line(res)
+
+
+def test_unparseable_active_at_is_not_held_back(env):
+    _serve(env, _alert("ContainerDown", active_at="not-a-time"))
+    assert _run(env).returncode == 0
+
+
+def test_resolved_alert_is_listed_in_pending_for_item_close(env):
+    _serve(env, _alert("ContainerDown", active_at=_ago(hours=1)))
+    assert _run(env).returncode == 0
+    _serve(env)
+    assert _run(env).returncode == 0
+    pending = _pending(env)
+    assert pending["alerts"] == []
+    [gone] = pending["resolved"]
+    assert gone["alertname"] == "ContainerDown"
+    assert gone["labels"]["alertname"] == "ContainerDown"

@@ -34,8 +34,9 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 
 ここにあるアラートはすべて `critical` か `warning` で、`summary` と、何をすればよいかと
 このページへのリンクを書いた `description` を持つ（`tests/test_monitoring_rules.py` で強制）。
-例外は aoi-system から無変更で引き継いだ `HighCPUUsage` / `ContainerDown` / `ScrapeTargetDown` /
-`SlowAPIResponses` で、annotation は live の文言のまま（テストで live と一致することを固定している）。
+例外は `HighCPUUsage` / `ContainerDown` / `ScrapeTargetDown` / `SlowAPIResponses` で、
+`ContainerDown` 以外の annotation は aoi-system の live の文言のまま（テストで固定）。`ContainerDown` は
+2026-12-04 に絞り込んだ（下の [ContainerDown](#containerdown)）。
 
 ## 何を監視しているか
 
@@ -47,6 +48,8 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 | ホスト | `host_rootfs_used_ratio`, `host_memory_available_ratio`, `host_load1` | `host-health-push.sh`（`df`, `/proc`） |
 | systemd unit | `systemd_unit_active{unit}`（`hardshell-watch.timer`, `secfeed-monitor.timer`, `orca-server.service`, `docker.service`） | `host-health-push.sh`（`systemctl is-active`。timer は待機中も `active`） |
 | 公開 listener | `host_public_listener{port,proto,addr_scope,process}`（loopback・Tailscale・プライベート以外で listen する TCP ソケットごとに 1）, `host_health_listeners_readable` | `host-health-push.sh`（`ss -ltnHp`、非 root、最大 200 件） |
+| 動いているべきコンテナ | `host_container_expected{name}`（restart policy が `no` 以外、または compose / Coolify ラベル付き。停止中も含む） | `host-health-push.sh`（`docker ps -aq` と `docker inspect --format`。read-only） |
+| 計画停止の unit | `systemd_unit_paused{unit}`（`/etc/hardshell/paused-units` の各行） | `host-health-push.sh`（ファイルが無ければ出さない） |
 | コンテナの healthcheck | `host_container_health{name,status}`（稼働中コンテナごとに 1。`status` は `healthy` / `unhealthy` / `starting` / `none`＝healthcheck なし）, `host_health_docker_readable` | `host-health-push.sh`（`docker ps -q` と `docker inspect --format` の read-only 呼び出しのみ。各 10 秒の timeout、最大 200 コンテナ） |
 | 収集器自身 | `push_time_seconds{job="host_health"}` | Pushgateway が付与 |
 | コンテナ（制限付き） | `container_memory_working_set_bytes`, `container_spec_memory_limit_bytes`, `container_cpu_usage_seconds_total` | cadvisor |
@@ -76,6 +79,7 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 ルールが 3 つあった（2026-11-29）。両グループを `rules/app-alerts.yml` / `rules/container-alerts.yml` に
 移して丸ごと置き換え、残りのルール（`ScrapeTargetDown`, `SlowAPIResponses`, `HighErrorRate`,
 `ContainerDown`）は式・`for`・ラベル・annotation・グループの `interval: 30s` まで無変更で引き継いだ
+（`ContainerDown` はその後 2026-12-04 に絞り込んだ）
 （`HighErrorRate` の式はその後 job 単位の集約に修正した。下の [HighErrorRate](#higherrorrate)）。
 
 - `ContainerUnhealthy`: cadvisor は `container_health_status` を出さない。`host-health-push.sh` が
@@ -102,6 +106,7 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | HardshellNewKEV | daily KEV 件数が 24h 前より多い | critical |
 | HardshellNewHighEPSS | daily EPSS-high 件数が 24h 前より多い | warning |
 | HostHealthPushStale | `push_time_seconds{job="host_health"}` が 300s 超古い（または系列なし）2m | critical |
+| HostHealthDockerUnreadable | `host_health_docker_readable == 0` 15m（ContainerDown / ContainerUnhealthy が盲目） | warning |
 | OrcaServerCgroupUnreadable | cgroup ファイルを読めない 10m | warning |
 | OrcaServerTasksNearLimit | pids / TasksMax > 0.8 5m（warning）、> 0.95 1m（critical） | warning / critical |
 | OrcaServerTasksLimitHit | `increase(orca_server_pids_events_max_total[10m]) > 0` | warning |
@@ -119,7 +124,7 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | PublicListenerUnexpected | allowlist（22/80/443）外の公開 listener 30m | warning |
 | HighMemoryUsage | working set / メモリ上限 > 0.9（上限ありのコンテナのみ）5m | warning |
 | HighCPUUsage | `rate(container_cpu_usage_seconds_total[5m]) > 0.8` 5m | warning |
-| ContainerDown | cadvisor が 60 秒超見ていないコンテナ 2m | critical |
+| ContainerDown | `host_container_expected` のコンテナを cadvisor が 60 秒超見ていない 5m（置き換え済みの旧名・使い捨てを除く） | critical |
 | ContainerUnhealthy | `host_container_health{status="unhealthy"} == 1` 3m | warning |
 | ScrapeTargetDown | `up == 0` 2m | critical |
 | SlowAPIResponses | `http_request_duration_seconds` の P95 > 2s 5m | warning |
@@ -201,6 +206,12 @@ journalctl -u hardshell-host-health.service -n 20
 
 スクリプトは常に exit 0 で、失敗理由は journal に出る（`push to ... failed` なら Pushgateway 停止）。
 
+### HostHealthDockerUnreadable
+
+収集器が Docker を読めない（`host_health_docker_readable == 0` が 15 分）。この間 `host_container_expected` /
+`host_container_health` が出ないので、`ContainerDown` と `ContainerUnhealthy` は盲目になる（鳴らないだけで、
+コンテナが落ちていないとは限らない）。対応は [`runbook-alerts.md`](runbook-alerts.md#hosthealthdockerunreadable)。
+
 ### OrcaServerCgroupUnreadable
 
 `/sys/fs/cgroup/system.slice/orca-server.service` を読めないので `OrcaServer*` が発火できない。
@@ -278,6 +289,13 @@ systemctl status orca-session-reaper.timer orca-session-reaper.service
 critical、timer（`hardshell-watch.timer`, `secfeed-monitor.timer`）は warning。
 `systemctl status <unit>` と journal を見てから再起動する。timer は `systemctl list-timers` も確認する。
 
+**計画停止の記録**: 意図して止めた unit は root 所有・mode 0644 の `/etc/hardshell/paused-units` に 1 行 1 unit で書く
+（`#` 以降はコメント、ファイルが無くてもよい）。root 以外の所有、または group/world 書き込み可のファイルは
+収集器が無視する（`ignoring ...: not root-owned or writable by others` を journal に出す）。収集器が `systemd_unit_paused{unit} 1` を push し、
+ルールは `... == 0 unless on(unit) (systemd_unit_paused == 1)` でその unit を黙らせる。unit を再開したら行を消す
+（消さないと、その unit が本当に落ちても鳴らない）。例: 定期ジョブの停止で `secfeed-monitor.timer` を止めたなら
+`secfeed-monitor.timer  # 2026-12-04 定期ジョブ停止`。
+
 ### PublicListenerNew
 
 `host-health-push.sh` が `ss -ltnHp` から作る `host_public_listener{port,proto,addr_scope,process}` が、24 時間前には
@@ -306,9 +324,17 @@ Grafana で継続的か一時的かを確認する。
 
 ### ContainerDown
 
-cadvisor が 60 秒以上見ていないコンテナがある（2 分継続）。aoi-system の live ルールを無変更で
-引き継いだもので、annotation にこのページへのリンクはない。対応は
-[`runbook-alerts.md`](runbook-alerts.md#containerdown)。
+動いているべきコンテナを cadvisor が 60 秒以上見ていない（5 分継続）。動いているべき＝`docker ps -a` で
+restart policy が `no` 以外、または compose / Coolify のラベルがあるもの。収集器が
+`host_container_expected{name}` として push する。次は鳴らない:
+
+- `docker run --rm` の使い捨て（`adjective_surname` の乱数名で policy もラベルも無い）。
+- 再デプロイで置き換わった旧コンテナ: `docker rm` された名前は gauge から消える。まだ残っている
+  Coolify の旧名（`<id>-<YYYYMMDDTHHMMSS>`）は、同じ `<id>` の別コンテナが動いている間は対象外。
+
+`docker rm` で消したコンテナは、置き換えの有無にかかわらず鳴らない（意図した削除と区別できないため）。
+止まっているだけのコンテナや再起動を繰り返すコンテナは `docker ps -a` に残るので鳴る。
+対応は [`runbook-alerts.md`](runbook-alerts.md#containerdown)。
 
 ### ContainerUnhealthy
 

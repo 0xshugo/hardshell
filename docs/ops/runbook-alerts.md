@@ -64,6 +64,7 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [HardshellNewKEV](#hardshellnewkev) | critical | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 2 |
 | [HardshellNewHighEPSS](#hardshellnewhighepss) | warning | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 0–2 |
 | [HostHealthPushStale](#hosthealthpushstale) | critical | host_health_alerts | Shugo sudo / あらもと | 0 / 1–2 |
+| [HostHealthDockerUnreadable](#hosthealthdockerunreadable) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
 | [OrcaServerCgroupUnreadable](#orcaservercgroupunreadable) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
 | [OrcaServerTasksNearLimit](#orcaservertasksnearlimit) | warning / critical | host_health_alerts | Shugo sudo | 0 / 2 |
 | [OrcaServerTasksLimitHit](#orcaservertaskslimithit) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
@@ -250,6 +251,20 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **Tier**: 0 / 1–2
 - **誤検知**: Pushgateway 再作成直後（次の 60 秒周期で解消、`for: 2m`）。
 
+### HostHealthDockerUnreadable
+
+- **意味**: 収集器が Docker を読めない（`host_health_docker_readable == 0` が 15 分）。この間 `ContainerDown` と `ContainerUnhealthy` は盲目（系列が消えるので鳴らない）。
+- **診断**:
+  ```bash
+  id <収集器ユーザー>                      # docker グループに入っているか
+  docker ps --format '{{.Names}}'          # 収集器ユーザーのシェルで実行（権限エラー・timeout を確認）
+  systemctl status hardshell-host-health --no-pager
+  ```
+- **原因**: `docker.service` の停止、収集器ユーザーの docker グループ喪失・ソケット権限の変更、`docker ps` の 10 秒 timeout 超過。
+- **修正**: docker.service が止まっていれば復旧（`SystemdUnitInactive` も出る）。権限は収集器ユーザーを docker グループへ戻す（Shugo）。復旧後は次の 60 秒サイクルで解消する。
+- **Tier**: 0 / 2
+- **誤検知**: Docker 再起動直後の一時的な失敗（`for: 15m` で吸収）。
+
 ### OrcaServerCgroupUnreadable
 
 - **意味**: 収集器が `orca-server.service` の cgroup を読めず、`OrcaServer*` が発火できない。
@@ -420,7 +435,7 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 
 ### SystemdUnitInactive
 
-- **意味**: 監視対象 unit（`orca-server.service`, `docker.service`, `hardshell-watch.timer`, `secfeed-monitor.timer`）が 5 分 active でない。ラベル `unit` を見る。
+- **意味**: 監視対象 unit（`orca-server.service`, `docker.service`, `hardshell-watch.timer`, `secfeed-monitor.timer`）が 5 分 active でない。ラベル `unit` を見る。意図して止めた unit は `/etc/hardshell/paused-units` にある間は鳴らない（下の「計画停止の記録」）。
 - **診断**:
   ```bash
   systemctl status <unit> --no-pager
@@ -430,7 +445,8 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **原因**: 再起動後に enable されていない、起動失敗（設定・依存）、手動停止のまま。
 - **修正**: `sudo journalctl -u <unit> -n 50` で理由を確認し、`sudo systemctl start <unit>`（Shugo）。
 - **Tier**: 0 / 2
-- **誤検知**: 計画メンテナンス中の手動停止（silence を付ける）。
+- **計画停止の記録**: 意図した停止は root 所有・mode 0644 の `/etc/hardshell/paused-units`（1 行 1 unit、`#` 以降はコメント、ファイルが無くてもよい）に unit を書くことで記録する。`echo 'secfeed-monitor.timer  # 2026-12-04 定期ジョブ停止' | sudo tee -a /etc/hardshell/paused-units`（Shugo）。収集器が次の 60 秒サイクルで `systemd_unit_paused{unit} 1` を push し、アラートは消える（silence 不要）。unit を再開したら行を削除する（残すと本当に落ちても鳴らない）。bot はこのファイルを書かない。root 以外の所有、または group/world 書き込み可だと収集器は無視する（`ignoring ...: not root-owned or writable by others`）。作成時は `sudo install -m 0644 -o root -g root`。
+- **誤検知**: 計画停止は上の記録で除外する。記録が無い手動停止は誤検知ではなく「記録漏れ」: Shugo に paused-units への追記を頼む。
 
 ### PublicListenerNew
 
@@ -536,17 +552,17 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 
 ### ContainerDown
 
-- **意味**: cadvisor が 60 秒以上見ていないコンテナがある（2 分継続）。ラベル `name` を見る。
+- **意味**: 動いているべきコンテナを cadvisor が 60 秒以上見ていない状態が 5 分続いた。ラベル `name` を見る。「動いているべき」は `host_container_expected{name}`（`docker ps -a` で restart policy が `no` 以外、または compose / Coolify ラベル付き。収集器が push）。使い捨ての `docker run --rm`（乱数名・policy もラベルも無い）と、再デプロイで置き換わった旧名（`docker rm` 済み、または同じ `<id>` の `<id>-<YYYYMMDDTHHMMSS>` が動いている旧 Coolify コンテナ）では鳴らない。
 - **診断**:
   ```bash
   docker ps -a --filter name=<name> --format '{{.Names}}\t{{.Status}}\t{{.Image}}'
   docker inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.RestartCount}}' <name>
   docker logs --tail 50 <name>
   ```
-- **原因**: クラッシュ、OOM kill、手動停止、再作成（コンテナ ID が変わる）。
-- **修正**: allowlist のサービスなら `hardshell-ops apply-compose <svc>`（あらもと）。それ以外・公開面は Shugo（プレイブック経由）。
+- **原因**: クラッシュ、OOM kill、手動停止（`docker stop`）、再起動ループ。収集器が docker を読めないと（`host_health_docker_readable == 0`）gauge が消えてこのアラートは鳴らなくなる（`HostHealthPushStale` が鳴るのは収集器自体が止まったとき）。
+- **修正**: allowlist のサービスなら `hardshell-ops apply-compose <svc>`（あらもと）。それ以外・公開面は Shugo（プレイブック経由）。意図して止めたコンテナは `docker rm` する（gauge から消えて鳴らなくなる）か、止めたままにするなら Shugo に判断を仰ぐ。
 - **Tier**: 0 / 1–2
-- **誤検知**: 再作成・削除したコンテナは、古い系列が消える（staleness 5 分）まで発火し得る。一度きりのジョブコンテナ（`docker run --rm`）も同様。
+- **誤検知**: 再デプロイ・使い捨てジョブでは鳴らない設計。それでも鳴ったときは、`pq 'host_container_expected{name="<name>"}'` と `docker ps -a` で本当に止まっているかを確認する。`docker rm` したコンテナは、置き換えの有無にかかわらず鳴らない（意図した削除と区別できないため。消えたまま困るサービスは restart policy で `docker ps -a` に残る状態を見る）。
 
 ### ContainerUnhealthy
 
@@ -626,14 +642,19 @@ ack 期限（夜間発火なら 11/26 10:00 JST）を過ぎても残り続け、
 
 | 部品 | パス | 内容 |
 |---|---|---|
-| precheck（30 分ごと、orca-control、root 不要） | `operations/automations/precheck-critical-alerts.sh` | `GET /api/v1/alerts` → `state=firing` かつ `severity=critical` で新しいものがあれば exit 0、無ければ exit 1 |
-| 実行（Sonnet） | `operations/automations/hardshell-alert-triage.prompt.md` | `pending.json` の各アラートについて本ページの診断を実行し、Orca Item を **1 実行 1 件** `Needs you` で作る |
-| テスト | `tests/test_precheck_critical_alerts.py` | fake `curl` でフィクスチャを返し、新規 / 同一 / 再発火 / warning のみ / 到達不能カウンタを確認 |
+| precheck（30 分ごと、orca-control、root 不要） | `operations/automations/precheck-critical-alerts.sh` | `GET /api/v1/alerts` → `state=firing` かつ `severity=critical` で **発火から 15 分以上経った**新しいものがあれば exit 0、無ければ exit 1。対応済みの alert が resolved になったときも exit 0（Item を閉じるため） |
+| 実行（Sonnet） | `operations/automations/hardshell-alert-triage.prompt.md` | `pending.json` の各アラートについて本ページの診断を実行する。自然に解消する・既知の無害な原因なら Item を作らず 1 行のメモだけ残す。**Shugo の作業か判断が要るときだけ** Orca Item を **1 実行 1 件** `Needs you` で作る。resolved になった alert の Item は `orca bot item done` で閉じる |
+| テスト | `tests/test_precheck_critical_alerts.py` | fake `curl` でフィクスチャを返し、新規 / 同一 / 再発火 / warning のみ / 15 分未満 / resolved / 到達不能カウンタを確認 |
 
 **precheck の判定**（最終行に `precheck: decision=<run|skip> reason=<...>` を出す）:
 
 - `reason=new_critical`（exit 0）: firing の critical のうち、`seen.json` に無いもの、または `activeAt` が変わったもの（再発火）が 1 件以上。
   それらを `pending.json` に書いてから `seen.json` に記録する。
+- `reason=resolved`（exit 0）: `seen.json` にあった critical が resolved になった。`pending.json` の `resolved[]` を agent に渡し、
+  その alert で起票した Item を閉じさせる（新規 critical が同時にあれば `reason=new_critical resolved=N`）。
+- `reason=waiting_min_age`（exit 1）: firing の critical はあるが、いずれも `activeAt` から 15 分（`HARDSHELL_ALERT_TRIAGE_MIN_AGE_SECONDS`、既定 900）に達していない。
+  自然に解消する flap はここで止まり、agent は起動せず `seen.json` にも載らない（15 分を超えたあとの最初の実行で新規として拾う）。
+  `activeAt` は rule が最初に成立した時刻なので、rule の `for:` の待ち時間を含む（`for: 5m` の alert は発火して約 10 分で対象になる）。
 - `reason=nothing_new`（exit 1）: 新しい critical が無い（warning・`pending` 状態のアラートは対象外）。
 - `reason=prometheus_unreachable`: curl 失敗または応答が壊れている。連続 3 回目（約 90 分）だけ exit 0 で
   `pending.json` を `{"prometheus_unreachable": true, ...}` にし、「監視が止まっている」Item を作らせる。1〜2 回目と 4 回目以降は exit 1（1 回の停止で 1 件）。
@@ -646,15 +667,19 @@ ack 期限（夜間発火なら 11/26 10:00 JST）を過ぎても残り続け、
 
 | ファイル | 中身 |
 |---|---|
-| `seen.json` | いま firing の critical: キー（`alertname` を含むラベルをソートした JSON）→ `{alertname, activeAt}`。resolved になったものは次の実行で消えるので、後の再発火は新規として拾う |
-| `pending.json` | 直近の exit 0 で agent に渡した内容（`alerts[]` に `labels`・`annotations`・`activeAt`・`value`・`refired`） |
+| `seen.json` | いま firing で 15 分以上経った critical: キー（`alertname` を含むラベルをソートした JSON）→ `{alertname, activeAt}`。resolved になったものは次の実行で消えるので、後の再発火は新規として拾う |
+| `pending.json` | 直近の exit 0 で agent に渡した内容（`alerts[]` に `labels`・`annotations`・`activeAt`・`value`・`refired`、`resolved[]` に閉じる対象の `alertname`・`labels`・`activeAt`） |
 | `unreachable.count` | Prometheus に届かなかった連続回数 |
 
 **リセット**: `rm -r /var/lib/orca-control/.local/state/hardshell-alert-triage`（orca-control で実行）。
 次の実行で、いま firing の critical がすべて新規として 1 件の Item にまとめて起票される。1 つだけ再通知させたいときは
 `seen.json` からそのキーを消す（`jq 'with_entries(select(.value.alertname != "<name>"))'` で書き戻す）。
 
-**環境変数**: `HARDSHELL_PROMETHEUS_URL`（既定 `http://127.0.0.1:9099`）、`HARDSHELL_ALERT_TRIAGE_UNREACHABLE_RUNS`（既定 3）。
+**環境変数**: `HARDSHELL_PROMETHEUS_URL`（既定 `http://127.0.0.1:9099`）、`HARDSHELL_ALERT_TRIAGE_UNREACHABLE_RUNS`（既定 3）、
+`HARDSHELL_ALERT_TRIAGE_MIN_AGE_SECONDS`（既定 900。0 で待ちなし）。
+
+**Needs-you にする条件**: Shugo の作業か判断が要るときだけ。診断で自然に解消する・ランブックの既知の無害な原因と分かった場合は Item を作らず、
+bot のチャット結果に 1 行の静かなメモを残す。Item には Shugo に必要な作業を具体的に書き、bot 側の選択肢を先に置く。
 
 **しないこと**: 修復、silence の作成、Alertmanager 設定の変更、Discord への送信、`/home/shugo` の読み取り、
-resolved 時の Item の自動クローズ（Shugo が閉じる）。
+Item の削除（resolved になった alert の Item を閉じるのは bot の仕事: `orca bot item done <n> --note "<1 行>"`）。

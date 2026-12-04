@@ -26,6 +26,19 @@ groups:
             `journalctl -u hardshell-host-health.service -n 20`.
             Runbook: docs/ops/monitoring.md#hosthealthpushstale
 
+      - alert: HostHealthDockerUnreadable
+        expr: host_health_docker_readable == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: host-health 収集器が Docker を読めない（ContainerDown / ContainerUnhealthy が盲目）
+          description: >-
+            収集器が Docker を読めない間、host_container_expected / host_container_health が出ないため
+            ContainerDown と ContainerUnhealthy は盲目になる。収集器ユーザーで `id` と `docker ps` を確認し、
+            `systemctl status hardshell-host-health` と journal の理由を見る。
+            Runbook: docs/ops/monitoring.md#hosthealthdockerunreadable
+
       - alert: OrcaServerCgroupUnreadable
         expr: host_health_orca_server_cgroup_readable == 0
         for: 10m
@@ -193,8 +206,13 @@ groups:
             `systemd-cgtop -m` and cadvisor in Grafana. Runbook: docs/ops/monitoring.md#hostmemoryavailablelow
 
       # --- systemd units (pushed 0/1 from `systemctl is-active`; timers report active) --------
+      # A planned stop is recorded by adding the unit to /etc/hardshell/paused-units (root-owned,
+      # one unit per line); the collector then pushes systemd_unit_paused{unit} 1 and these rules
+      # stay quiet for it. Remove the line when the unit is started again.
       - alert: SystemdUnitInactive
-        expr: systemd_unit_active{unit=~".+\\.service"} == 0
+        expr: >-
+          (systemd_unit_active{unit=~".+\\.service"} == 0)
+          unless on(unit) (systemd_unit_paused == 1)
         for: 5m
         labels:
           severity: critical
@@ -206,7 +224,9 @@ groups:
             Runbook: docs/ops/monitoring.md#systemdunitinactive
 
       - alert: SystemdUnitInactive
-        expr: systemd_unit_active{unit=~".+\\.timer"} == 0
+        expr: >-
+          (systemd_unit_active{unit=~".+\\.timer"} == 0)
+          unless on(unit) (systemd_unit_paused == 1)
         for: 5m
         labels:
           severity: warning
