@@ -106,6 +106,7 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | HardshellNewKEV | daily KEV 件数が 24h 前より多い | critical |
 | HardshellNewHighEPSS | daily EPSS-high 件数が 24h 前より多い | warning |
 | HostHealthPushStale | `push_time_seconds{job="host_health"}` が 300s 超古い（または系列なし）2m | critical |
+| HostHealthDockerUnreadable | `host_health_docker_readable == 0` 15m（ContainerDown / ContainerUnhealthy が盲目） | warning |
 | OrcaServerCgroupUnreadable | cgroup ファイルを読めない 10m | warning |
 | OrcaServerTasksNearLimit | pids / TasksMax > 0.8 5m（warning）、> 0.95 1m（critical） | warning / critical |
 | OrcaServerTasksLimitHit | `increase(orca_server_pids_events_max_total[10m]) > 0` | warning |
@@ -205,6 +206,12 @@ journalctl -u hardshell-host-health.service -n 20
 
 スクリプトは常に exit 0 で、失敗理由は journal に出る（`push to ... failed` なら Pushgateway 停止）。
 
+### HostHealthDockerUnreadable
+
+収集器が Docker を読めない（`host_health_docker_readable == 0` が 15 分）。この間 `host_container_expected` /
+`host_container_health` が出ないので、`ContainerDown` と `ContainerUnhealthy` は盲目になる（鳴らないだけで、
+コンテナが落ちていないとは限らない）。対応は [`runbook-alerts.md`](runbook-alerts.md#hosthealthdockerunreadable)。
+
 ### OrcaServerCgroupUnreadable
 
 `/sys/fs/cgroup/system.slice/orca-server.service` を読めないので `OrcaServer*` が発火できない。
@@ -282,8 +289,9 @@ systemctl status orca-session-reaper.timer orca-session-reaper.service
 critical、timer（`hardshell-watch.timer`, `secfeed-monitor.timer`）は warning。
 `systemctl status <unit>` と journal を見てから再起動する。timer は `systemctl list-timers` も確認する。
 
-**計画停止の記録**: 意図して止めた unit は root 所有の `/etc/hardshell/paused-units` に 1 行 1 unit で書く
-（`#` 以降はコメント、ファイルが無くてもよい）。収集器が `systemd_unit_paused{unit} 1` を push し、
+**計画停止の記録**: 意図して止めた unit は root 所有・mode 0644 の `/etc/hardshell/paused-units` に 1 行 1 unit で書く
+（`#` 以降はコメント、ファイルが無くてもよい）。root 以外の所有、または group/world 書き込み可のファイルは
+収集器が無視する（`ignoring ...: not root-owned or writable by others` を journal に出す）。収集器が `systemd_unit_paused{unit} 1` を push し、
 ルールは `... == 0 unless on(unit) (systemd_unit_paused == 1)` でその unit を黙らせる。unit を再開したら行を消す
 （消さないと、その unit が本当に落ちても鳴らない）。例: 定期ジョブの停止で `secfeed-monitor.timer` を止めたなら
 `secfeed-monitor.timer  # 2026-12-04 定期ジョブ停止`。

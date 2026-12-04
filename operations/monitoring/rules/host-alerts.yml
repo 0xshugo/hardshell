@@ -26,6 +26,19 @@ groups:
             `journalctl -u hardshell-host-health.service -n 20`.
             Runbook: docs/ops/monitoring.md#hosthealthpushstale
 
+      - alert: HostHealthDockerUnreadable
+        expr: host_health_docker_readable == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: host-health 収集器が Docker を読めない（ContainerDown / ContainerUnhealthy が盲目）
+          description: >-
+            収集器が Docker を読めない間、host_container_expected / host_container_health が出ないため
+            ContainerDown と ContainerUnhealthy は盲目になる。収集器ユーザーで `id` と `docker ps` を確認し、
+            `systemctl status hardshell-host-health` と journal の理由を見る。
+            Runbook: docs/ops/monitoring.md#hosthealthdockerunreadable
+
       - alert: OrcaServerCgroupUnreadable
         expr: host_health_orca_server_cgroup_readable == 0
         for: 10m

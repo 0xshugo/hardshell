@@ -64,6 +64,7 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [HardshellNewKEV](#hardshellnewkev) | critical | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 2 |
 | [HardshellNewHighEPSS](#hardshellnewhighepss) | warning | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 0–2 |
 | [HostHealthPushStale](#hosthealthpushstale) | critical | host_health_alerts | Shugo sudo / あらもと | 0 / 1–2 |
+| [HostHealthDockerUnreadable](#hosthealthdockerunreadable) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
 | [OrcaServerCgroupUnreadable](#orcaservercgroupunreadable) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
 | [OrcaServerTasksNearLimit](#orcaservertasksnearlimit) | warning / critical | host_health_alerts | Shugo sudo | 0 / 2 |
 | [OrcaServerTasksLimitHit](#orcaservertaskslimithit) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
@@ -250,6 +251,20 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **Tier**: 0 / 1–2
 - **誤検知**: Pushgateway 再作成直後（次の 60 秒周期で解消、`for: 2m`）。
 
+### HostHealthDockerUnreadable
+
+- **意味**: 収集器が Docker を読めない（`host_health_docker_readable == 0` が 15 分）。この間 `ContainerDown` と `ContainerUnhealthy` は盲目（系列が消えるので鳴らない）。
+- **診断**:
+  ```bash
+  id <収集器ユーザー>                      # docker グループに入っているか
+  docker ps --format '{{.Names}}'          # 収集器ユーザーのシェルで実行（権限エラー・timeout を確認）
+  systemctl status hardshell-host-health --no-pager
+  ```
+- **原因**: `docker.service` の停止、収集器ユーザーの docker グループ喪失・ソケット権限の変更、`docker ps` の 10 秒 timeout 超過。
+- **修正**: docker.service が止まっていれば復旧（`SystemdUnitInactive` も出る）。権限は収集器ユーザーを docker グループへ戻す（Shugo）。復旧後は次の 60 秒サイクルで解消する。
+- **Tier**: 0 / 2
+- **誤検知**: Docker 再起動直後の一時的な失敗（`for: 15m` で吸収）。
+
 ### OrcaServerCgroupUnreadable
 
 - **意味**: 収集器が `orca-server.service` の cgroup を読めず、`OrcaServer*` が発火できない。
@@ -430,7 +445,7 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **原因**: 再起動後に enable されていない、起動失敗（設定・依存）、手動停止のまま。
 - **修正**: `sudo journalctl -u <unit> -n 50` で理由を確認し、`sudo systemctl start <unit>`（Shugo）。
 - **Tier**: 0 / 2
-- **計画停止の記録**: 意図した停止は root 所有の `/etc/hardshell/paused-units`（1 行 1 unit、`#` 以降はコメント、ファイルが無くてもよい）に unit を書くことで記録する。`echo 'secfeed-monitor.timer  # 2026-12-04 定期ジョブ停止' | sudo tee -a /etc/hardshell/paused-units`（Shugo）。収集器が次の 60 秒サイクルで `systemd_unit_paused{unit} 1` を push し、アラートは消える（silence 不要）。unit を再開したら行を削除する（残すと本当に落ちても鳴らない）。bot はこのファイルを書かない。
+- **計画停止の記録**: 意図した停止は root 所有・mode 0644 の `/etc/hardshell/paused-units`（1 行 1 unit、`#` 以降はコメント、ファイルが無くてもよい）に unit を書くことで記録する。`echo 'secfeed-monitor.timer  # 2026-12-04 定期ジョブ停止' | sudo tee -a /etc/hardshell/paused-units`（Shugo）。収集器が次の 60 秒サイクルで `systemd_unit_paused{unit} 1` を push し、アラートは消える（silence 不要）。unit を再開したら行を削除する（残すと本当に落ちても鳴らない）。bot はこのファイルを書かない。root 以外の所有、または group/world 書き込み可だと収集器は無視する（`ignoring ...: not root-owned or writable by others`）。作成時は `sudo install -m 0644 -o root -g root`。
 - **誤検知**: 計画停止は上の記録で除外する。記録が無い手動停止は誤検知ではなく「記録漏れ」: Shugo に paused-units への追記を頼む。
 
 ### PublicListenerNew

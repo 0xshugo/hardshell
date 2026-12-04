@@ -450,6 +450,8 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
         HOST_HEALTH_DOCKER=str(docker),
         HOST_HEALTH_SS=str(ss),
         HOST_HEALTH_PAUSED_UNITS=str(paused),
+        # Test seam: the fixture file is owned by the test user, not root.
+        HOST_HEALTH_PAUSED_UNITS_SKIP_OWNER_CHECK="1",
         SS_LOG=str(tmp_path / "ss.log"),
         DOCKER_LOG=str(tmp_path / "docker.log"),
         HOST_HEALTH_PUSHGATEWAY_URL="http://pushgateway.invalid:9091/",
@@ -523,6 +525,37 @@ def test_collector_exports_paused_units_from_the_paused_file(fixture_env: dict[s
     assert "ignoring invalid unit name in" in result.stderr
     # systemd_unit_active still reports the real state; the rule does the masking.
     assert s['systemd_unit_active{unit="secfeed-monitor.timer"}'] == 0
+
+
+@pytest.mark.parametrize(
+    ("stat_out", "accepted"),
+    [
+        ("0 644", True),
+        ("0 600", True),
+        ("0 664", False),  # group-writable
+        ("0 646", False),  # world-writable
+        ("1000 644", False),  # not root
+        ("", False),  # stat failed
+    ],
+)
+def test_collector_honours_paused_file_only_if_root_owned_and_not_writable(
+    fixture_env: dict[str, str], tmp_path: Path, stat_out: str, accepted: bool
+) -> None:
+    fixture_env.pop("HOST_HEALTH_PAUSED_UNITS_SKIP_OWNER_CHECK")
+    fake_bin = tmp_path / "fakebin"
+    body = f"echo '{stat_out}'\n" if stat_out else "exit 1\n"
+    _write(fake_bin / "stat", "#!/usr/bin/env bash\n" + body, 0o755)
+    fixture_env["PATH"] = f"{fake_bin}:{fixture_env['PATH']}"
+    result = _run_collector(fixture_env, "--print")
+    assert result.returncode == 0, result.stderr
+    msg = "not root-owned or writable by others"
+    if accepted:
+        assert 'systemd_unit_paused{unit="docker.service"}' in result.stdout
+        assert msg not in result.stderr
+    else:
+        assert "systemd_unit_paused" not in result.stdout
+        assert msg in result.stderr
+        assert "systemd_unit_active" in result.stdout
 
 
 def test_collector_without_paused_file_exports_no_paused_series(

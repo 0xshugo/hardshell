@@ -29,7 +29,9 @@
 #   HOST_HEALTH_MAX_CONTAINERS   default 200 (containers beyond this are not reported)
 #   HOST_HEALTH_SS               default ss ("" or "none" disables listener drift metrics)
 #   HOST_HEALTH_MAX_LISTENERS    default 200 (listeners beyond this are not reported)
-#   HOST_HEALTH_PAUSED_UNITS     default /etc/hardshell/paused-units (root-owned; may be absent)
+#   HOST_HEALTH_PAUSED_UNITS     default /etc/hardshell/paused-units (root-owned, mode 0644; may be
+#                                absent; ignored with a log line if not root-owned or group/world-writable)
+#   HOST_HEALTH_PAUSED_UNITS_SKIP_OWNER_CHECK  set to 1 ONLY in tests to skip the owner/mode check
 #
 # Exit status is always 0. Problems are logged to stderr (journal) with a reason.
 
@@ -55,7 +57,7 @@ case "${1:-}" in
   --print) MODE="print" ;;
   "") ;;
   -h|--help)
-    sed -n '2,34p' "$0"
+    sed -n '2,36p' "$0"
     exit 0
     ;;
   *)
@@ -226,9 +228,20 @@ collect_units() {
 # lists units that were stopped on purpose. Each valid line becomes systemd_unit_paused{unit} 1,
 # and SystemdUnitInactive does not fire for it. Invalid lines are ignored with a log line.
 collect_paused_units() {
-  local line unit header=0
+  local line unit header=0 owner_mode uid mode
   local -A seen=()
   [[ -r "$PAUSED_UNITS_FILE" ]] || return 0
+  # The file silences SystemdUnitInactive, so only root may write it: require uid 0 and no
+  # group/world write bits. HOST_HEALTH_PAUSED_UNITS_SKIP_OWNER_CHECK=1 is for tests only.
+  if [[ "${HOST_HEALTH_PAUSED_UNITS_SKIP_OWNER_CHECK:-}" != "1" ]]; then
+    owner_mode="$(stat -c '%u %a' -- "$PAUSED_UNITS_FILE" 2>/dev/null)" || owner_mode=""
+    uid="${owner_mode%% *}"
+    mode="${owner_mode##* }"
+    if [[ ! "$uid" =~ ^[0-9]+$ || ! "$mode" =~ ^[0-7]+$ ]] || (( uid != 0 )) || (( (8#$mode & 8#022) != 0 )); then
+      log "ignoring $PAUSED_UNITS_FILE: not root-owned or writable by others"
+      return 0
+    fi
+  fi
   while IFS= read -r line || [[ -n "$line" ]]; do
     unit="${line%%#*}"
     unit="${unit#"${unit%%[![:space:]]*}"}"
