@@ -361,6 +361,29 @@ curl -s http://127.0.0.1:9099/api/v1/rules \
 - Prometheus は `web.enable-lifecycle=false` なので、リロードは `docker kill -s HUP task-prometheus`。
 - ロールバック手順は `apply-monitoring.sh --rollback` で表示される。
 
+## AI トリアージ（Jev first）
+
+`hardshell watch --ai` は **Jev を先に呼び、ローカル LLM は Jev が `review` / `uncertain` と答えたケースだけ**
+に使う。Jev は 1 回約 $0.003（日次 $0.10・月次 $1 で上限）で関連性判定が得意、ローカル LLM は
+qwen3:1.7b を 1 CPU で動かすため最大 60 秒/回かかり関連性判定は弱いので、安く速い方で絞ってから
+遅い方に回す。対象は `potentially_affected` / `needs_evidence` の php・nginx ケース（Debian 版 nginx の
+`distro_backport_unverified` を含む）。
+
+- Jev が `unrelated` なら LLM は呼ばず `llm: {"status": "skipped", "reason": "jev_not_relevant"}` を記録する。
+- Jev が未設定・失敗・予算切れ（deferred）のときは判定不能なので、盲目にならないよう LLM を従来どおり
+  実行してよい（フェイルオープンは「助言を出す」側だけ）。
+- AI の出力は助言のみ。`ai_review` 以外は書き換えず、ケースの削除・severity/priority の引き下げ・実行はしない。
+- モデルに出るのは正規化済みの product / version / packaging / codename / dpkg バージョン / 公開 advisory ID
+  のみ（ホスト名・コンテナ名・digest・パス・自由文は出さない）。
+- 順序は公開露出 → severity → priority。日次上限（各 10 回）を超えた分は `deferred`（理由付き）として
+  レポートに残し、翌日以降に回す。同じ入力（advisory・product・version・packaging、`cache_revision`）は
+  台帳のキャッシュから再生されるので、watch を繰り返しても再課金されない。
+
+メトリクス（Pushgateway、`ai_triage` が無い実行では出さない）: `hardshell_watch_ai_run_events{provider,event}`
+（call / cache_hit / failed）、`hardshell_watch_ai_run_skips{provider,reason}`、
+`hardshell_watch_ai_run_deferrals{reason}`、`hardshell_watch_ai_deferred_cases`、台帳の累計
+`hardshell_watch_ai_calls_total{provider}`。
+
 ## 既知のギャップ
 
 - node_exporter がない。ディスク I/O、ネットワーク、ファイルシステム別の容量、inode、

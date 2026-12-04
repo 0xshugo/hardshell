@@ -112,9 +112,9 @@ async def test_jev_to_local_llm_keeps_private_identity_out_and_cannot_execute(bu
                     "answers": {
                         "relevance": {
                             "type": "choice",
-                            "choice": "unrelated",
+                            "choice": "review",
                             "confidence": 0.99,
-                            "probabilities": {"review": 0, "unrelated": 1, "uncertain": 0},
+                            "probabilities": {"review": 1, "unrelated": 0, "uncertain": 0},
                         }
                     }
                 },

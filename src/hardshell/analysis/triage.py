@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import time
 from urllib.parse import urlparse
 
 import httpx
@@ -22,29 +23,97 @@ STEPS = {
 }
 
 
+PRODUCTS = ("php", "nginx")
+PACKAGINGS = {
+    "official_image": "official",
+    "embedded": "embedded",
+    "embedded_distro": "embedded_distro",
+}
+EVIDENCE_STATUSES = {"actionable", "potentially_affected", "needs_evidence"}
+VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+CVE_RE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,19}")
+# dpkg version of a Debian/Ubuntu package, e.g. 1.22.1-9+deb12u10 (as early_warning accepts).
+DPKG_RE = re.compile(r"(?:[0-9]+:)?[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.+~]{1,40}")
+DEB_CODENAMES = {"deb11": "bullseye", "deb12": "bookworm", "deb13": "trixie"}
+CODENAMES = set(DEB_CODENAMES.values()) | {"focal", "jammy", "noble"}
+TRIAGE_PROVIDERS = ("jev", "llm")
+
+
 def model_state(case):
-    # Only normalized product/version and public advisory IDs leave the host.
-    # Never pass host/container identities, digests, scanner prose, secrets or logs.
+    # Only normalized product/version/packaging and public advisory IDs leave the host.
+    # Never pass host/container identities, digests, paths, scanner prose, secrets or logs:
+    # the state is rebuilt from allowlisted, regex-validated fields only.
+    product = case.get("product")
+    installed, fixed = case.get("installed", ""), case.get("fixed")
     if (
-        case.get("product") != "php"
-        or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", case.get("installed", ""))
-        or not re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,19}", case.get("advisory_id", ""))
-        or (
-            case.get("fixed") is not None
-            and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", case["fixed"])
-        )
+        product not in PRODUCTS
+        or not isinstance(installed, str)
+        or not VERSION_RE.fullmatch(installed)
+        or not isinstance(case.get("advisory_id"), str)
+        or not CVE_RE.fullmatch(case["advisory_id"])
+        or (fixed is not None and not (isinstance(fixed, str) and VERSION_RE.fullmatch(fixed)))
+        or case.get("status") not in EVIDENCE_STATUSES
     ):
         raise ValueError("untrusted_model_state")
-    return {
-        "product": case["product"],
-        "installed": case["installed"],
-        "fixed": case["fixed"],
+    state = {
+        "product": product,
+        "installed": installed,
+        "fixed": fixed,
         "advisory_id": case["advisory_id"],
         "evidence_status": case["status"],
         "vendor_backport_verified": False,
         "web_exposure": "unknown",
         "public_advisory": str(case.get("public_summary", ""))[:2000],
     }
+    if product == "php":
+        return state
+    packaging = PACKAGINGS.get(case.get("packaging", "official_image"))
+    dpkg = case.get("distro_package_version")
+    codename = case.get("distro_codename")
+    if packaging is None or (
+        packaging != "embedded_distro" and (dpkg is not None or codename is not None)
+    ):
+        raise ValueError("untrusted_model_state")
+    if dpkg is not None:
+        if not (isinstance(dpkg, str) and len(dpkg) <= 64 and DPKG_RE.fullmatch(dpkg)):
+            raise ValueError("untrusted_model_state")
+        if codename is None:
+            codename = next((v for k, v in DEB_CODENAMES.items() if "+" + k in dpkg), None)
+    if codename is not None and codename not in CODENAMES:
+        raise ValueError("untrusted_model_state")
+    state["packaging"] = packaging
+    if dpkg is not None:
+        state["distro_package_version"] = dpkg
+    if codename is not None:
+        state["distro_codename"] = codename
+    return state
+
+
+def new_stats():
+    """Counters behind the cost KPIs; every key is a bounded, code-like label."""
+    return {
+        "jev_calls": 0,
+        "jev_cache_hits": 0,
+        "jev_failed": 0,
+        "jev_skips": {},
+        "llm_runs": 0,
+        "llm_cache_hits": 0,
+        "llm_failed": 0,
+        "llm_skips": {},
+        "deferrals": {},
+    }
+
+
+def _count(stats, group, reason):
+    if stats is not None:
+        bucket = stats[group]
+        reason = re.sub(r"[^a-z0-9_:]", "_", str(reason).lower())[:64]
+        bucket[reason] = bucket.get(reason, 0) + 1
+
+
+def _bump(stats, key):
+    if stats is not None:
+        stats[key] += 1
 
 
 async def post_json(client, url, *, deadline=25, **kwargs):
@@ -59,7 +128,7 @@ async def post_json(client, url, *, deadline=25, **kwargs):
     return json.loads(body)
 
 
-async def metered_json(client, url, *, budget, provider, **kwargs):
+async def metered_json(client, url, *, budget, provider, stats=None, **kwargs):
     if budget is None:
         raise BudgetDeniedError("budget_not_configured")
     try:
@@ -80,7 +149,9 @@ async def metered_json(client, url, *, budget, provider, **kwargs):
             raise BudgetDeniedError(proof["reason"])
         ticket = budget.admit(provider, kwargs["json"]["model"], kwargs["json"], url)
     if "cached" in ticket:
+        _bump(stats, provider + "_cache_hits")
         return ticket["cached"]
+    _bump(stats, "jev_calls" if provider == "jev" else "llm_runs")
     try:
         body = await post_json(client, url, deadline=60 if provider == "llm" else 25, **kwargs)
     except Exception:
@@ -99,6 +170,7 @@ async def review(
     llm_model=None,
     client=None,
     budget=None,
+    stats=None,
 ):
     if client is None:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False) as owned:
@@ -110,6 +182,7 @@ async def review(
                 llm_model=llm_model,
                 client=owned,
                 budget=budget,
+                stats=stats,
             )
     state = model_state(case)
     decision = {
@@ -119,6 +192,7 @@ async def review(
         "executable": False,
         "requires_approval": True,
     }
+    label = "PHP" if state["product"] == "php" else state["product"]
     if jev_key:
         try:
             body = await metered_json(
@@ -126,6 +200,7 @@ async def review(
                 "https://api.typesafe.ai/v1/systemone",
                 budget=budget,
                 provider="jev",
+                stats=stats,
                 headers={"Authorization": "Bearer " + jev_key},
                 json={
                     "model": jev_model,
@@ -133,10 +208,10 @@ async def review(
                     "questions": {
                         "relevance": {
                             "type": "choice",
-                            "instructions": "Does this PHP advisory require runtime review? "
+                            "instructions": f"Does this {label} advisory require runtime review? "
                             "Version evidence does not establish vendor patch status.",
                             "criteria": {
-                                "review": "An older or uncertain PHP runtime needs review",
+                                "review": f"An older or uncertain {label} runtime needs review",
                                 "unrelated": "Evidence explicitly excludes this product",
                                 "uncertain": "Evidence is incomplete or ambiguous",
                             },
@@ -170,11 +245,23 @@ async def review(
             }
         except BudgetDeniedError as exc:
             decision["jev"] = {"status": "deferred", "reason": exc.code}
+            _count(stats, "deferrals", "jev:" + exc.code)
         except (httpx.HTTPError, TimeoutError, KeyError, TypeError, ValueError):
             decision["jev"] = "failed"
-    # Critical vendor matches and uncertain decisions always reach reasoning review.
-    # No Jev output may discard, downgrade or execute a deterministic case.
-    if llm_url and llm_model:
+            _bump(stats, "jev_failed")
+    else:
+        _count(stats, "jev_skips", "not_configured")
+    # Jev is the cheap relevance filter: the slow local LLM runs only when Jev says
+    # review/uncertain. When Jev is not configured, failed, deferred or out of budget its
+    # answer is unknown, so the LLM may still run (fail open to advice, never to silence).
+    # Neither answer may discard, downgrade or execute a deterministic case: both are advice.
+    jev = decision["jev"]
+    if isinstance(jev, dict) and jev.get("choice") == "unrelated":
+        decision["llm"] = {"status": "skipped", "reason": "jev_not_relevant"}
+        _count(stats, "llm_skips", "jev_not_relevant")
+    elif not (llm_url and llm_model):
+        _count(stats, "llm_skips", "not_configured")
+    else:
         parsed = urlparse(llm_url)
         if (
             parsed.scheme != "http"
@@ -211,6 +298,7 @@ async def review(
                 llm_url.rstrip("/") + "/chat/completions",
                 budget=budget,
                 provider="llm",
+                stats=stats,
                 json={
                     "model": llm_model,
                     "max_tokens": 256,
@@ -261,8 +349,10 @@ async def review(
             }
         except BudgetDeniedError as exc:
             decision["llm"] = {"status": "deferred", "reason": exc.code}
+            _count(stats, "deferrals", "llm:" + exc.code)
         except (httpx.HTTPError, TimeoutError, KeyError, IndexError, TypeError, ValueError):
             decision["llm"] = "failed"
+            _bump(stats, "llm_failed")
     if (
         isinstance(decision["jev"], dict)
         and "choice" in decision["jev"]
@@ -271,3 +361,93 @@ async def review(
     ):
         decision["pipeline_status"] = "advice_ready"
     return decision
+
+
+REVIEWABLE_STATUSES = ("potentially_affected", "needs_evidence")
+_SEVERITY_RANK = {"critical": 0, "major": 1, "high": 1, "medium": 2, "moderate": 2, "low": 3}
+
+
+def priority_key(case):
+    """Backlog order: publicly exposed first, then severity, then priority, then stable id."""
+    return (
+        0 if case.get("exposure") == "public" else 1,
+        _SEVERITY_RANK.get(str(case.get("severity", "")).lower(), 4),
+        str(case.get("priority", "P9")),
+        str(case.get("case_id", "")),
+    )
+
+
+async def triage_batch(
+    cases,
+    *,
+    readiness,
+    feed_gaps=(),
+    budget=None,
+    jev_key=None,
+    jev_model="jev-1.13.0",
+    llm_url=None,
+    llm_model=None,
+    client=None,
+    time_budget=10.0,
+    monotonic=time.monotonic,
+):
+    """Attach advice-only ``ai_review`` to cases, highest priority first.
+
+    Only ``case["ai_review"]`` is written; status, priority, severity and membership of
+    ``cases`` are never changed, so no model answer can remove or downgrade a case. A backlog
+    larger than the daily provider caps is spread over days: cases past the cap are deferred
+    (reason ``daily_budget_exhausted``) and reported, while cases already answered cost
+    nothing again because the ledger replays the cached response (same advisory, product,
+    version, packaging, cache_revision).
+    """
+    stats, deferred = new_stats(), []
+    started = monotonic()
+
+    def defer(case, reason):
+        case["ai_review"] = {"status": "deferred", "reason": reason, "executable": False}
+        _count(stats, "deferrals", reason)
+        deferred.append({"case_id": case.get("case_id"), "reason": reason})
+
+    # A spent daily/monthly cap does not block replaying cached answers; anything else does.
+    unavailable = any(
+        v.get("status") != "ready" and not str(v.get("reason", "")).endswith("_budget_exhausted")
+        for v in readiness.values()
+    )
+    for case in sorted(cases, key=priority_key):
+        if unavailable:
+            defer(case, "ai_pipeline_unavailable")
+        elif monotonic() - started > time_budget:
+            defer(case, "run_time_budget")
+        elif (
+            feed_gaps
+            or case.get("status") not in REVIEWABLE_STATUSES
+            or case.get("product") not in PRODUCTS
+        ):
+            defer(case, "evidence_incomplete")
+        else:
+            try:
+                case["ai_review"] = await review(
+                    case,
+                    jev_key=jev_key,
+                    jev_model=jev_model,
+                    budget=budget,
+                    llm_url=llm_url,
+                    llm_model=llm_model,
+                    client=client,
+                    stats=stats,
+                )
+            except ValueError:
+                case["ai_review"] = {
+                    "status": "needs_review",
+                    "error": "invalid_ai_config_or_state",
+                    "executable": False,
+                }
+                _count(stats, "deferrals", "untrusted_state")
+                deferred.append({"case_id": case.get("case_id"), "reason": "untrusted_state"})
+                continue
+            review_state = case["ai_review"]
+            for provider in TRIAGE_PROVIDERS:
+                answer = review_state.get(provider)
+                if isinstance(answer, dict) and answer.get("status") == "deferred":
+                    deferred.append({"case_id": case.get("case_id"), "reason": answer["reason"]})
+    return {"stats": stats, "deferred": deferred}

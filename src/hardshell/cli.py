@@ -910,7 +910,6 @@ def _advisory_first_seen(path: Path, advisories, now):
 
 async def _run_watch(inventory_path, output, ai, config_path=None):
     import os
-    import time
     from datetime import UTC, datetime
 
     from hardshell.early_warning import blocking_coverage_gaps, build_report, collect_inventory
@@ -987,7 +986,7 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
         from hardshell.analysis.budget import BudgetDeniedError, BudgetLedger
         from hardshell.analysis.funding import check_funding
         from hardshell.analysis.readiness import local_readiness
-        from hardshell.analysis.triage import review
+        from hardshell.analysis.triage import triage_batch
 
         try:
             budget = BudgetLedger(state / "ai")
@@ -1016,44 +1015,20 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
                 "jev": {"status": "unavailable", "reason": "budget_store_unavailable"}
             }
 
-        ai_deadline = time.monotonic() + 100
-        for case in result["cases"][:10]:
-            if any(v.get("status") != "ready" for v in result["ai_readiness"].values()):
-                case["ai_review"] = {
-                    "status": "deferred",
-                    "reason": "ai_pipeline_unavailable",
-                    "executable": False,
-                }
-                continue
-            if time.monotonic() > ai_deadline - 90:
-                case["ai_review"] = {
-                    "status": "deferred",
-                    "reason": "run_time_budget",
-                    "executable": False,
-                }
-                continue
-            if result["feed_gaps"] or case["status"] != "potentially_affected":
-                case["ai_review"] = {
-                    "status": "deferred",
-                    "reason": "evidence_incomplete",
-                    "executable": False,
-                }
-                continue
-            try:
-                case["ai_review"] = await review(
-                    case,
-                    jev_key=os.environ.get("TYPESAFE_API_KEY"),
-                    jev_model=os.environ.get("HARDSHELL_JEV_MODEL", "jev-1.13.0"),
-                    budget=budget,
-                    llm_url=os.environ.get("HARDSHELL_LLM_URL"),
-                    llm_model=os.environ.get("HARDSHELL_LLM_MODEL"),
-                )
-            except ValueError:
-                case["ai_review"] = {
-                    "status": "needs_review",
-                    "error": "invalid_ai_config_or_state",
-                    "executable": False,
-                }
+        # Jev (cheap relevance filter) first; the local LLM only for relevant/uncertain cases.
+        # Cases go highest priority first (public exposure, then severity); what the daily
+        # caps cannot cover is deferred and listed, never dropped. AI output is advice only.
+        result["ai_triage"] = await triage_batch(
+            result["cases"],
+            readiness=result["ai_readiness"],
+            feed_gaps=result["feed_gaps"],
+            budget=budget,
+            jev_key=os.environ.get("TYPESAFE_API_KEY"),
+            jev_model=os.environ.get("HARDSHELL_JEV_MODEL", "jev-1.13.0"),
+            llm_url=os.environ.get("HARDSHELL_LLM_URL"),
+            llm_model=os.environ.get("HARDSHELL_LLM_MODEL"),
+            time_budget=30,
+        )
     if ai and budget is not None:
         try:
             result["ai_budget_usage"] = budget.totals()
