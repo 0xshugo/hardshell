@@ -1650,3 +1650,52 @@ def test_installer_checks_the_venv_and_prints_the_extra_rollback_steps():
     assert "systemctl reset-failed 'hardshell-opsd.*'" in rollback
     verify = _install("--verify")
     assert "parents are root-owned" in verify.stdout and "up to /" in verify.stdout
+
+
+# ------------------------------------------- sandboxed requester (--requester-unit)
+DROPIN_SRC = SYSTEMD / "50-hardshell-ops-queue.conf"
+DROPIN_PATH = "/etc/systemd/system/orca-server.service.d/50-hardshell-ops-queue.conf"
+
+
+def test_requester_dropin_grants_only_the_requests_dir():
+    assert DROPIN_SRC.read_text() == (
+        "[Service]\nReadWritePaths=/var/spool/hardshell-ops/requests\n"
+    )
+
+
+def test_requester_unit_dry_run_installs_the_dropin_and_never_restarts():
+    out = _install("--requester-unit", "orca-server.service")
+    assert out.returncode == 0, out.stderr
+    assert "[dry-run] install -m 0644 -o root -g root" in out.stdout
+    assert DROPIN_PATH in out.stdout
+    assert "[dry-run] systemctl daemon-reload" in out.stdout
+    assert "[dry-run] systemctl restart" not in out.stdout
+    assert "restart orca-server.service (not done here)" in out.stdout
+    assert "/var/spool/hardshell-ops/results" not in DROPIN_SRC.read_text()
+
+
+def test_requester_unit_rollback_removes_the_dropin():
+    rollback = _install("--requester-unit", "orca-server.service").stdout.split("Rollback:")[1]
+    assert f"sudo rm -f {DROPIN_PATH}" in rollback
+    assert "sudo systemctl restart orca-server.service" in rollback
+    assert "orca-server" not in _install().stdout
+
+
+@pytest.mark.parametrize(
+    "unit", ["../evil.service", "orca-server", "orca server.service", "-x.service"]
+)
+def test_requester_unit_name_is_validated_strictly(unit):
+    assert _install("--requester-unit", unit).returncode == 64
+
+
+def test_verify_reports_the_requester_unit_as_a_warning_only():
+    without = _install("--verify")
+    assert without.returncode == 0, without.stderr
+    assert "warning: no --requester-unit given" in without.stdout
+    with_unit = _install("--verify", "--requester-unit", "orca-server.service")
+    assert with_unit.returncode == 0, with_unit.stderr
+    assert "warning: no --requester-unit" not in with_unit.stdout
+    assert (
+        "[dry-run] check: systemctl show -p ReadWritePaths --value orca-server.service "
+        "must list /var/spool/hardshell-ops/requests"
+    ) in with_unit.stdout

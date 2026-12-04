@@ -212,6 +212,19 @@ wrapper・systemctl・`apply-monitoring.sh` が root 管理（スクリプトは
 インストーラは preflight と `--verify` で **venv（`/opt/hardshell-executor/venv` とその親・中身）が root 所有かつ group/other 書込不可**であることも確認する（root が実行するため。満たさなければ中止）。
 `--enable-queue` の「既に有効」判定は `.path` と `.timer` の両方。
 
+**サンドボックス化された依頼元（Orca bot など）の場合**: `orca-server.service` のような `ProtectSystem=strict` のユニットは、
+`ReadWritePaths` に書かれた場所以外に書けない。グループ権限が正しくても `hardshell ops request` は
+`Read-only file system` で失敗する。ユニット名を `--requester-unit` で渡すと、そのユニットに
+`/etc/systemd/system/<unit>.d/50-hardshell-ops-queue.conf`（`ReadWritePaths=/var/spool/hardshell-ops/requests` のみ、0644）を入れて
+daemon-reload する。ユニットは再起動しない（インストーラが再起動が必要と表示する）。spool のルートと `results/` は書き込み可にしない。
+
+```sh
+sudo operations/install-hardshell-opsd.sh --requester-unit orca-server.service --dry-run
+sudo operations/install-hardshell-opsd.sh --requester-unit orca-server.service
+sudo systemctl restart orca-server.service                  # drop-in を有効にする（インストーラは行わない）
+sudo operations/install-hardshell-opsd.sh --verify --requester-unit orca-server.service   # ReadWritePaths を確認（警告のみ）
+```
+
 ロールバック（インストーラも表示する）:
 
 ```sh
@@ -221,6 +234,9 @@ sudo systemctl reset-failed 'hardshell-opsd.*'
 sudo gpasswd -d orca-control hardshell-ops-req
 sudo rm -f /etc/systemd/system/hardshell-opsd.{service,path,timer} && sudo systemctl daemon-reload
 sudo rm -f /etc/sysusers.d/hardshell-opsd.conf /etc/tmpfiles.d/hardshell-opsd.conf
+# --requester-unit を使った場合のみ: drop-in を外してから依頼元ユニットを再起動する
+sudo rm -f /etc/systemd/system/orca-server.service.d/50-hardshell-ops-queue.conf && sudo systemctl daemon-reload
+sudo systemctl restart orca-server.service
 # /var/spool/hardshell-ops と /var/log/hardshell-opsd は証跡として残す
 ```
 
