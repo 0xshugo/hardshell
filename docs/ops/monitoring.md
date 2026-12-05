@@ -160,8 +160,10 @@ watch 自身の Discord 通知（HIGH / digest）が失敗しているか webhoo
 ### HardshellAIUnavailable
 
 AI（Jev / ローカル LLM）の準備確認（`ai_readiness`）が 2 時間続けて失敗している。AI は助言のみで、
-検知・共有・通知には影響しない（watch は exit 3 で終わるが `early-warning.json` などは公開される）。
-ただしケースに `ai_review` が付かない。理由は orca-control から読める。
+検知・共有・通知には影響しない（watch は exit 3 で終わるが `early-warning.json` などは公開され、unit は
+`SuccessExitStatus=2 3` なので failed にならない）。準備できているプロバイダだけで AI は動く
+（Jev 不可なら LLM のみ、LLM 不可なら Jev のみ）。`ai_review` が付かないのは両方不可のときだけ。
+理由は orca-control から読める。
 
 ```bash
 jq .ai /var/lib/hardshell-shared/version.json
@@ -432,6 +434,18 @@ qwen3:1.7b を 1 CPU で動かすため最大 60 秒/回かかり関連性判定
 - Jev が `unrelated` なら LLM は呼ばず `llm: {"status": "skipped", "reason": "jev_not_relevant"}` を記録する。
 - Jev が未設定・失敗・予算切れ（deferred）のときは判定不能なので、盲目にならないよう LLM を従来どおり
   実行してよい（フェイルオープンは「助言を出す」側だけ）。
+- **準備確認はプロバイダごと**。`ai_readiness` で ready なプロバイダだけで実行する（`*_budget_exhausted` は
+  キャッシュ再生のため ready 扱い）。
+  - Jev だけ不可（例: `typesafe_login_missing`）→ LLM だけで実行する。Jev は呼ばず `jev: {"status": "skipped",
+    "reason": "jev_unavailable"}` を記録し、LLM は自身の日次・月次上限と 1 回の実行時間枠
+    （`run_time_budget`）の範囲で、公開露出 → severity → priority の順に処理する。
+  - LLM だけ不可 → Jev だけで実行する。Jev が `review` / `uncertain` のケースには
+    `llm: {"status": "skipped", "reason": "llm_unavailable"}` を記録する（`unrelated` は従来どおり
+    `jev_not_relevant`）。
+  - 両方不可のときだけ全ケースを `deferred`（`ai_pipeline_unavailable`）にする。
+  - いずれか 1 つでも不可なら watch は exit 3（「AI degraded」）のまま。`hardshell-watch.service` は
+    `SuccessExitStatus=2 3` なので unit は failed にならない（exit 1・シグナル・タイムアウトは failed）。
+    劣化は `hardshell_watch_ai_ready == 0` / `HardshellAIUnavailable` で見る。
 - AI の出力は助言のみ。`ai_review` 以外は書き換えず、ケースの削除・severity/priority の引き下げ・実行はしない。
 - モデルに出るのは正規化済みの product / version / packaging / codename / dpkg バージョン / 公開 advisory ID
   のみ（ホスト名・コンテナ名・digest・パス・自由文は出さない）。
@@ -442,7 +456,9 @@ qwen3:1.7b を 1 CPU で動かすため最大 60 秒/回かかり関連性判定
 メトリクス（Pushgateway、`ai_triage` が無い実行では出さない）: `hardshell_watch_ai_run_events{provider,event}`
 （call / cache_hit / failed）、`hardshell_watch_ai_run_skips{provider,reason}`、
 `hardshell_watch_ai_run_deferrals{reason}`、`hardshell_watch_ai_deferred_cases`、台帳の累計
-`hardshell_watch_ai_calls_total{provider}`。
+`hardshell_watch_ai_calls_total{provider}`。プロバイダ不可で呼ばなかった分は
+`ai_run_skips{provider="jev",reason="jev_unavailable"}` / `{provider="llm",reason="llm_unavailable"}`、
+両方不可は `ai_run_deferrals{reason="ai_pipeline_unavailable"}` と `ai_deferred_cases` に出る。
 
 準備確認の結果は `hardshell_watch_ai_ready{provider}`（1 = ready、0 = unavailable。`--ai` の実行のみ）、
 watch の終了コードは `hardshell_watch_exit_status`（0 / 2 / 3）として毎回 push する。

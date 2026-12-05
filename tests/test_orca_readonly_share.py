@@ -323,10 +323,15 @@ def test_share_is_noop_when_shared_dir_missing(prod_tree, tmp_path):
     assert "grant-orca-readonly" in res.stderr
 
 
-def test_dropin_decides_after_every_run_and_keeps_exit_3_a_failure():
+def test_dropin_decides_after_every_run_and_treats_exit_2_and_3_as_success():
     lines = [ln for ln in DROPIN.read_text().splitlines() if not ln.startswith("#")]
-    assert "SuccessExitStatus=2" in lines  # exit 3 must stay a failed run (AI unavailable)
-    assert not any(ln.startswith("SuccessExitStatus=") and "3" in ln for ln in lines)
+    # Exit 3 is "AI degraded" (HardshellAIUnavailable covers it), not a unit failure; exit 1
+    # and signals must still fail the unit, so only 2 and 3 are listed.
+    success = [ln for ln in lines if ln.startswith("SuccessExitStatus=")]
+    assert success == ["SuccessExitStatus=2 3"]
+    assert set(success[0].partition("=")[2].split()) == {"2", "3"}
+    base = (ROOT / "operations" / "systemd" / "hardshell-watch.service").read_text()
+    assert "SuccessExitStatus" not in base  # default: exit 1 fails the unit
     # ExecStartPost never runs after exit 3, which is what froze the shared files.
     assert not any(ln.startswith("ExecStartPost=") for ln in lines)
     assert "ExecStopPost=-+/usr/local/libexec/hardshell/share-report finish" in lines
@@ -340,7 +345,7 @@ def test_dropin_decides_after_every_run_and_keeps_exit_3_a_failure():
     [
         ("exited", "0", "success", True),
         ("exited", "2", "success", True),
-        ("exited", "3", "exit-code", True),  # AI unavailable: report is complete, publish
+        ("exited", "3", "success", True),  # AI degraded: SuccessExitStatus, publish
         ("exited", "1", "exit-code", False),
         ("exited", "4", "exit-code", False),
         ("exited", "", "exit-code", False),
@@ -395,13 +400,13 @@ def test_exit_3_publishes_a_fresh_report_with_ai_reasons(prod_tree):
         "finish",
         EXIT_CODE="exited",
         EXIT_STATUS="3",
-        SERVICE_RESULT="exit-code",
+        SERVICE_RESULT="success",
     )
     assert res.returncode == 0, res.stderr
     assert json.loads((shared / "early-warning.json").read_text()) == report
     version = json.loads((shared / "version.json").read_text())
     assert version["watch"]["exit_status"] == 3
-    assert version["watch"]["service_result"] == "exit-code"
+    assert version["watch"]["service_result"] == "success"
     assert version["watch"]["share_decision"] == "publish"
     assert version["ai"]["unavailable"] == ["jev"]
     assert version["ai"]["providers"]["jev"] == {

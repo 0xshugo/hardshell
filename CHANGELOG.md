@@ -8,6 +8,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **AI readiness is per provider; exit 3 no longer fails the watch unit** (2026-12-05):
+  with Jev unavailable (`typesafe_login_missing`) and the local LLM ready, the all-providers
+  gate deferred every case (`ai_pipeline_unavailable`) and the LLM never ran, defeating the
+  documented Jev-down fallback. `triage_batch` now runs with whichever providers are ready:
+  Jev down records `jev: skipped / jev_unavailable` and the LLM runs within its own budget and
+  run-time limit, highest priority first; LLM down records `llm: skipped / llm_unavailable` for
+  cases Jev marks relevant or uncertain. Only when no provider is ready are cases deferred.
+  Exit 3 is unchanged while any provider is unavailable, but `hardshell-watch.service` now has
+  `SuccessExitStatus=2 3` (via `50-share-report.conf`), so the unit is no longer marked failed
+  on every run; exit 1 still fails it. Needs `sudo operations/grant-orca-readonly.sh` on the host.
+
 - **Shared outputs froze while AI was unavailable** (2026-12-03 to 12-05):
   `/var/lib/hardshell-shared/{early-warning,daily-latest}.json` were only published
   after a watch exit of 0 or 2, so AI being down (exit 3) stopped the bot and the RSI
