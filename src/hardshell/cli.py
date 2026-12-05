@@ -1145,7 +1145,7 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
     import os
     from datetime import UTC, datetime
 
-    from hardshell.early_warning import blocking_coverage_gaps, build_report, collect_inventory
+    from hardshell.early_warning import build_report, collect_inventory
     from hardshell.intel.vendor import fetch_nginx, fetch_php
 
     state = _guardian_root() / "build" / "state"
@@ -1303,26 +1303,45 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
     console.print(
         f"Early warning: {len(result['cases'])} cases; {result['status']}; saved to {output}"
     )
+    exit_status, notes = watch_exit_status(result, ai=ai)
     pushgateway_url = os.environ.get("HARDSHELL_PUSHGATEWAY_URL", "").strip()
     if pushgateway_url:
         from hardshell.watch_metrics import push_watch_metrics
 
-        if not await push_watch_metrics(result, pushgateway_url):
+        if not await push_watch_metrics(result, pushgateway_url, exit_status=exit_status):
             console.print("[yellow]Pushgateway metrics push skipped/failed[/yellow]")
-    if ai and any(v.get("status") != "ready" for v in result.get("ai_readiness", {}).values()):
-        for provider, readiness in result["ai_readiness"].items():
+    for note in notes:
+        console.print(note)
+    if exit_status:
+        raise typer.Exit(exit_status)
+
+
+def watch_exit_status(result: dict, *, ai: bool) -> tuple[int, list[str]]:
+    """Exit status of a finished watch run, and the console lines that explain it.
+
+    3 means AI was unavailable or a call failed. AI is advice only, so the report is still
+    complete and valid: the share step publishes it on 0, 2 and 3 (see
+    operations/share/hardshell-share-report.sh). 3 wins over 2 so the AI outage is visible;
+    feed and coverage gaps stay visible in their own metrics and in the report.
+    """
+    from hardshell.early_warning import blocking_coverage_gaps
+
+    notes = []
+    if ai:
+        for provider, readiness in result.get("ai_readiness", {}).items():
             if readiness.get("status") != "ready":
-                console.print(f"AI unavailable ({provider}): " + readiness["reason"])
-        raise typer.Exit(3)
-    if ai and any(
-        c.get("ai_review", {}).get("jev") == "failed"
-        or c.get("ai_review", {}).get("llm") == "failed"
-        for c in result["cases"]
-    ):
-        console.print("AI call failed; cases retained for review")
-        raise typer.Exit(3)
+                notes.append(f"AI unavailable ({provider}): {readiness.get('reason')}")
+        if any(
+            c.get("ai_review", {}).get("jev") == "failed"
+            or c.get("ai_review", {}).get("llm") == "failed"
+            for c in result["cases"]
+        ):
+            notes.append("AI call failed; cases retained for review")
+        if notes:
+            return 3, notes
     if result["feed_gaps"] or blocking_coverage_gaps(result.get("coverage_gaps")):
-        raise typer.Exit(2)
+        return 2, notes
+    return 0, notes
 
 
 # ── Internal async implementations ──────────────────────────────────────────

@@ -94,3 +94,65 @@ def test_metrics_sh_uses_07_threshold_for_high_epss(tmp_path):
     pushed = out_file.read_text()
     assert "hardshell_epss_high_count 1" in pushed
     assert "hardshell_epss_elevated_count 2" in pushed
+
+
+# --- AI readiness and exit status (HardshellAIUnavailable) -----------------------------------
+
+
+def test_ai_ready_is_one_or_zero_per_provider():
+    report = {
+        "ai_readiness": {
+            "jev": {"status": "unavailable", "reason": "funding_authentication_required"},
+            "llm": {"status": "ready", "model": "qwen3:1.7b"},
+        }
+    }
+    lines = format_watch_metrics(report, now=0).splitlines()
+    assert "# TYPE hardshell_watch_ai_ready gauge" in lines
+    assert 'hardshell_watch_ai_ready{provider="jev"} 0' in lines
+    assert 'hardshell_watch_ai_ready{provider="llm"} 1' in lines
+
+
+def test_ai_ready_is_absent_when_ai_was_not_run():
+    for report in ({}, {"cases": []}, {"ai_readiness": {}}, {"ai_readiness": "bad"}):
+        assert "hardshell_watch_ai_ready" not in format_watch_metrics(report, now=0)
+
+
+def test_ai_ready_labels_and_values_are_sanitized():
+    report = {"ai_readiness": {'x"}\ny': {"status": "ready"}, "jev": "not-a-dict"}}
+    text = format_watch_metrics(report, now=0)
+    assert 'hardshell_watch_ai_ready{provider="x___y"} 1' in text.splitlines()
+    assert 'provider="jev"' not in text
+
+
+@pytest.mark.parametrize("status", [0, 2, 3])
+def test_exit_status_metric(status):
+    lines = format_watch_metrics({}, now=0, exit_status=status).splitlines()
+    assert "# TYPE hardshell_watch_exit_status gauge" in lines
+    assert f"hardshell_watch_exit_status {status}" in lines
+
+
+@pytest.mark.parametrize("status", [None, -1, True, "3"])
+def test_exit_status_metric_is_omitted_when_unknown(status):
+    assert "hardshell_watch_exit_status" not in format_watch_metrics({}, now=0, exit_status=status)
+
+
+@pytest.mark.asyncio
+async def test_push_includes_exit_status_and_ai_ready(monkeypatch):
+    posted = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append(request.content.decode())
+        return httpx.Response(200)
+
+    orig_client = httpx.AsyncClient
+
+    class FakeClient(orig_client):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    report = {"ai_readiness": {"jev": {"status": "unavailable", "reason": "price_quote_expired"}}}
+    assert await push_watch_metrics(report, "http://127.0.0.1:9091", exit_status=3) is True
+    assert "hardshell_watch_exit_status 3" in posted[0].splitlines()
+    assert 'hardshell_watch_ai_ready{provider="jev"} 0' in posted[0].splitlines()

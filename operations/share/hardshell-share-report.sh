@@ -4,12 +4,21 @@
 # Installed by operations/grant-orca-readonly.sh as
 #   /usr/local/libexec/hardshell/share-report   (root:root 0755)
 # and run by systemd as root via the hardshell-watch drop-in 50-share-report.conf:
-#   ExecStartPost=+... publish   -> only after watch succeeded (exit 0 or 2)
-#   ExecStopPost=+...  status    -> after every run, success or failure
+#   ExecStopPost=+... finish     -> after every run, success or failure
 #
 # Subcommands
+#   finish   decide from $EXIT_CODE/$EXIT_STATUS whether to publish, then run status
 #   publish  copy build/early-warning.json and the latest reports/{daily,weekly}-*.json
-#   status   write version.json (git commit, dirty flag, last watch result)
+#   status   write version.json (git commit, dirty flag, last watch result, AI readiness)
+#            and push hardshell_shared_file_timestamp{file} to the Pushgateway
+#
+# Share decision (share_decision): the watch report is complete and valid on exit 0
+# (clean), 2 (feed/coverage gaps) and 3 (AI unavailable or an AI call failed; AI is advice
+# only and never changes a case). Those three publish. Exit 1, a signal, a timeout or
+# anything else means the report may be missing or partial, so nothing is published and the
+# previous copy stays (its age is what HardshellSharedStale alerts on). Before 2026-12-05
+# exit 3 skipped the publish, so an AI outage froze early-warning.json and daily-latest.json
+# for two days while detection itself kept running.
 #
 # Only the files listed above are ever copied. build/state/ and any .env are never
 # read: they hold the Discord webhook and AI provider credentials.
@@ -26,6 +35,8 @@
 #   HARDSHELL_SHARED_GROUP  orca-control
 #   HARDSHELL_SHARE_MAX_BYTES  per-file size cap (default 128 MiB; daily reports
 #                              are ~27 MB in production)
+#   HARDSHELL_PUSHGATEWAY_URL  the watch unit's own setting (30-metrics.conf); unset = no push
+#   HARDSHELL_SHARE_CURL       curl binary used for the push (default curl; tests replace it)
 #
 # publish records each file's outcome in $SHARED_DIR/.result-<name> and status
 # copies them into version.json "share_results", so a skipped file is visible to
@@ -196,6 +207,109 @@ file_mtime() {
   [[ -f "$1" ]] && date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ
 }
 
+# share_decision: print publish|skip for the watch run described by $EXIT_CODE/$EXIT_STATUS.
+# Only a normal exit with status 0, 2 or 3 publishes; see the header for why 3 does.
+share_decision() {
+  if [[ "${EXIT_CODE:-}" == exited ]]; then
+    case "${EXIT_STATUS:-}" in
+      0 | 2 | 3) echo publish; return ;;
+    esac
+  fi
+  echo skip
+}
+
+# Reads the AI readiness out of the watch's own report (as the owner, like every source file)
+# and prints one JSON object, or null when the report is missing or unreadable. Only fixed
+# vocabulary leaves it: provider names jev/llm, status ready|unavailable, reason as a short
+# lowercase identifier, an ISO timestamp. Nothing else from the report is copied.
+AI_STATE_PY='
+import json, re, sys
+ID = re.compile(r"[a-z0-9_]{1,64}")
+STAMP = re.compile(r"[0-9T:.+Z-]{10,40}")
+try:
+    with open(sys.argv[1], "rb") as fh:
+        raw = fh.read(16 * 1024 * 1024 + 1)
+    if len(raw) > 16 * 1024 * 1024:
+        raise ValueError("too_large")
+    report = json.loads(raw)
+    readiness = report.get("ai_readiness")
+    readiness = readiness if isinstance(readiness, dict) else {}
+    providers = {}
+    for name in ("jev", "llm"):
+        state = readiness.get(name)
+        if not isinstance(state, dict):
+            continue
+        reason = state.get("reason")
+        providers[name] = {
+            "status": "ready" if state.get("status") == "ready" else "unavailable",
+            "reason": reason if isinstance(reason, str) and ID.fullmatch(reason) else None,
+        }
+    failed = any(
+        isinstance(c, dict)
+        and isinstance(c.get("ai_review"), dict)
+        and "failed" in (c["ai_review"].get("jev"), c["ai_review"].get("llm"))
+        for c in (report.get("cases") or [])
+    )
+    stamp = report.get("generated_at")
+    print(json.dumps({
+        "report_generated_at": stamp if isinstance(stamp, str) and STAMP.fullmatch(stamp) else None,
+        "providers": providers,
+        "unavailable": [p for p, s in providers.items() if s["status"] != "ready"],
+        "call_failed": failed,
+    }))
+except Exception:
+    print("null")
+'
+
+ai_state_json() {
+  local src="$HARDSHELL_HOME/build/early-warning.json" out
+  if [[ -f "$src" && ! -L "$src" ]] && out="$(as_owner python3 -I -c "$AI_STATE_PY" "$src" 2>/dev/null)" && [[ -n "$out" ]]; then
+    printf '%s' "$out"
+  else
+    printf 'null'
+  fi
+}
+
+# push_shared_metrics: PUT hardshell_shared_file_timestamp{file} (the shared copy's mtime,
+# which is the source report's mtime) to the Pushgateway job hardshell_share. Runs after every
+# watch run, publish or skip, so a copy that stops advancing becomes visible as growing age
+# (HardshellSharedStale). Best-effort: a missing URL or a failed push never fails the unit.
+push_shared_metrics() {
+  local url="${HARDSHELL_PUSHGATEWAY_URL:-}" curl_bin="${HARDSHELL_SHARE_CURL:-curl}"
+  local name ts body="" count=0
+  [[ -n "$url" ]] || return 0
+  if [[ ! "$url" =~ ^https?://[^/[:space:]]+/?$ ]]; then
+    log "invalid HARDSHELL_PUSHGATEWAY_URL; not pushing shared file timestamps"
+    return 0
+  fi
+  for name in "${SHARED_NAMES[@]}"; do
+    [[ -f "$SHARED_DIR/$name" && ! -L "$SHARED_DIR/$name" ]] || continue
+    ts="$(stat -c %Y "$SHARED_DIR/$name" 2>/dev/null)" || continue
+    [[ "$ts" =~ ^[0-9]+$ ]] || continue
+    body+="hardshell_shared_file_timestamp{file=\"$name\"} $ts"$'\n'
+    count=$((count + 1))
+  done
+  ((count > 0)) || return 0
+  body=$'# HELP hardshell_shared_file_timestamp Unix mtime of a file shared with orca-control\n'$'# TYPE hardshell_shared_file_timestamp gauge\n'"$body"
+  if ! printf '%s' "$body" | "$curl_bin" -fsS -m 5 -X PUT \
+    -H 'Content-Type: text/plain; version=0.0.4; charset=utf-8' \
+    --data-binary @- "${url%/}/metrics/job/hardshell_share" >/dev/null 2>&1; then
+    log "push of shared file timestamps to ${url%/} failed; HardshellSharedStale judges the last pushed values"
+  fi
+  return 0
+}
+
+cmd_finish() {
+  local decision
+  decision="$(share_decision)"
+  if [[ "$decision" == publish ]]; then
+    cmd_publish
+  else
+    log "not publishing: watch ended with EXIT_CODE=${EXIT_CODE:-?} EXIT_STATUS=${EXIT_STATUS:-?} (publish only on exit 0, 2, 3)"
+  fi
+  cmd_status || log "status write failed"
+}
+
 cmd_status() {
   local commit="" branch="" dirty="null" porcelain now tmp
   commit="$(as_owner git -C "$HARDSHELL_HOME" rev-parse HEAD 2>/dev/null)" || commit=""
@@ -220,8 +334,12 @@ cmd_status() {
     printf '    "finished_at": "%s",\n' "$now"
     printf '    "service_result": %s,\n' "$(json_str_or_null "${SERVICE_RESULT:-}")"
     printf '    "exit_code": %s,\n' "$(json_str_or_null "${EXIT_CODE:-}")"
-    printf '    "exit_status": %s\n' "$(json_int_or_str "${EXIT_STATUS:-}")"
+    printf '    "exit_status": %s,\n' "$(json_int_or_str "${EXIT_STATUS:-}")"
+    printf '    "share_decision": "%s"\n' "$(share_decision)"
     printf '  },\n'
+    # AI readiness from the watch report; exit_status 3 plus providers[].reason tells a
+    # reader why AI was down without journal access. null when the report is unreadable.
+    printf '  "ai": %s,\n' "$(ai_state_json)"
     printf '  "shared_files": {\n'
     printf '    "early-warning.json": %s,\n' "$(json_str_or_null "$(file_mtime "$SHARED_DIR/early-warning.json")")"
     printf '    "daily-latest.json": %s,\n' "$(json_str_or_null "$(file_mtime "$SHARED_DIR/daily-latest.json")")"
@@ -242,7 +360,8 @@ cmd_status() {
   } >"$tmp"
   chmod 0640 "$tmp"
   if is_root; then chown "root:$SHARED_GROUP" "$tmp"; fi
-  mv -f -- "$tmp" "$SHARED_DIR/version.json"
+  mv -f -- "$tmp" "$SHARED_DIR/version.json" || return 1
+  push_shared_metrics
 }
 
 main() {
@@ -251,10 +370,11 @@ main() {
     exit 0
   fi
   case "${1:-}" in
+    finish) cmd_finish ;;
     publish) cmd_publish ;;
     status) cmd_status || log "status write failed" ;;
     *)
-      echo "usage: $0 {publish|status}" >&2
+      echo "usage: $0 {finish|publish|status}" >&2
       exit 64
       ;;
   esac

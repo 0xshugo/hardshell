@@ -155,3 +155,121 @@ def test_watch_writes_budget_failure_and_keeps_detection_report(tmp_path, monkey
     report = json.loads(output.read_text())
     assert report["ai_readiness"]["jev"]["reason"] == "provider_funding_credentials_missing"
     assert "cases" in report
+
+
+def _watch_offline(tmp_path, monkeypatch):
+    import hardshell.early_warning as warning
+    from hardshell.intel import vendor
+
+    async def intel(**kwargs):
+        return {"advisories": [], "gaps": []}
+
+    monkeypatch.setattr(vendor, "fetch_php", intel)
+    monkeypatch.setattr(vendor, "fetch_nginx", intel)
+    monkeypatch.setattr(warning, "collect_inventory", lambda: {"assets": [], "gaps": []})
+    monkeypatch.setattr(warning, "collect_php", lambda: {"assets": [], "gaps": []})
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    return tmp_path / "report.json"
+
+
+def test_watch_pushes_ai_ready_and_exit_status_before_exiting_3(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    import hardshell.watch_metrics as watch_metrics
+    from hardshell.cli import app
+
+    output = _watch_offline(tmp_path, monkeypatch)
+    pushed = []
+
+    async def fake_push(report, url, **kwargs):
+        pushed.append((url, report, kwargs))
+        return True
+
+    monkeypatch.setattr(watch_metrics, "push_watch_metrics", fake_push)
+    monkeypatch.setenv("HARDSHELL_PUSHGATEWAY_URL", "http://127.0.0.1:9091")
+    result = CliRunner().invoke(app, ["watch", "--ai", "-o", str(output)])
+    assert result.exit_code == 3
+    assert "AI unavailable (jev): provider_funding_credentials_missing" in result.output
+    ((url, report, kwargs),) = pushed
+    assert url == "http://127.0.0.1:9091"
+    assert kwargs == {"exit_status": 3}
+    assert report["ai_readiness"]["jev"]["status"] == "unavailable"
+    text = watch_metrics.format_watch_metrics(report, exit_status=3)
+    assert 'hardshell_watch_ai_ready{provider="jev"} 0' in text
+    assert "hardshell_watch_exit_status 3" in text
+    # Detection output is complete even though AI was down.
+    assert json.loads(output.read_text())["status"]
+
+
+def test_watch_without_ai_pushes_exit_status_and_no_ai_ready(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    import hardshell.watch_metrics as watch_metrics
+    from hardshell.cli import app
+
+    output = _watch_offline(tmp_path, monkeypatch)
+    pushed = []
+
+    async def fake_push(report, url, **kwargs):
+        pushed.append((report, kwargs))
+        return True
+
+    monkeypatch.setattr(watch_metrics, "push_watch_metrics", fake_push)
+    monkeypatch.setenv("HARDSHELL_PUSHGATEWAY_URL", "http://127.0.0.1:9091")
+    result = CliRunner().invoke(app, ["watch", "-o", str(output)])
+    assert result.exit_code in (0, 2)  # 2: the offline fixture has coverage or feed gaps
+    ((report, kwargs),) = pushed
+    assert kwargs == {"exit_status": result.exit_code}
+    assert "hardshell_watch_ai_ready" not in watch_metrics.format_watch_metrics(report)
+
+
+@pytest.mark.parametrize(
+    ("result", "ai", "expected"),
+    [
+        ({"cases": [], "feed_gaps": []}, False, 0),
+        ({"cases": [], "feed_gaps": [{"source": "php.net"}]}, False, 2),
+        # AI off: unavailable readiness left in a report must not matter.
+        (
+            {"cases": [], "feed_gaps": [], "ai_readiness": {"jev": {"status": "unavailable"}}},
+            False,
+            0,
+        ),
+        ({"cases": [], "feed_gaps": [], "ai_readiness": {"jev": {"status": "ready"}}}, True, 0),
+        (
+            {
+                "cases": [],
+                "feed_gaps": [],
+                "ai_readiness": {
+                    "jev": {"status": "ready"},
+                    "llm": {"status": "unavailable", "reason": "local_model_unavailable"},
+                },
+            },
+            True,
+            3,
+        ),
+        # A failed AI call is exit 3 even when both providers were ready.
+        (
+            {
+                "cases": [{"ai_review": {"jev": "failed"}}],
+                "feed_gaps": [],
+                "ai_readiness": {"jev": {"status": "ready"}, "llm": {"status": "ready"}},
+            },
+            True,
+            3,
+        ),
+        # AI down wins over feed gaps: the outage must stay visible (gaps have own metrics).
+        (
+            {
+                "cases": [],
+                "feed_gaps": [{"source": "x"}],
+                "ai_readiness": {"jev": {"status": "unavailable", "reason": "r"}},
+            },
+            True,
+            3,
+        ),
+    ],
+)
+def test_watch_exit_status(result, ai, expected):
+    from hardshell.cli import watch_exit_status
+
+    assert watch_exit_status(result, ai=ai)[0] == expected

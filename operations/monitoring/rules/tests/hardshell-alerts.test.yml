@@ -227,3 +227,72 @@ tests:
   - eval_time: 1900m
     alertname: HardshellScanStale
     exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: hardshell_watch_ai_ready{job="hardshell_watch",provider="jev"}
+    values: 1x10 0x150 1x100
+  - series: hardshell_watch_ai_ready{job="hardshell_watch",provider="llm"}
+    values: 1x300
+  alert_rule_test:
+  - eval_time: 125m
+    alertname: HardshellAIUnavailable
+    exp_alerts: []
+  - eval_time: 140m
+    alertname: HardshellAIUnavailable
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: hardshell_watch
+        provider: jev
+      exp_annotations:
+        summary: hardshell AI provider jev has been unavailable for 2 hours
+        description: 'The jev readiness check failed in every watch run for 2 hours, so cases get no AI
+          advice (detection and sharing are not affected). Read the reason with `jq .ai /var/lib/hardshell-shared/version.json`.
+          Runbook: docs/ops/monitoring.md#hardshellaiunavailable'
+  - eval_time: 250m
+    alertname: HardshellAIUnavailable
+    exp_alerts: []
+- interval: 5m
+  input_series:
+  - series: hardshell_shared_file_timestamp{job="hardshell_share",file="early-warning.json"}
+    values: 0x400
+  - series: hardshell_shared_file_timestamp{job="hardshell_share",file="daily-latest.json"}
+    values: 0+300x400
+  alert_rule_test:
+  - eval_time: 100m
+    alertname: HardshellSharedStale
+    exp_alerts: []
+  - eval_time: 130m
+    alertname: HardshellSharedStale
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: hardshell_share
+        file: early-warning.json
+      exp_annotations:
+        summary: shared file early-warning.json in /var/lib/hardshell-shared is stale
+        description: 'early-warning.json has not been updated in time (early-warning.json > 2h, daily-latest.json
+          > 30h), so the bot and the RSI score report read old detection output. Check `jq ''{watch, ai,
+          shared_files, share_results}'' /var/lib/hardshell-shared/version.json`. Runbook: docs/ops/monitoring.md#hardshellsharedstale'
+- interval: 5m
+  input_series:
+  - series: hardshell_shared_file_timestamp{job="hardshell_share",file="early-warning.json"}
+    values: 0+300x400
+  - series: hardshell_shared_file_timestamp{job="hardshell_share",file="daily-latest.json"}
+    values: 0x400
+  alert_rule_test:
+  - eval_time: 1700m
+    alertname: HardshellSharedStale
+    exp_alerts: []
+  - eval_time: 1900m
+    alertname: HardshellSharedStale
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: hardshell_share
+        file: daily-latest.json
+      exp_annotations:
+        summary: shared file daily-latest.json in /var/lib/hardshell-shared is stale
+        description: 'daily-latest.json has not been updated in time (early-warning.json > 2h, daily-latest.json
+          > 30h), so the bot and the RSI score report read old detection output. Check `jq ''{watch, ai,
+          shared_files, share_results}'' /var/lib/hardshell-shared/version.json`. Runbook: docs/ops/monitoring.md#hardshellsharedstale'

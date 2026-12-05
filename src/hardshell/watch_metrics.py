@@ -101,8 +101,38 @@ def _ai_lines(report: dict[str, Any]) -> list[str]:
     return lines
 
 
-def format_watch_metrics(report: dict[str, Any], *, now: float | None = None) -> str:
-    """Format an early-warning report dictionary into Prometheus text exposition."""
+def _ai_ready_lines(report: dict[str, Any]) -> list[str]:
+    """``hardshell_watch_ai_ready{provider}`` 1/0 per provider readiness check.
+
+    Empty when the run had AI disabled (no ``ai_readiness``), so a non-AI run never looks
+    like an outage. The Pushgateway replaces the whole metric family on each push.
+    """
+    readiness = report.get("ai_readiness")
+    if not isinstance(readiness, dict):
+        return []
+    rows = [
+        (_label(provider), 1 if state.get("status") == "ready" else 0)
+        for provider, state in sorted(readiness.items())
+        if isinstance(state, dict)
+    ]
+    if not rows:
+        return []
+    return [
+        "# HELP hardshell_watch_ai_ready 1 if the AI provider passed its readiness check "
+        "in the last watch run",
+        "# TYPE hardshell_watch_ai_ready gauge",
+        *(f'hardshell_watch_ai_ready{{provider="{p}"}} {v}' for p, v in rows),
+    ]
+
+
+def format_watch_metrics(
+    report: dict[str, Any], *, now: float | None = None, exit_status: int | None = None
+) -> str:
+    """Format an early-warning report dictionary into Prometheus text exposition.
+
+    ``exit_status`` is the exit code the watch run is about to return (0 clean, 2 feed or
+    coverage gaps, 3 AI unavailable or failed); it is omitted when unknown.
+    """
     now_ts = time.time() if now is None else float(now)
     cases = [c for c in (report.get("cases") or []) if isinstance(c, dict)]
     counts = {status: 0 for status in _CASE_STATUSES}
@@ -148,6 +178,16 @@ def format_watch_metrics(report: dict[str, Any], *, now: float | None = None) ->
             f"hardshell_watch_last_run_timestamp {last_run_ts:.0f}",
         ]
     )
+    if type(exit_status) is int and exit_status >= 0:
+        lines.extend(
+            [
+                "# HELP hardshell_watch_exit_status Exit status of the last watch run "
+                "(0 clean, 2 gaps, 3 AI unavailable or failed)",
+                "# TYPE hardshell_watch_exit_status gauge",
+                f"hardshell_watch_exit_status {exit_status}",
+            ]
+        )
+    lines.extend(_ai_ready_lines(report))
     lines.extend(_ai_lines(report))
     return "\n".join(lines) + "\n"
 
@@ -157,6 +197,7 @@ async def push_watch_metrics(
     pushgateway_url: str,
     *,
     timeout: float = 3.0,
+    exit_status: int | None = None,
 ) -> bool:
     """Best-effort push of watch metrics to Prometheus Pushgateway."""
     parsed = urlparse(pushgateway_url.strip())
@@ -164,7 +205,7 @@ async def push_watch_metrics(
         return False
 
     endpoint = f"{pushgateway_url.strip().rstrip('/')}/metrics/job/hardshell_watch"
-    payload = format_watch_metrics(report)
+    payload = format_watch_metrics(report, exit_status=exit_status)
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(

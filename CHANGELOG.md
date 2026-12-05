@@ -6,6 +6,19 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Shared outputs froze while AI was unavailable** (2026-12-03 to 12-05):
+  `/var/lib/hardshell-shared/{early-warning,daily-latest}.json` were only published
+  after a watch exit of 0 or 2, so AI being down (exit 3) stopped the bot and the RSI
+  score report from seeing new detection output. `share-report finish` now runs in
+  `ExecStopPost` and publishes on exit 0, 2 and 3 (not 1, signals or timeouts); exit 3
+  stays a failed run. `version.json` gains `watch.share_decision` and `ai` (provider
+  status and reason, `call_failed`). New metrics `hardshell_watch_ai_ready{provider}`,
+  `hardshell_watch_exit_status` and `hardshell_shared_file_timestamp{file}`; new alerts
+  `HardshellAIUnavailable` and `HardshellSharedStale`. Needs
+  `sudo operations/grant-orca-readonly.sh` and a rule merge on the host.
+
 ### Autonomous Defense
 
 - **Jev-first AI triage**: the local LLM now runs only for cases Jev marks

@@ -267,7 +267,19 @@ def test_scan_stale_checks_each_mode_in_parentheses() -> None:
 
 
 def test_hardshell_rule_metrics_are_emitted_by_hardshell() -> None:
-    emitted = set(re.findall(r"^([a-z_]+)[{ ]", format_watch_metrics({}, now=0), re.M))
+    # A run with AI enabled and a known exit status emits the AI and exit-status series too.
+    ai_report = {"ai_readiness": {"jev": {"status": "ready"}, "llm": {"status": "unavailable"}}}
+    emitted = set(
+        re.findall(
+            r"^([a-z_]+)[{ ]",
+            format_watch_metrics({}, now=0) + format_watch_metrics(ai_report, now=0, exit_status=3),
+            re.M,
+        )
+    )
+    # The share step (root, after each watch run) pushes the shared file timestamps.
+    share_sh = (ROOT / "operations" / "share" / "hardshell-share-report.sh").read_text("utf-8")
+    emitted |= set(re.findall(r"# TYPE (hardshell_[a-z_]+) gauge", share_sh))
+    assert "/metrics/job/hardshell_share" in share_sh  # source of the job label
     metrics_sh = (ROOT / "bin" / "metrics.sh").read_text(encoding="utf-8")
     emitted |= set(re.findall(r'echo "(hardshell_[a-z_]+)[{ ]', metrics_sh))
     assert "/metrics/job/hardshell/mode/$MODE" in metrics_sh  # source of the mode label
