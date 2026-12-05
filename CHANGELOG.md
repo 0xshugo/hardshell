@@ -28,7 +28,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   replays stay free. A failed call keeps `ai_review.<provider> == "failed"` and adds
   `failure_reasons` (`timeout`, `http_error`, `parse_error`) plus
   `hardshell_watch_ai_run_failures{provider,reason}`. `hardshell-watch.service`
-  `TimeoutStartSec` 240 -> 300 (needs `systemctl daemon-reload` after install).
+  `TimeoutStartSec` 240 -> 300 (needs `systemctl daemon-reload` after install). Until that
+  unit is installed, `watch_deadline_seconds` (ai-policy, default 210, from process start)
+  keeps the AI phase safe on its own: a Jev/LLM call starts only if elapsed + its full timeout
+  + 15 s fits, otherwise the case is deferred as `watch_deadline`.
 - **AI readiness is per provider; exit 3 no longer fails the watch unit** (2026-12-05):
   with Jev unavailable (`typesafe_login_missing`) and the local LLM ready, the all-providers
   gate deferred every case (`ai_pipeline_unavailable`) and the LLM never ran, defeating the

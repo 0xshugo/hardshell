@@ -459,6 +459,10 @@ qwen3:1.7b を 1 CPU で動かすため最大 60 秒/回かかり関連性判定
   キャッシュも消費しない。キャッシュの再生は常に無料。LLM（qwen3:1.7b・1 CPU）は最大約 60 秒/回なので
   timeout 90 秒が必要で、これを下回ると毎回 `timeout` で失敗する。日次上限（既定 10 回）が 1 日の LLM
   呼び出し数の上限になる。失敗した試行は自動再試行しない（台帳の `previous_attempt_requires_review`）。
+- **watch 全体の締切**: `ai-policy.json` のトップレベル `watch_deadline_seconds`（既定 210、プロセス開始
+  からの経過）。呼び出しは「経過 + その呼び出しの timeout 全体 + 余裕 15 秒」が締切に収まるときだけ開始し、
+  収まらないケースは `deferred`（`watch_deadline`）にする。unit の `TimeoutStartSec`（旧 240 秒）で watch が
+  kill されて共有が止まるのを、unit の更新前でも防ぐための上限。Jev も同じ判定を受ける。
 - 失敗した呼び出しは `ai_review.<provider> == "failed"` のまま `ai_review.failure_reasons.<provider>` に
   `timeout` / `http_error` / `parse_error` を記録する。
 - AI の出力は助言のみ。`ai_review` 以外は書き換えず、ケースの削除・severity/priority の引き下げ・実行はしない。

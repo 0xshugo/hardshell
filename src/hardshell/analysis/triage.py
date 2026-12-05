@@ -118,11 +118,23 @@ DEFAULT_LIMITS = {
 MAX_TIMEOUT_SECONDS = 180.0
 MAX_RUN_BUDGET_SECONDS = 600.0
 MAX_CALLS_PER_RUN = 10
+# The watch unit is killed at TimeoutStartSec (240 s on hosts that have not installed the
+# newer unit) and nothing is shared. ``watch_deadline_seconds`` (top level of ai-policy.json)
+# is measured from process start; a call starts only if elapsed + its full timeout + margin
+# fits, whatever the per-provider budgets say.
+DEFAULT_WATCH_DEADLINE_SECONDS = 210.0
+WATCH_DEADLINE_MARGIN_SECONDS = 15.0
 
 
 def _number(value, low, high, default):
     ok = type(value) in (int, float) and math.isfinite(value) and low <= value <= high
     return float(value) if ok else default
+
+
+def watch_deadline(policy):
+    """Validated ``watch_deadline_seconds``; bad values fall back to the default."""
+    value = (policy or {}).get("watch_deadline_seconds")
+    return _number(value, 30, 3600, DEFAULT_WATCH_DEADLINE_SECONDS)
 
 
 def provider_limits(policy, provider):
@@ -158,8 +170,11 @@ class RunLimits:
     left; cached replays never reach it and cost nothing.
     """
 
-    def __init__(self, policy=None, monotonic=time.monotonic):
+    def __init__(self, policy=None, monotonic=time.monotonic, watch_started=None):
         self.monotonic = monotonic
+        # Without a process start the watch clock starts here (tests, direct callers).
+        self.watch_started = monotonic() if watch_started is None else watch_started
+        self.watch_deadline = watch_deadline(policy)
         self.limits = {p: provider_limits(policy, p) for p in TRIAGE_PROVIDERS}
         self.spent = dict.fromkeys(TRIAGE_PROVIDERS, 0.0)
         self.calls = dict.fromkeys(TRIAGE_PROVIDERS, 0)
@@ -170,6 +185,9 @@ class RunLimits:
     def gate(self, provider):
         """Denial code, or None when one more call of ``provider`` may start."""
         limit = self.limits[provider]
+        elapsed = self.monotonic() - self.watch_started
+        if elapsed + limit["timeout_seconds"] + WATCH_DEADLINE_MARGIN_SECONDS > self.watch_deadline:
+            return "watch_deadline"
         if limit["max_calls_per_run"] and self.calls[provider] >= limit["max_calls_per_run"]:
             return "run_call_limit"
         if limit["run_budget_seconds"] - self.spent[provider] < limit["timeout_seconds"]:
@@ -518,6 +536,7 @@ async def triage_batch(
     llm_model=None,
     client=None,
     monotonic=time.monotonic,
+    watch_started=None,
 ):
     """Attach advice-only ``ai_review`` to cases, highest priority first.
 
@@ -535,11 +554,13 @@ async def triage_batch(
 
     The allowance is per provider: a call starts only if its full timeout fits in that
     provider's remaining run budget, and the local LLM gets ``max_calls_per_run`` (default 1)
-    uncached calls per run. Cases it cannot reach are deferred (``run_time_budget`` /
-    ``run_call_limit``) and picked up by later runs, highest priority first.
+    uncached calls per run. A call also needs its full timeout plus a margin to fit before
+    ``watch_deadline_seconds`` (from process start, ``watch_started``). Cases it cannot reach
+    are deferred (``run_time_budget`` / ``run_call_limit`` / ``watch_deadline``) and picked up
+    by later runs, highest priority first.
     """
     stats, deferred = new_stats(), []
-    run = RunLimits(budget.policy if budget is not None else None, monotonic)
+    run = RunLimits(budget.policy if budget is not None else None, monotonic, watch_started)
 
     def defer(case, reason):
         case["ai_review"] = {"status": "deferred", "reason": reason, "executable": False}

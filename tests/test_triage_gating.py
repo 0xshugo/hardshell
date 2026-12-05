@@ -16,6 +16,7 @@ from hardshell.analysis.triage import (
     provider_limits,
     review,
     triage_batch,
+    watch_deadline,
 )
 from hardshell.watch_metrics import format_watch_metrics
 from tests.test_request_budgets import clock, funded_ledger, policy
@@ -479,6 +480,90 @@ async def test_each_provider_has_its_own_run_budget(tmp_path):
     assert fakes.hosts() == ["jev", "llm", "jev"]
     assert report["stats"]["jev_calls"] == 2 and report["stats"]["llm_runs"] == 1
     assert report["deferred"] == [{"case_id": "case002", "reason": "run_call_limit"}]
+
+
+@pytest.mark.asyncio
+async def test_no_call_starts_unless_it_fits_before_the_watch_deadline(tmp_path):
+    # Process started 100 s ago; default deadline 210 s, margin 15 s: LLM (90 s) needs
+    # 100 + 90 + 15 = 205 <= 210 (fits), Jev (10 s) is fine too.
+    now = [100.0]
+    fakes, cases = Fakes("review"), [nginx_case(1)]
+    async with client_for(fakes) as client:
+        await triage_batch(
+            cases,
+            readiness=READY,
+            budget=ledger(tmp_path),
+            jev_key="k",
+            client=client,
+            monotonic=lambda: now[0],
+            watch_started=0.0,
+            **llm(),
+        )
+    assert fakes.hosts() == ["jev", "llm"]
+
+    # 106 s elapsed: the LLM no longer fits (211 > 210) but Jev does (131 <= 210).
+    now = [106.0]
+    fakes, cases = Fakes("review"), [nginx_case(2)]
+    async with client_for(fakes) as client:
+        report = await triage_batch(
+            cases,
+            readiness=READY,
+            budget=ledger(tmp_path / "b"),
+            jev_key="k",
+            client=client,
+            monotonic=lambda: now[0],
+            watch_started=0.0,
+            **llm(),
+        )
+    assert fakes.hosts() == ["jev"]
+    assert report["deferred"] == [{"case_id": "case002", "reason": "watch_deadline"}]
+    assert report["stats"]["deferrals"] == {"llm:watch_deadline": 1}
+    assert cases[0]["ai_review"]["jev"]["choice"] == "review"  # Jev answer kept as advice
+    assert cases[0]["ai_review"]["executable"] is False
+
+    # 196 s elapsed: not even Jev fits (196 + 10 + 15 > 210). Nothing is called, nothing is
+    # counted against the daily cap, and no case is dropped.
+    now = [196.0]
+    budget, fakes, cases = ledger(tmp_path / "c"), Fakes(), [nginx_case(3), nginx_case(4)]
+    async with client_for(fakes) as client:
+        report = await triage_batch(
+            cases,
+            readiness=READY,
+            budget=budget,
+            jev_key="k",
+            client=client,
+            monotonic=lambda: now[0],
+            watch_started=0.0,
+            **llm(),
+        )
+    assert fakes.log == [] and len(cases) == 2
+    assert {d["reason"] for d in report["deferred"]} == {"watch_deadline"}
+    assert budget.totals() == [] or all(t["calls"] == 0 for t in budget.totals())
+
+
+@pytest.mark.asyncio
+async def test_watch_deadline_is_configurable_and_validated(tmp_path):
+    config = policy()
+    config["watch_deadline_seconds"] = 400
+    now = [250.0]
+    fakes = Fakes("review")
+    async with client_for(fakes) as client:
+        await triage_batch(
+            [nginx_case(1)],
+            readiness=JEV_DOWN,
+            budget=ledger(tmp_path, config),
+            jev_key="k",
+            client=client,
+            monotonic=lambda: now[0],
+            watch_started=0.0,
+            **llm(),
+        )
+    assert fakes.hosts() == ["llm"]  # 250 + 90 + 15 <= 400
+    for bad in ("400", -1, 0, float("nan"), True, 1e9, None):
+        assert watch_deadline({"watch_deadline_seconds": bad}) == 210.0
+    assert (
+        watch_deadline(None) == 210.0 and watch_deadline({"watch_deadline_seconds": 300}) == 300.0
+    )
 
 
 @pytest.mark.parametrize(

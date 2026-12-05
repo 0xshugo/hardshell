@@ -1,4 +1,5 @@
 {
+  "watch_deadline_seconds": 210,
   "providers": {
     "jev": {
       "enabled": false,

@@ -12,7 +12,7 @@ from typing import Annotated
 import typer
 from rich.console import Console
 
-from hardshell import __version__
+from hardshell import PROCESS_STARTED, __version__
 from hardshell.config import ScanConfig, load_config
 from hardshell.models import ScanResult, ScanSummary
 
@@ -1293,6 +1293,7 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
             jev_model=os.environ.get("HARDSHELL_JEV_MODEL", "jev-1.13.0"),
             llm_url=os.environ.get("HARDSHELL_LLM_URL"),
             llm_model=os.environ.get("HARDSHELL_LLM_MODEL"),
+            watch_started=PROCESS_STARTED,
         )
     if ai and budget is not None:
         try:
