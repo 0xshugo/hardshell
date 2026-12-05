@@ -58,6 +58,8 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [HardshellWatchStale](#hardshellwatchstale) | critical | hardshell_alerts | Shugo sudo | 0 / 2 |
 | [HardshellActionableCase](#hardshellactionablecase) | critical | hardshell_alerts | Shugo sudo（プレイブック） | 0 / 2 |
 | [HardshellDiscordNotifyFailing](#hardshelldiscordnotifyfailing) | warning | hardshell_alerts | Shugo sudo | 0 / 2 |
+| [HardshellAIUnavailable](#hardshellaiunavailable) | warning | hardshell_alerts | Shugo sudo（認証・資金）/ 待つ | 0 / 0–2 |
+| [HardshellSharedStale](#hardshellsharedstale) | warning | hardshell_alerts | Shugo sudo | 0 / 2 |
 | [HardshellFeedGaps](#hardshellfeedgaps) | warning | hardshell_alerts | bot（PR）→ あらもと | 0 / 0–1 |
 | [HardshellCoverageGapsGrowing](#hardshellcoveragegapsgrowing) | warning | hardshell_alerts | Shugo sudo（プレイブック） | 0 / 2 |
 | [HardshellScanStale](#hardshellscanstale) | warning | hardshell_alerts | Shugo sudo | 0 / 2 |
@@ -153,6 +155,38 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **修正**: `build/state/discord.env` と drop-in の確認・再設定は Shugo（秘密情報なので bot は見ない）。
 - **Tier**: 0 / 2
 - **誤検知**: Discord の一時障害は次回 watch（25 分後）で `consecutive_failures` が 0 に戻れば解消する。
+
+### HardshellAIUnavailable
+
+- **意味**: AI プロバイダ（`jev` / `llm`）の準備確認が 2 時間続けて失敗している。AI は助言のみ（ケースの追加・削除・格下げをしない）なので、検知・共有・Discord 通知は止まらない。止まるのはケースへの `ai_review` の付与だけ。watch は exit 3 で終わるが、`early-warning.json` と daily / weekly は公開される（exit 3 でも公開する）。
+- **診断**:
+  ```bash
+  jq .ai /var/lib/hardshell-shared/version.json
+  pq 'hardshell_watch_ai_ready'
+  docker inspect --format '{{.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' hardshell-llm
+  ```
+  `.ai.providers.<provider>.reason` が原因（`.ai.unavailable` は準備できていないプロバイダ、`.ai.call_failed` は準備はできたが呼び出しが失敗したケースがあるか）。`.ai` が `null` なら `build/early-warning.json` を読めていない（`watch.exit_status` も確認）。
+- **原因**:
+  - **Jev**（`jev`）: `provider_funding_credentials_missing`（`TYPESAFE_API_KEY` またはコンソール cookie が `provider.env` に無い）、`funding_authentication_required`（コンソールのセッション期限切れ。同じ認証情報では再試行しない）、`provider_funds_insufficient` / `provider_funds_expiring`（残高・クレジットが月額上限未満、または 24 時間以内に失効）、`funding_rate_limited` / `funding_provider_unavailable` / `funding_interface_unavailable`（コンソール側の障害・仕様変更。課金画面のスクレイピングなので変わると失敗する）、`price_quote_expired`（`policy.json` の `price_valid_until` が過ぎた）、`budget_not_configured` / `unpriced_or_unpinned_model`（policy が無効）、`daily_budget_exhausted` / `monthly_budget_exhausted`（上限消化。日次は翌日に戻る）、`usage_contract_violation`、`budget_store_unavailable`（台帳を開けない）。
+  - **LLM**（`llm`）: `local_model_unavailable`（`hardshell-llm` コンテナが停止・unhealthy、または指定モデルが無い）、`invalid_local_model_config`（`HARDSHELL_LLM_URL` が `http://127.0.0.1:<port>/v1` 形式でない、`HARDSHELL_LLM_MODEL` が policy の `model` と違う）、上限消化。
+- **修正**: 上限消化は待つ（Tier 0）。Jev の認証・資金・価格の期限更新と `provider.env` / `policy.json` の修正は Shugo（秘密情報なので bot は見ない）。LLM は Shugo が `hardshell-llm` を確認・再起動（`operations/compose.cpu-llm.yml`）。いずれも検知は動いているので急がない。
+- **Tier**: 0 / 0–2
+- **誤検知**: 日次上限の消化は毎日同じ時間帯に出得る（`*_budget_exhausted`）。Jev はローカル LLM より先に呼ばれるので、Jev だけ準備できていても LLM が落ちていれば exit 3 になる。
+
+### HardshellSharedStale
+
+- **意味**: `/var/lib/hardshell-shared` の `early-warning.json`（2 時間超）または `daily-latest.json`（30 時間超）が更新されていない。bot と RSI score report はこのコピーを読むので、検知が動いていても古い結果を見る。ラベル `file` でどちらか分かる。
+- **診断**:
+  ```bash
+  jq '{watch, ai, shared_files, share_results}' /var/lib/hardshell-shared/version.json
+  pq 'time() - hardshell_shared_file_timestamp'
+  pq 'time() - hardshell_watch_last_run_timestamp'
+  ```
+  `watch.share_decision` が `skip` なら、watch が exit 0 / 2 / 3 以外（exit 1・シグナル・タイムアウト）で終わっている。`publish` で `share_results` が `ok` なのに古いなら、元の `build/early-warning.json` または `reports/daily-*.json` 自体が古い（daily は `HardshellScanStale` も見る）。`share_results` が `skipped` なら理由（`too_large` など）がそのまま原因。
+- **原因**: watch が exit 1 で落ち続けている（`journalctl` は Shugo）、daily スキャンが走っていない、ファイルが `HARDSHELL_SHARE_MAX_BYTES` 超過、共有ヘルパ（`/usr/local/libexec/hardshell/share-report`）が古くて exit 3 を公開しない（2026-12-03〜05 の事故。`operations/grant-orca-readonly.sh` で再導入が必要）。
+- **修正**: ヘルパ・drop-in の再導入（`sudo operations/grant-orca-readonly.sh`、`daemon-reload`）と `journalctl -u hardshell-watch.service -n 50` は Shugo。watch の失敗原因が実装なら bot が PR。
+- **Tier**: 0 / 2
+- **誤検知**: Pushgateway を再作成して永続化が無いと系列が消えるだけで発火はしない（古い値が残る場合のみ発火）。daily は元レポートの mtime で判定するため、cron の daily が 30 時間止まると `HardshellScanStale` と同時に出る。
 
 ### HardshellFeedGaps
 

@@ -99,6 +99,8 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | HardshellWatchStale | `time() - hardshell_watch_last_run_timestamp > 5400`（または系列なし）5m | critical |
 | HardshellActionableCase | `hardshell_watch_cases_total{status="actionable"} > 0` 1m | critical |
 | HardshellDiscordNotifyFailing | `hardshell_watch_discord_failures > 0` 1m | warning |
+| HardshellAIUnavailable | `hardshell_watch_ai_ready == 0` 2h（provider ごと） | warning |
+| HardshellSharedStale | `hardshell_shared_file_timestamp` が `early-warning.json` で 2h 超、`daily-latest.json` で 30h 超（file ごと） | warning |
 | HardshellFeedGaps | `hardshell_watch_feed_gaps_total > 0` 1h | warning |
 | HardshellCoverageGapsGrowing | coverage gaps が 24h 前より多い 30m | warning |
 | HardshellScanStale | daily > 26h / weekly > 8d（mode ごとに判定） | warning |
@@ -154,6 +156,38 @@ journalctl -u hardshell-watch.service -n 50
 watch 自身の Discord 通知（HIGH / digest）が失敗しているか webhook 未設定。Alertmanager 経由の
 通知は別系統なので届いている。`jq .notification build/early-warning.json` と drop-in
 `20-discord.conf` を確認する。
+
+### HardshellAIUnavailable
+
+AI（Jev / ローカル LLM）の準備確認（`ai_readiness`）が 2 時間続けて失敗している。AI は助言のみで、
+検知・共有・通知には影響しない（watch は exit 3 で終わるが `early-warning.json` などは公開される）。
+ただしケースに `ai_review` が付かない。理由は orca-control から読める。
+
+```bash
+jq .ai /var/lib/hardshell-shared/version.json
+```
+
+`providers.<jev|llm>.reason` が原因。Jev の `funding_authentication_required` / `provider_funds_insufficient` /
+`provider_funds_expiring` / `price_quote_expired` / `*_budget_exhausted`、LLM の `local_model_unavailable` /
+`invalid_local_model_config` が主な値。LLM は `docker ps` で `hardshell-llm` コンテナの状態を確認する。
+Tier とコマンドは [`runbook-alerts.md`](runbook-alerts.md#hardshellaiunavailable)。
+
+### HardshellSharedStale
+
+`/var/lib/hardshell-shared` のコピーが古い。bot と RSI score report はこのコピーを読むので、検知自体が
+動いていても古い結果を見ることになる（2026-12-03〜05 に exit 3 で公開が止まった事故）。共有ステップが
+各 watch の後に `hardshell_shared_file_timestamp{file}`（共有ファイルの mtime = 元レポートの mtime）を
+Pushgateway（job `hardshell_share`）へ push する。`early-warning.json` は 2h 超、`daily-latest.json` は
+30h 超で発火する。
+
+```bash
+jq '{watch, ai, shared_files, share_results}' /var/lib/hardshell-shared/version.json
+```
+
+`watch.share_decision` が `skip` なら watch が exit 0/2/3 以外で終わっている（`watch.exit_status`）。
+`publish` なのに古いなら、元の `build/early-warning.json` / `reports/daily-*.json` 自体が古い
+（daily は `HardshellScanStale` も見る）。Tier とコマンドは
+[`runbook-alerts.md`](runbook-alerts.md#hardshellsharedstale)。
 
 ### HardshellFeedGaps
 
@@ -409,6 +443,9 @@ qwen3:1.7b を 1 CPU で動かすため最大 60 秒/回かかり関連性判定
 （call / cache_hit / failed）、`hardshell_watch_ai_run_skips{provider,reason}`、
 `hardshell_watch_ai_run_deferrals{reason}`、`hardshell_watch_ai_deferred_cases`、台帳の累計
 `hardshell_watch_ai_calls_total{provider}`。
+
+準備確認の結果は `hardshell_watch_ai_ready{provider}`（1 = ready、0 = unavailable。`--ai` の実行のみ）、
+watch の終了コードは `hardshell_watch_exit_status`（0 / 2 / 3）として毎回 push する。
 
 ## 既知のギャップ
 

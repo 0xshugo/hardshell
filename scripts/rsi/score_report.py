@@ -45,7 +45,8 @@ CHRONIC_SECONDS = {"over_24h": 24 * 3600, "over_72h": 72 * 3600}
 # Thresholds of the existing alert rules (operations/monitoring/rules/hardshell-alerts.yml).
 STALE_AFTER_SECONDS = {"watch": 5400, "daily": 93600, "weekly": 691200}
 STALE_ALERTS = {"watch": "HardshellWatchStale", "scan": "HardshellScanStale"}
-# share-report publishes only after watch exits 0 or 2 (operations/share/hardshell-share-report.sh).
+# share-report publishes after watch exits 0, 2 or 3 (operations/share/hardshell-share-report.sh),
+# but exit 3 means AI was unavailable, so it is not an "ok" run.
 WATCH_OK_EXIT_STATUS = (0, 2)
 
 CASE_STATUSES = ("actionable", "potentially_affected", "needs_evidence", "not_affected")
@@ -402,7 +403,7 @@ def watch_health(
         health["last_success"] = {
             **at_entry(parse_time(early.data["generated_at"]), now),
             "basis": "early-warning.json generated_at; published only after a watch run "
-            "that exited 0 or 2",
+            "that exited 0, 2 or 3",
         }
     except SECTION_ERRORS as exc:
         health["last_success"] = unknown(str(exc))

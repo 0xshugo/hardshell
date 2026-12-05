@@ -83,7 +83,7 @@ fi
 #    group orca-control may list and read, nobody else may enter.
 run install -d -m 0750 -o root -g "$ORCA_GROUP" "$SHARED_DIR"
 
-# 2. Helper: root-owned copy so the root ExecStartPost never executes a file that
+# 2. Helper: root-owned copy so the root ExecStopPost never executes a file that
 #    shugo (or anything running as shugo) could modify in /home/shugo/hardshell.
 run install -d -m 0755 -o root -g root "$HELPER_DIR"
 run install -m 0755 -o root -g root "$SRC_HELPER" "$HELPER"

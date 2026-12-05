@@ -37,9 +37,9 @@
 
 | ファイル | 内容 | 更新タイミング |
 |---|---|---|
-| `early-warning.json` | `build/early-warning.json` のコピー | watch 成功後（exit 0/2）の `ExecStartPost=+` |
+| `early-warning.json` | `build/early-warning.json` のコピー | watch の終了後（exit 0 / 2 / 3 のとき）の `ExecStopPost=+ share-report finish`。exit 3 は「AI 利用不可」で、AI は助言のみなので公開する。exit 1・シグナル・タイムアウトは公開しない |
 | `daily-latest.json` / `weekly-latest.json` | `reports/` の最新日付レポートのコピー（元ファイル名は `.daily-source` / `.weekly-source`） | 同上（scan は cron なので最大 1 watch 周期遅れ） |
-| `version.json` | 本番ツリーの git commit / branch / dirty、最後の watch の `SERVICE_RESULT` / `EXIT_STATUS` と時刻、各ファイルの共有結果 `share_results` | watch 毎回（失敗時も）の `ExecStopPost=+` |
+| `version.json` | 本番ツリーの git commit / branch / dirty、最後の watch の `SERVICE_RESULT` / `EXIT_STATUS` / 公開判断 `share_decision` と時刻、AI の準備状況 `ai`（`providers.<jev\|llm>.status/reason`、`unavailable`、`call_failed`）、各ファイルの共有結果 `share_results` | watch 毎回（失敗時も）の `ExecStopPost=+ share-report finish` |
 
 - 1 ファイルの上限は `HARDSHELL_SHARE_MAX_BYTES`（既定 128 MiB）。本番の daily レポートは約 27 MB。
 - `share_results` は最後の publish の結果。journal を読めない orca-control でもスキップ理由が分かる:
@@ -52,6 +52,8 @@
 - ヘルパは root で起動されるが、元ファイルは `setpriv` で shugo 権限に落として読む。シンボリックリンクは追わない。
 - コピーは allowlist のみ。`build/state/`（Discord webhook）と `.env` / `provider.env`（AI 認証情報）は絶対にコピーしない。
 - ヘルパ失敗は watch ユニットを失敗させない（`-` 接頭辞、常に exit 0）。
+- 共有ファイルの mtime（= 元レポートの mtime）は watch の後に Pushgateway（job `hardshell_share`）へ `hardshell_shared_file_timestamp{file}` として push する（`HARDSHELL_PUSHGATEWAY_URL` が設定されているとき）。古さは `HardshellSharedStale`、AI の停止は `HardshellAIUnavailable` が見る（[`monitoring.md`](monitoring.md)）。
+- ヘルパと drop-in を更新したら `sudo operations/grant-orca-readonly.sh` で再導入する（ヘルパは root 所有のコピーで、`git pull` では反映されない）。
 
 ### セットアップ（オーナーが一度だけ）
 

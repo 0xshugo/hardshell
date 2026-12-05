@@ -323,11 +323,215 @@ def test_share_is_noop_when_shared_dir_missing(prod_tree, tmp_path):
     assert "grant-orca-readonly" in res.stderr
 
 
-def test_dropin_uses_root_post_hooks_and_success_status():
-    text = DROPIN.read_text()
-    assert "SuccessExitStatus=2" in text
-    assert "ExecStartPost=-+/usr/local/libexec/hardshell/share-report publish" in text
-    assert "ExecStopPost=-+/usr/local/libexec/hardshell/share-report status" in text
+def test_dropin_decides_after_every_run_and_keeps_exit_3_a_failure():
+    lines = [ln for ln in DROPIN.read_text().splitlines() if not ln.startswith("#")]
+    assert "SuccessExitStatus=2" in lines  # exit 3 must stay a failed run (AI unavailable)
+    assert not any(ln.startswith("SuccessExitStatus=") and "3" in ln for ln in lines)
+    # ExecStartPost never runs after exit 3, which is what froze the shared files.
+    assert not any(ln.startswith("ExecStartPost=") for ln in lines)
+    assert "ExecStopPost=-+/usr/local/libexec/hardshell/share-report finish" in lines
+
+
+# --- share decision per watch exit code -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "exit_status", "service_result", "published"),
+    [
+        ("exited", "0", "success", True),
+        ("exited", "2", "success", True),
+        ("exited", "3", "exit-code", True),  # AI unavailable: report is complete, publish
+        ("exited", "1", "exit-code", False),
+        ("exited", "4", "exit-code", False),
+        ("exited", "", "exit-code", False),
+        ("killed", "TERM", "timeout", False),
+        ("dumped", "ABRT", "core-dump", False),
+        ("", "", "", False),
+    ],
+)
+def test_finish_publishes_only_on_exit_0_2_3(
+    prod_tree, exit_code, exit_status, service_result, published
+):
+    home, shared = prod_tree
+    res = _share(
+        home,
+        shared,
+        "finish",
+        EXIT_CODE=exit_code,
+        EXIT_STATUS=exit_status,
+        SERVICE_RESULT=service_result,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (shared / "early-warning.json").exists() is published
+    assert (shared / "daily-latest.json").exists() is published
+    assert (shared / "weekly-latest.json").exists() is published
+    version = json.loads((shared / "version.json").read_text())  # status runs on every path
+    assert version["watch"]["share_decision"] == ("publish" if published else "skip")
+    if not published:
+        assert "not publishing" in res.stderr
+        assert version["share_results"]["early-warning.json"] is None
+
+
+def test_skip_keeps_the_previous_copy(prod_tree):
+    home, shared = prod_tree
+    _share(home, shared, "finish", EXIT_CODE="exited", EXIT_STATUS="0")
+    before = (shared / "early-warning.json").read_bytes()
+    _report(home / "build" / "early-warning.json", cases=[])
+    _share(home, shared, "finish", EXIT_CODE="exited", EXIT_STATUS="1")
+    assert (shared / "early-warning.json").read_bytes() == before
+
+
+def test_exit_3_publishes_a_fresh_report_with_ai_reasons(prod_tree):
+    home, shared = prod_tree
+    report = json.loads((home / "build" / "early-warning.json").read_text())
+    report["ai_readiness"] = {
+        "jev": {"status": "unavailable", "reason": "funding_authentication_required"},
+        "llm": {"status": "ready", "reason": None, "model": "qwen3:1.7b"},
+    }
+    (home / "build" / "early-warning.json").write_text(json.dumps(report))
+    res = _share(
+        home,
+        shared,
+        "finish",
+        EXIT_CODE="exited",
+        EXIT_STATUS="3",
+        SERVICE_RESULT="exit-code",
+    )
+    assert res.returncode == 0, res.stderr
+    assert json.loads((shared / "early-warning.json").read_text()) == report
+    version = json.loads((shared / "version.json").read_text())
+    assert version["watch"]["exit_status"] == 3
+    assert version["watch"]["service_result"] == "exit-code"
+    assert version["watch"]["share_decision"] == "publish"
+    assert version["ai"]["unavailable"] == ["jev"]
+    assert version["ai"]["providers"]["jev"] == {
+        "status": "unavailable",
+        "reason": "funding_authentication_required",
+    }
+    assert version["ai"]["providers"]["llm"] == {"status": "ready", "reason": None}
+    assert version["ai"]["call_failed"] is False
+    assert version["ai"]["report_generated_at"] == report["generated_at"]
+    assert version["share_results"]["early-warning.json"] == {"status": "ok"}
+
+
+def test_version_ai_reports_failed_calls_and_sanitizes_the_report(prod_tree):
+    home, shared = prod_tree
+    report = json.loads((home / "build" / "early-warning.json").read_text())
+    report["ai_readiness"] = {
+        "jev": {"status": "ready"},
+        "llm": {"status": "unavailable", "reason": 'x"} secret-token Bearer abc'},
+        "evil": {"status": "unavailable", "reason": "should_not_appear"},
+    }
+    report["cases"] = [{"case_id": "c1", "ai_review": {"jev": "failed", "llm": {"status": "ok"}}}]
+    (home / "build" / "early-warning.json").write_text(json.dumps(report))
+    version = _version(home, shared, EXIT_CODE="exited", EXIT_STATUS="3")
+    assert version["ai"]["call_failed"] is True
+    assert version["ai"]["providers"] == {
+        "jev": {"status": "ready", "reason": None},
+        "llm": {"status": "unavailable", "reason": None},
+    }
+    assert "secret" not in json.dumps(version)
+    assert "evil" not in json.dumps(version)
+
+
+def test_version_ai_is_null_when_the_report_is_unreadable(prod_tree):
+    home, shared = prod_tree
+    assert _version(home, shared)["ai"]["providers"] == {}  # report without ai_readiness
+    (home / "build" / "early-warning.json").write_text("{not json")
+    assert _version(home, shared)["ai"] is None
+    (home / "build" / "early-warning.json").unlink()
+    assert _version(home, shared)["ai"] is None
+
+
+# --- shared file timestamps pushed to the Pushgateway ------------------------------------
+
+
+def _fake_curl(tmp_path: Path, *, fail: bool = False) -> tuple[Path, Path]:
+    log = tmp_path / "curl.log"
+    script = tmp_path / "fake-curl"
+    script.write_text(
+        '#!/usr/bin/env bash\nprintf "ARGS: %s\\n" "$*" >>'
+        + str(log)
+        + "\ncat >>"
+        + str(log)
+        + "\n"
+        f"exit {1 if fail else 0}\n"
+    )
+    script.chmod(0o755)
+    return script, log
+
+
+def test_share_pushes_shared_file_timestamps(prod_tree, tmp_path):
+    home, shared = prod_tree
+    curl, log = _fake_curl(tmp_path)
+    old = datetime(2026, 12, 3, 1, 37, 30, tzinfo=UTC).timestamp()
+    os.utime(home / "build" / "early-warning.json", (old, old))
+    res = _share(
+        home,
+        shared,
+        "finish",
+        EXIT_CODE="exited",
+        EXIT_STATUS="3",
+        HARDSHELL_PUSHGATEWAY_URL="http://127.0.0.1:9091",
+        HARDSHELL_SHARE_CURL=str(curl),
+    )
+    assert res.returncode == 0, res.stderr
+    text = log.read_text()
+    assert "-X PUT" in text
+    assert "http://127.0.0.1:9091/metrics/job/hardshell_share" in text
+    assert "# TYPE hardshell_shared_file_timestamp gauge" in text
+    # The timestamp is the source report's mtime (publish preserves it), not the copy time.
+    assert f'hardshell_shared_file_timestamp{{file="early-warning.json"}} {int(old)}' in text
+    assert 'hardshell_shared_file_timestamp{file="daily-latest.json"}' in text
+    assert 'hardshell_shared_file_timestamp{file="weekly-latest.json"}' in text
+
+
+def test_share_pushes_the_old_timestamp_when_it_skips(prod_tree, tmp_path):
+    home, shared = prod_tree
+    curl, log = _fake_curl(tmp_path)
+    env = {"HARDSHELL_PUSHGATEWAY_URL": "http://127.0.0.1:9091", "HARDSHELL_SHARE_CURL": str(curl)}
+    _share(home, shared, "finish", EXIT_CODE="exited", EXIT_STATUS="0", **env)
+    first = (shared / "early-warning.json").stat().st_mtime
+    log.unlink()
+    new = first + 3600
+    os.utime(home / "build" / "early-warning.json", (new, new))
+    _share(home, shared, "finish", EXIT_CODE="exited", EXIT_STATUS="1", **env)
+    # Exit 1 published nothing, so the pushed value stays old and the age keeps growing.
+    assert f'{{file="early-warning.json"}} {int(first)}' in log.read_text()
+
+
+def test_share_push_is_best_effort(prod_tree, tmp_path):
+    home, shared = prod_tree
+    curl, _ = _fake_curl(tmp_path, fail=True)
+    res = _share(
+        home,
+        shared,
+        "finish",
+        EXIT_CODE="exited",
+        EXIT_STATUS="0",
+        HARDSHELL_PUSHGATEWAY_URL="http://127.0.0.1:9091",
+        HARDSHELL_SHARE_CURL=str(curl),
+    )
+    assert res.returncode == 0
+    assert "push of shared file timestamps" in res.stderr
+    assert (shared / "version.json").exists()
+
+
+@pytest.mark.parametrize("url", ["", "file:///etc/passwd", "ftp://x", "http://", "not a url"])
+def test_share_does_not_push_without_a_valid_pushgateway_url(prod_tree, tmp_path, url):
+    home, shared = prod_tree
+    curl, log = _fake_curl(tmp_path)
+    res = _share(
+        home,
+        shared,
+        "finish",
+        EXIT_CODE="exited",
+        EXIT_STATUS="0",
+        HARDSHELL_PUSHGATEWAY_URL=url,
+        HARDSHELL_SHARE_CURL=str(curl),
+    )
+    assert res.returncode == 0
+    assert not log.exists()
 
 
 def test_grant_dry_run_changes_nothing_and_prints_rollback(tmp_path):
