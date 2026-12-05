@@ -172,7 +172,7 @@ print_manual_merge() {
   local image="$1"
   cat <<EOF
 Manual merge of the alert rules (recommended over --merge if you want to keep comments):
-  1. Back up:   sudo cp -p $ALERTS_FILE $BACKUP
+  1. Back up:   sudo cp --preserve=mode,timestamps $ALERTS_FILE $BACKUP
   2. Edit IN PLACE (the file is bind-mounted as a single file, so a rename/mv leaves the
      container on the old inode; vim/nano write in place, \`sed -i\` and \`mv\` do not):
        - replace the whole \`- name: hardshell_alerts\` group with the group in
@@ -253,7 +253,9 @@ else
     diff -u "$ALERTS_FILE" "$CANDIDATE" | sed 's/^/  /' || true
     if [[ "$MODE" == "apply" ]]; then
       validate_alert_file "$IMAGE" "$CANDIDATE"
-      run cp -p "$ALERTS_FILE" "$BACKUP"
+      # No owner preservation: hardshell-opsd runs this as root without CAP_CHOWN, so
+      # `cp -p` fails with "failed to preserve ownership". The backup is root-owned.
+      run cp --preserve=mode,timestamps "$ALERTS_FILE" "$BACKUP"
       # cp into the existing file keeps its inode, owner and mode (single-file bind mount).
       run cp "$CANDIDATE" "$ALERTS_FILE"
       run docker kill -s HUP "$PROM_CONTAINER"

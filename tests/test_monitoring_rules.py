@@ -933,3 +933,25 @@ def test_merge_rejects_non_rule_file(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "not a Prometheus rule file" in result.stderr
     assert not (tmp_path / "out.yml").exists()
+
+
+def test_apply_script_never_preserves_ownership() -> None:
+    """hardshell-opsd runs --apply as root without CAP_CHOWN: owner-preserving copies fail.
+
+    `cp -p` / `cp -a` / `--preserve=...ownership|all` would hit "failed to preserve
+    ownership"; only mode and timestamps may be kept, and the live file is overwritten in
+    place (plain cp keeps its inode, owner and mode for the single-file bind mount).
+    """
+    text = APPLY.read_text()
+    code = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    cp_calls = re.findall(r"\bcp\b[^\n]*", code)
+    assert cp_calls
+    for call in cp_calls:
+        assert not re.search(r"\bcp\s+(-\w*[pa]\w*|--archive)\b", call), call
+        preserve = re.search(r"--preserve=(\S+)", call)
+        if preserve:
+            attrs = set(preserve.group(1).split(","))
+            assert attrs <= {"mode", "timestamps"}, call
+        assert "--preserve " not in call and not call.rstrip().endswith("--preserve"), call
+    assert 'run cp --preserve=mode,timestamps "$ALERTS_FILE" "$BACKUP"' in code
+    assert 'run cp "$CANDIDATE" "$ALERTS_FILE"' in code
