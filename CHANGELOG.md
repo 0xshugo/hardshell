@@ -14,6 +14,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   ordered by exposure/severity and spread over the daily caps with a reported
   deferral list; new `hardshell_watch_ai_*` cost metrics. See
   `docs/ops/monitoring.md`.
+- **RSI stage-0 data collection**: `docs/rsi/ledger.jsonl` (seeded with the five
+  owner-approved changes of 2026-12-04/05), `scripts/rsi/validate_ledger.py`, and the
+  read-only `scripts/rsi/score_report.py` that writes one `hardshell.rsi-score/v0`
+  record per run (source inventory, scan health, alert volume, case counts, gaps as
+  `unknown`). The bot runs it daily from its own Orca automation; no new host timer.
+  `hardshell-opsd.timer` gains `OnActiveSec=2min` so the #80 timer test passes. See
+  `docs/rsi/security-check-vps.md` §10.
 - **RSI stage 0 specification for the Security check VPS bot** (docs only):
   scoring loop, improvement ledger, stages 0-2, meta-loop, immutable scope,
   open items and read-only baseline plan in `docs/rsi/security-check-vps.md`.

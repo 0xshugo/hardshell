@@ -8,6 +8,7 @@ Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/ops-reques
 
 [Timer]
 OnBootSec=5min
+OnActiveSec=2min
 OnUnitInactiveSec=5min
 Unit=hardshell-opsd.service
 
