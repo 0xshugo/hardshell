@@ -1293,7 +1293,6 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
             jev_model=os.environ.get("HARDSHELL_JEV_MODEL", "jev-1.13.0"),
             llm_url=os.environ.get("HARDSHELL_LLM_URL"),
             llm_model=os.environ.get("HARDSHELL_LLM_MODEL"),
-            time_budget=30,
         )
     if ai and budget is not None:
         try:

@@ -69,6 +69,18 @@ def _ai_lines(report: dict[str, Any]) -> list[str]:
             )
     lines.extend(
         [
+            "# HELP hardshell_watch_ai_run_failures Failed AI calls in the last watch run, "
+            "by reason (timeout, http_error, parse_error)",
+            "# TYPE hardshell_watch_ai_run_failures gauge",
+        ]
+    )
+    for provider in ("jev", "llm"):
+        reasons = stats.get(provider + "_fail_reasons")
+        for reason, n in sorted((reasons if isinstance(reasons, dict) else {}).items()):
+            labels = f'provider="{provider}",reason="{_label(reason)}"'
+            lines.append(f"hardshell_watch_ai_run_failures{{{labels}}} {_count(n)}")
+    lines.extend(
+        [
             "# HELP hardshell_watch_ai_run_deferrals AI reviews deferred in last run, by reason",
             "# TYPE hardshell_watch_ai_run_deferrals gauge",
         ]

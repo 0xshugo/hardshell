@@ -437,8 +437,8 @@ qwen3:1.7b を 1 CPU で動かすため最大 60 秒/回かかり関連性判定
 - **準備確認はプロバイダごと**。`ai_readiness` で ready なプロバイダだけで実行する（`*_budget_exhausted` は
   キャッシュ再生のため ready 扱い）。
   - Jev だけ不可（例: `typesafe_login_missing`）→ LLM だけで実行する。Jev は呼ばず `jev: {"status": "skipped",
-    "reason": "jev_unavailable"}` を記録し、LLM は自身の日次・月次上限と 1 回の実行時間枠
-    （`run_time_budget`）の範囲で、公開露出 → severity → priority の順に処理する。
+    "reason": "jev_unavailable"}` を記録し、LLM は自身の日次・月次上限と 1 回の実行あたりの上限
+    （下記）の範囲で、公開露出 → severity → priority の順に処理する。
   - LLM だけ不可 → Jev だけで実行する。Jev が `review` / `uncertain` のケースには
     `llm: {"status": "skipped", "reason": "llm_unavailable"}` を記録する（`unrelated` は従来どおり
     `jev_not_relevant`）。
@@ -446,6 +446,21 @@ qwen3:1.7b を 1 CPU で動かすため最大 60 秒/回かかり関連性判定
   - いずれか 1 つでも不可なら watch は exit 3（「AI degraded」）のまま。`hardshell-watch.service` は
     `SuccessExitStatus=2 3` なので unit は failed にならない（exit 1・シグナル・タイムアウトは failed）。
     劣化は `hardshell_watch_ai_ready == 0` / `HardshellAIUnavailable` で見る。
+- **1 回の watch 実行あたりの上限はプロバイダごと**（`ai-policy.json` の `providers.<name>` で上書き可）:
+
+  | キー | Jev 既定 | LLM 既定 | 意味 |
+  | --- | --- | --- | --- |
+  | `timeout_seconds` | 10 | 90 | 1 回の呼び出しの上限（全体のデッドライン） |
+  | `run_budget_seconds` | 30 | = timeout × `max_calls_per_run` | その実行で使える時間。timeout 未満にはならない |
+  | `max_calls_per_run` | なし | 1 | キャッシュに無い呼び出しの回数 |
+
+  呼び出しは「その timeout 全体が残り予算に収まる」ときだけ開始する。収まらない・上限に達したケースは
+  `deferred`（`run_time_budget` / `run_call_limit`）で次の実行に回り、予約は取り消すので日次上限も
+  キャッシュも消費しない。キャッシュの再生は常に無料。LLM（qwen3:1.7b・1 CPU）は最大約 60 秒/回なので
+  timeout 90 秒が必要で、これを下回ると毎回 `timeout` で失敗する。日次上限（既定 10 回）が 1 日の LLM
+  呼び出し数の上限になる。失敗した試行は自動再試行しない（台帳の `previous_attempt_requires_review`）。
+- 失敗した呼び出しは `ai_review.<provider> == "failed"` のまま `ai_review.failure_reasons.<provider>` に
+  `timeout` / `http_error` / `parse_error` を記録する。
 - AI の出力は助言のみ。`ai_review` 以外は書き換えず、ケースの削除・severity/priority の引き下げ・実行はしない。
 - モデルに出るのは正規化済みの product / version / packaging / codename / dpkg バージョン / 公開 advisory ID
   のみ（ホスト名・コンテナ名・digest・パス・自由文は出さない）。
@@ -454,7 +469,8 @@ qwen3:1.7b を 1 CPU で動かすため最大 60 秒/回かかり関連性判定
   台帳のキャッシュから再生されるので、watch を繰り返しても再課金されない。
 
 メトリクス（Pushgateway、`ai_triage` が無い実行では出さない）: `hardshell_watch_ai_run_events{provider,event}`
-（call / cache_hit / failed）、`hardshell_watch_ai_run_skips{provider,reason}`、
+（call / cache_hit / failed）、`hardshell_watch_ai_run_failures{provider,reason}`
+（reason = timeout / http_error / parse_error）、`hardshell_watch_ai_run_skips{provider,reason}`、
 `hardshell_watch_ai_run_deferrals{reason}`、`hardshell_watch_ai_deferred_cases`、台帳の累計
 `hardshell_watch_ai_calls_total{provider}`。プロバイダ不可で呼ばなかった分は
 `ai_run_skips{provider="jev",reason="jev_unavailable"}` / `{provider="llm",reason="llm_unavailable"}`、
