@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# /usr/local/sbin/hardshell-ops — Bounded, auditable, kill-switch-gated Tier 1 ops wrapper for Contabo VPS.
+# Owned by root:root (0755). Strict allowlist only; zero arbitrary shell execution.
+#
+# Vendored source of /usr/local/sbin/hardshell-ops. The live copy is installed
+# by root with separate approval (see the PR that introduced this file):
+#   sudo install -o root -g root -m 0755 operations/hardshell-ops /usr/local/sbin/hardshell-ops
+#
+# Repository git operations run as the repo owner with an explicit umask 022,
+# and sync-hardshell re-normalizes tracked file modes to 0755/0644 afterwards.
+# sudo -u inherits pam_umask (USERGROUPS_ENAB) => umask 0002, which otherwise
+# leaves group-writable 0775/0664 files that opsd's trust check rejects.
+set -euo pipefail
+
+STOP_ROOT="/etc/aoifuture/hardshell-ops.STOP"
+STOP_USER="/home/shugo/.config/aoifuture/AUTO_APPLY_STOP"
+LOG_DIR="/var/log/aoifuture"
+LOG_FILE="${LOG_DIR}/hardshell-ops.log"
+HARDSHELL_DIR="/home/shugo/hardshell"
+
+ts() { TZ=Asia/Tokyo date "+%Y-%m-%dT%H:%M:%S+09:00"; }
+caller_id() { echo "${SUDO_USER:-$(id -un)}"; }
+audit() { printf '%s caller=%s cmd=%s %s\n' "$(ts)" "$(caller_id)" "${1:-}" "${2:-}" >> "${LOG_FILE}"; }
+
+is_stopped() {
+  [[ -f "${STOP_ROOT}" || -f "${STOP_USER}" ]]
+}
+
+require_not_stopped() {
+  if is_stopped; then
+    local reason="unknown"
+    [[ -f "${STOP_ROOT}" ]] && reason="${STOP_ROOT}"
+    [[ -f "${STOP_USER}" ]] && reason="${STOP_USER}"
+    audit "$1" "REFUSED_BY_KILL_SWITCH(${reason})"
+    echo "STOPPED_BY_KILL_SWITCH: ${reason} exists. Tier 1 writes are disabled. Run 'sudo /usr/local/sbin/hardshell-ops resume' (and remove ${STOP_USER} if present) to re-enable." >&2
+    exit 78
+  fi
+}
+
+# Run a command as the repository owner. Tests override this to run in-process.
+as_repo_user() { sudo -u shugo "$@"; }
+
+# git -C HARDSHELL_DIR as the repo owner with an explicit umask 022, so files
+# written by checkout/merge/reset are never group-writable.
+sgit() {
+  # shellcheck disable=SC2016  # $0/$@ expand in the inner shell, not here
+  as_repo_user bash -c 'umask 022; exec git -C "$0" "$@"' "${HARDSHELL_DIR}" "$@"
+}
+
+# Reset every tracked regular file to its git mode (100755 -> 0755,
+# 100644 -> 0644) and drop group/other write from every directory that holds
+# tracked files. Repairs trees already damaged by an earlier umask 0002 sync.
+normalize_tracked_modes() {
+  as_repo_user bash -s -- "${HARDSHELL_DIR}" <<'NORMALIZE'
+set -euo pipefail
+umask 022
+cd "$1"
+git ls-files -s -z | while IFS= read -r -d '' entry; do
+  meta="${entry%%$'\t'*}"
+  path="${entry#*$'\t'}"
+  mode="${meta%% *}"
+  if [[ -f "${path}" && ! -L "${path}" ]]; then
+    case "${mode}" in
+      100755) chmod 755 "./${path}" ;;
+      100644) chmod 644 "./${path}" ;;
+    esac
+  fi
+  dir="${path}"
+  while [[ "${dir}" == */* ]]; do
+    dir="${dir%/*}"
+    printf '%s\0' "${dir}"
+  done
+done | sort -zu | while IFS= read -r -d '' dir; do
+  if [[ -d "${dir}" && ! -L "${dir}" ]]; then
+    chmod go-w "./${dir}"
+  fi
+done
+NORMALIZE
+}
+
+cmd_sync_hardshell() {
+  require_not_stopped "sync-hardshell"
+  local old_branch old_sha dirty remote_full local_full unmerged new_sha
+  old_branch="$(sgit rev-parse --abbrev-ref HEAD)"
+  old_sha="$(sgit rev-parse --short HEAD)"
+  dirty="$(sgit status --porcelain)"
+  if [[ -n "${dirty}" ]]; then
+    audit "sync-hardshell" "ABORT_DIRTY_WORKTREE branch=${old_branch} sha=${old_sha}"
+    echo "ERROR: ${HARDSHELL_DIR} has uncommitted changes; aborting sync." >&2
+    exit 2
+  fi
+  sgit fetch -q origin main
+  remote_full="$(sgit rev-parse origin/main)"
+  local_full="$(sgit rev-parse HEAD)"
+  if [[ "${old_branch}" == "main" && "${local_full}" == "${remote_full}" ]]; then
+    echo "SYNC_HARDSHELL_NOOP: already at main@${old_sha}"
+    exit 0
+  fi
+  if [[ "${old_branch}" != "main" ]]; then
+    # Allow switching to main only if current branch has ZERO unmerged commits (supports both merge and GitHub squash-merge).
+    unmerged="$(sgit cherry origin/main HEAD | grep '^+' || true)"
+    if [[ -n "${unmerged}" ]]; then
+      audit "sync-hardshell" "ABORT_UNMERGED_BRANCH branch=${old_branch} sha=${old_sha}"
+      echo "ERROR: current branch ${old_branch} (${old_sha}) has commits NOT merged into origin/main; merge PR first." >&2
+      exit 3
+    fi
+    sgit checkout main
+  fi
+  sgit merge --ff-only origin/main
+  normalize_tracked_modes
+  new_sha="$(sgit rev-parse --short HEAD)"
+  systemctl daemon-reload
+  if systemctl restart hardshell-watch.timer && systemctl is-active --quiet hardshell-watch.timer; then
+    systemctl start --no-block hardshell-watch.service || true
+    audit "sync-hardshell" "OK ${old_branch}@${old_sha} -> main@${new_sha}"
+    echo "SYNC_HARDSHELL_OK: ${old_branch}@${old_sha} -> main@${new_sha}"
+  else
+    audit "sync-hardshell" "ROLLBACK_TRIGGERED target=${new_sha} back_to=${old_sha}"
+    sgit checkout "${old_branch}" || true
+    sgit reset --hard "${old_sha}" || true
+    normalize_tracked_modes || true
+    systemctl restart hardshell-watch.timer || true
+    echo "ERROR: hardshell-watch.timer failed health check; rolled back to ${old_branch}@${old_sha}" >&2
+    exit 4
+  fi
+}
+
+main() {
+  mkdir -p /etc/aoifuture "${LOG_DIR}"
+  touch "${LOG_FILE}"
+  chmod 644 "${LOG_FILE}"
+
+  local cmd="${1:-help}"
+  shift || true
+
+  case "${cmd}" in
+    status)
+      if is_stopped; then
+        echo "TIER1_AUTO_APPLY=STOPPED"
+        [[ -f "${STOP_ROOT}" ]] && echo "STOP_FLAG=${STOP_ROOT}"
+        [[ -f "${STOP_USER}" ]] && echo "STOP_FLAG=${STOP_USER}"
+      else
+        echo "TIER1_AUTO_APPLY=ENABLED"
+      fi
+      echo "HARDSHELL_HEAD=$(sgit rev-parse --short HEAD 2>/dev/null || echo unknown)"
+      echo "HARDSHELL_BRANCH=$(sgit rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+      echo "HARDSHELL_WATCH_TIMER=$(systemctl is-active hardshell-watch.timer 2>/dev/null || true)"
+      echo "HARDSHELL_HEALTH_TIMER=$(systemctl is-active hardshell-host-health.timer 2>/dev/null || true)"
+      echo "--- RECENT AUDIT LOG (last 10) ---"
+      tail -n 10 "${LOG_FILE}" 2>/dev/null || true
+      ;;
+
+    stop)
+      note="${*:-manual stop}"
+      printf '%s caller=%s note=%s\n' "$(ts)" "$(caller_id)" "${note}" > "${STOP_ROOT}"
+      chmod 644 "${STOP_ROOT}"
+      audit "stop" "ENABLED_KILL_SWITCH note=${note}"
+      echo "KILL_SWITCH_ACTIVE: ${STOP_ROOT} created. All Tier 1 write operations are now blocked."
+      ;;
+
+    resume)
+      rm -f "${STOP_ROOT}" "${STOP_USER}"
+      audit "resume" "CLEARED_KILL_SWITCH"
+      echo "KILL_SWITCH_CLEARED: Tier 1 write operations re-enabled."
+      ;;
+
+    audit-fw)
+      audit "audit-fw" "readonly"
+      echo "=== IPTABLES DOCKER-USER ==="
+      /usr/sbin/iptables -S DOCKER-USER 2>&1 || true
+      echo "=== IPTABLES INPUT (head 40) ==="
+      /usr/sbin/iptables -S INPUT 2>&1 | head -n 40 || true
+      echo "=== IP6TABLES INPUT / DOCKER-USER (head 40) ==="
+      /usr/sbin/ip6tables -S DOCKER-USER 2>&1 || true
+      /usr/sbin/ip6tables -S INPUT 2>&1 | head -n 40 || true
+      echo "=== UFW STATUS ==="
+      if command -v ufw >/dev/null 2>&1; then
+        ufw status verbose 2>&1 || true
+      else
+        echo "ufw not installed"
+      fi
+      echo "=== LISTENING SOCKETS (8890|8081|3080|80|443|8300) ==="
+      /usr/bin/ss -tulpn 2>&1 | grep -E "(:8890|:8081|:3080|:80 |:443 |:8300)" || true
+      ;;
+
+    sync-hardshell)
+      cmd_sync_hardshell
+      ;;
+
+    reload-alerts)
+      require_not_stopped "reload-alerts"
+      docker exec task-prometheus promtool check config /etc/prometheus/prometheus.yml
+      docker exec task-prometheus promtool check rules /etc/prometheus/alerts/alerts.yml
+      docker kill -s HUP task-prometheus
+      audit "reload-alerts" "OK promtool_passed_and_HUP_sent"
+      echo "RELOAD_ALERTS_OK"
+      ;;
+
+    apply-compose)
+      require_not_stopped "apply-compose"
+      svc="${1:-}"
+      case "${svc}" in
+        secfeed-autonomous-shadow) dir="/home/shugo/services/secfeed-autonomous" ;;
+        freshrss)                  dir="/opt/freshrss" ;;
+        umwelt-mvp)                dir="/home/shugo/umwelt-mvp" ;;
+        aoi-system)                dir="/home/shugo/services/aoi-system/docker" ;;
+        *)
+          audit "apply-compose" "REJECTED_NOT_ALLOWLISTED svc=${svc}"
+          echo "ERROR: service '${svc}' is not in allowlist (secfeed-autonomous-shadow | freshrss | umwelt-mvp | aoi-system)" >&2
+          exit 2
+          ;;
+      esac
+      (cd "${dir}" && docker compose config -q && docker compose up -d)
+      sleep 3
+      status_out="$(cd "${dir}" && docker compose ps --format '{{.Name}}={{.State}}')"
+      audit "apply-compose" "OK svc=${svc} status=$(echo "${status_out}" | tr '\n' ' ')"
+      echo "APPLY_COMPOSE_OK svc=${svc}"
+      echo "${status_out}"
+      ;;
+
+    *)
+      echo "Usage: hardshell-ops <status|stop [note]|resume|audit-fw|sync-hardshell|reload-alerts|apply-compose <svc>>"
+      exit 1
+      ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
