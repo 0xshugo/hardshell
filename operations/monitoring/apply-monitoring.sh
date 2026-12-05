@@ -145,11 +145,15 @@ validate_repo_rules() {
     || die "promtool test rules failed"
 }
 
+# The merge candidate lives under mktemp's /tmp, which is private when this runs inside
+# hardshell-opsd (PrivateTmp=yes); the host docker daemon cannot see it, and a bind mount
+# would silently become an empty directory. Stream the file into the container instead.
 validate_alert_file() {
   local image="$1" file="$2"
-  say "+ promtool check rules $file"
-  promtool_run -v "$file:/check/alerts.yml:ro" "$image" check rules /check/alerts.yml \
-    || die "promtool check rules failed for $file"
+  say "+ promtool check rules $file (via stdin)"
+  docker run --rm -i --network none --user 0:0 --entrypoint sh "$image" \
+    -c 'cat >/tmp/alerts.yml && exec promtool check rules /tmp/alerts.yml' <"$file" 2>&1 \
+    | sed 's/^/  /' || die "promtool check rules failed for $file"
 }
 
 find_python() {
