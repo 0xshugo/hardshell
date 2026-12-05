@@ -171,7 +171,13 @@ async def review(
     client=None,
     budget=None,
     stats=None,
+    unavailable=(),
 ):
+    """Judge one case. ``unavailable`` lists providers whose readiness check failed.
+
+    An unavailable provider is not called; the case records ``skipped`` for it so the
+    remaining provider can still produce advice (see ``triage_batch``).
+    """
     if client is None:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False) as owned:
             return await review(
@@ -183,6 +189,7 @@ async def review(
                 client=owned,
                 budget=budget,
                 stats=stats,
+                unavailable=unavailable,
             )
     state = model_state(case)
     decision = {
@@ -193,7 +200,10 @@ async def review(
         "requires_approval": True,
     }
     label = "PHP" if state["product"] == "php" else state["product"]
-    if jev_key:
+    if "jev" in unavailable:
+        decision["jev"] = {"status": "skipped", "reason": "jev_unavailable"}
+        _count(stats, "jev_skips", "jev_unavailable")
+    elif jev_key:
         try:
             body = await metered_json(
                 client,
@@ -259,6 +269,9 @@ async def review(
     if isinstance(jev, dict) and jev.get("choice") == "unrelated":
         decision["llm"] = {"status": "skipped", "reason": "jev_not_relevant"}
         _count(stats, "llm_skips", "jev_not_relevant")
+    elif "llm" in unavailable:
+        decision["llm"] = {"status": "skipped", "reason": "llm_unavailable"}
+        _count(stats, "llm_skips", "llm_unavailable")
     elif not (llm_url and llm_model):
         _count(stats, "llm_skips", "not_configured")
     else:
@@ -399,6 +412,11 @@ async def triage_batch(
     (reason ``daily_budget_exhausted``) and reported, while cases already answered cost
     nothing again because the ledger replays the cached response (same advisory, product,
     version, packaging, cache_revision).
+
+    Readiness is per provider: with one provider unavailable the other still runs (the
+    unavailable one is recorded as ``skipped``); ``ai_pipeline_unavailable`` is only for a
+    run where no provider is ready. The LLM-only path is bounded by the LLM's own ledger
+    caps and by ``time_budget``, in the same priority order.
     """
     stats, deferred = new_stats(), []
     started = monotonic()
@@ -408,13 +426,25 @@ async def triage_batch(
         _count(stats, "deferrals", reason)
         deferred.append({"case_id": case.get("case_id"), "reason": reason})
 
-    # A spent daily/monthly cap does not block replaying cached answers; anything else does.
-    unavailable = any(
-        v.get("status") != "ready" and not str(v.get("reason", "")).endswith("_budget_exhausted")
-        for v in readiness.values()
+    # Readiness is judged per provider. A spent daily/monthly cap does not block replaying
+    # cached answers; any other failure (or a missing check) makes that provider unavailable.
+    # The pipeline runs with whichever providers are usable: Jev down -> the LLM may run
+    # alone (never blind); LLM down -> Jev still filters. Only when none is usable is every
+    # case deferred. The caller still exits 3 while any provider is unavailable.
+    down = tuple(
+        p
+        for p in TRIAGE_PROVIDERS
+        if not (
+            isinstance(readiness.get(p), dict)
+            and (
+                readiness[p].get("status") == "ready"
+                or str(readiness[p].get("reason", "")).endswith("_budget_exhausted")
+            )
+        )
     )
+    none_ready = len(down) == len(TRIAGE_PROVIDERS)
     for case in sorted(cases, key=priority_key):
-        if unavailable:
+        if none_ready:
             defer(case, "ai_pipeline_unavailable")
         elif monotonic() - started > time_budget:
             defer(case, "run_time_budget")
@@ -435,6 +465,7 @@ async def triage_batch(
                     llm_model=llm_model,
                     client=client,
                     stats=stats,
+                    unavailable=down,
                 )
             except ValueError:
                 case["ai_review"] = {

@@ -310,7 +310,7 @@ async def test_daily_cap_spreads_backlog_highest_priority_first(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_spent_cap_still_replays_cached_answers_but_other_outages_block(tmp_path):
+async def test_spent_cap_still_replays_cached_answers_and_none_ready_defers(tmp_path):
     budget, fakes, cases = ledger(tmp_path), Fakes(), [nginx_case(1), nginx_case(2)]
     async with client_for(fakes) as client:
         await triage_batch(
@@ -324,13 +324,124 @@ async def test_spent_cap_still_replays_cached_answers_but_other_outages_block(tm
         await triage_batch(
             cases, readiness=spent, budget=budget, jev_key="k", client=client, **llm()
         )
-        down = {"jev": {"status": "ready"}, "llm": {"status": "unavailable", "reason": "x"}}
+        none_ready = {k: {"status": "unavailable", "reason": "x"} for k in ("jev", "llm")}
         report = await triage_batch(
-            [nginx_case(3)], readiness=down, budget=budget, jev_key="k", client=client, **llm()
+            [nginx_case(3)],
+            readiness=none_ready,
+            budget=budget,
+            jev_key="k",
+            client=client,
+            **llm(),
         )
     assert cases[0]["ai_review"]["llm"]["status"] == "advice_ready"  # cache replay
     assert len(fakes.log) - seen == 2  # only case 2 reached the endpoints (jev + llm)
     assert report["deferred"] == [{"case_id": "case003", "reason": "ai_pipeline_unavailable"}]
+
+
+JEV_DOWN = {
+    "jev": {"status": "unavailable", "reason": "typesafe_login_missing"},
+    "llm": {"status": "ready"},
+}
+LLM_DOWN = {
+    "jev": {"status": "ready"},
+    "llm": {"status": "unavailable", "reason": "local_model_unavailable"},
+}
+
+
+@pytest.mark.asyncio
+async def test_llm_only_path_when_jev_is_unavailable(tmp_path):
+    config = policy()
+    config["providers"]["llm"]["daily"]["calls"] = 2
+    budget, fakes = ledger(tmp_path, config), Fakes()
+    cases = backlog()
+    async with client_for(fakes) as client:
+        report = await triage_batch(
+            cases, readiness=JEV_DOWN, budget=budget, jev_key="k", client=client, **llm()
+        )
+    assert fakes.hosts() == ["llm", "llm"]  # Jev is never contacted
+    done = [c["case_id"] for c in cases if c["ai_review"]["llm"].get("status") == "advice_ready"]
+    assert sorted(done) == ["case003", "case005"]  # highest priority first, own daily cap
+    first = next(c for c in cases if c["case_id"] == "case003")["ai_review"]
+    assert first["jev"] == {"status": "skipped", "reason": "jev_unavailable"}
+    assert "pipeline_status" not in first  # not a full Jev + LLM answer
+    stats = report["stats"]
+    assert stats["jev_calls"] == 0 and stats["llm_runs"] == 2
+    assert stats["jev_skips"] == {"jev_unavailable": 5}
+    assert stats["deferrals"] == {"llm:daily_budget_exhausted": 3}
+    assert "ai_pipeline_unavailable" not in {d["reason"] for d in report["deferred"]}
+    assert len(cases) == 5
+
+
+@pytest.mark.asyncio
+async def test_llm_only_path_respects_the_run_time_budget(tmp_path):
+    ticks = iter([0.0, 0.0, 99.0, 99.0])
+    fakes, cases = Fakes(), [nginx_case(1), nginx_case(2)]
+    async with client_for(fakes) as client:
+        report = await triage_batch(
+            cases,
+            readiness=JEV_DOWN,
+            budget=ledger(tmp_path),
+            jev_key="k",
+            client=client,
+            **llm(time_budget=30, monotonic=lambda: next(ticks)),
+        )
+    assert fakes.hosts() == ["llm"]
+    assert report["deferred"] == [{"case_id": "case002", "reason": "run_time_budget"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["review", "uncertain", "unrelated"])
+async def test_jev_only_path_when_llm_is_unavailable(tmp_path, choice):
+    fakes, cases = Fakes(choice), [nginx_case(1)]
+    async with client_for(fakes) as client:
+        report = await triage_batch(
+            cases, readiness=LLM_DOWN, budget=ledger(tmp_path), jev_key="k", client=client, **llm()
+        )
+    review_ = cases[0]["ai_review"]
+    assert fakes.hosts() == ["jev"]  # the local LLM is never contacted
+    assert review_["jev"]["choice"] == choice
+    reason = "jev_not_relevant" if choice == "unrelated" else "llm_unavailable"
+    assert review_["llm"] == {"status": "skipped", "reason": reason}
+    assert review_["executable"] is False and "pipeline_status" not in review_
+    assert report["stats"]["jev_calls"] == 1 and report["stats"]["llm_runs"] == 0
+    assert report["stats"]["llm_skips"] == {reason: 1}
+    assert report["deferred"] == []
+
+
+@pytest.mark.asyncio
+async def test_missing_provider_readiness_counts_as_unavailable(tmp_path):
+    # e.g. budget_store_unavailable: cli.py only reports jev, so the LLM is not ready.
+    only_jev = {"jev": {"status": "ready"}}
+    fakes, cases = Fakes(), [nginx_case(1)]
+    async with client_for(fakes) as client:
+        await triage_batch(
+            cases, readiness=only_jev, budget=ledger(tmp_path), jev_key="k", client=client, **llm()
+        )
+    assert fakes.hosts() == ["jev"]
+    assert cases[0]["ai_review"]["llm"] == {"status": "skipped", "reason": "llm_unavailable"}
+
+
+@pytest.mark.asyncio
+async def test_none_ready_defers_every_case_and_calls_nothing(tmp_path):
+    none_ready = {
+        "jev": {"status": "unavailable", "reason": "typesafe_login_missing"},
+        "llm": {"status": "unavailable", "reason": "local_model_unavailable"},
+    }
+    fakes, cases = Fakes(), [nginx_case(1), nginx_case(2)]
+    async with client_for(fakes) as client:
+        report = await triage_batch(
+            cases,
+            readiness=none_ready,
+            budget=ledger(tmp_path),
+            jev_key="k",
+            client=client,
+            **llm(),
+        )
+    assert fakes.log == []
+    assert {d["reason"] for d in report["deferred"]} == {"ai_pipeline_unavailable"}
+    assert len(report["deferred"]) == 2
+    assert report["stats"]["deferrals"] == {"ai_pipeline_unavailable": 2}
+    assert all(c["ai_review"]["status"] == "deferred" for c in cases)
 
 
 @pytest.mark.asyncio
@@ -369,9 +480,10 @@ async def test_feed_gaps_defer_everything(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("readiness", [READY, JEV_DOWN, LLM_DOWN], ids=["both", "llm", "jev"])
 @pytest.mark.parametrize("choice", ["unrelated", "review", "uncertain"])
 @pytest.mark.parametrize("llm_status", [200, 500])
-async def test_ai_never_removes_or_downgrades_a_case(tmp_path, choice, llm_status):
+async def test_ai_never_removes_or_downgrades_a_case(tmp_path, choice, llm_status, readiness):
     cases = [
         nginx_case(1, status="needs_evidence", priority="P1", severity="critical"),
         nginx_case(2, status="potentially_affected", priority="P2"),
@@ -380,7 +492,7 @@ async def test_ai_never_removes_or_downgrades_a_case(tmp_path, choice, llm_statu
     fakes = Fakes(choice, llm_status)
     async with client_for(fakes) as client:
         await triage_batch(
-            cases, readiness=READY, budget=ledger(tmp_path), jev_key="k", client=client, **llm()
+            cases, readiness=readiness, budget=ledger(tmp_path), jev_key="k", client=client, **llm()
         )
     assert len(cases) == len(before)
     for after, was in zip(cases, before, strict=True):
@@ -439,3 +551,37 @@ async def test_watch_metrics_expose_cost_counters(tmp_path):
     ):
         assert line in text.splitlines(), line
     assert "hardshell_watch_ai" not in format_watch_metrics({"cases": cases}, now=0)
+
+
+@pytest.mark.asyncio
+async def test_watch_metrics_expose_partial_readiness_skips_and_none_ready_deferrals(tmp_path):
+    cases, fakes = [nginx_case(1), nginx_case(2)], Fakes()
+    async with client_for(fakes) as client:
+        jev_only = await triage_batch(
+            cases, readiness=LLM_DOWN, budget=ledger(tmp_path), jev_key="k", client=client, **llm()
+        )
+        llm_only = await triage_batch(
+            [nginx_case(3)],
+            readiness=JEV_DOWN,
+            budget=ledger(tmp_path / "b"),
+            jev_key="k",
+            client=client,
+            **llm(),
+        )
+        nothing = await triage_batch(
+            [nginx_case(4)],
+            readiness={"jev": {"status": "unavailable"}, "llm": {"status": "unavailable"}},
+            budget=ledger(tmp_path / "c"),
+            jev_key="k",
+            client=client,
+            **llm(),
+        )
+    lines = format_watch_metrics({"cases": cases, "ai_triage": jev_only}, now=0).splitlines()
+    assert 'hardshell_watch_ai_run_skips{provider="llm",reason="llm_unavailable"} 2' in lines
+    assert "hardshell_watch_ai_deferred_cases 0" in lines
+    lines = format_watch_metrics({"cases": cases, "ai_triage": llm_only}, now=0).splitlines()
+    assert 'hardshell_watch_ai_run_skips{provider="jev",reason="jev_unavailable"} 1' in lines
+    assert 'hardshell_watch_ai_run_events{provider="llm",event="call"} 1' in lines
+    lines = format_watch_metrics({"cases": cases, "ai_triage": nothing}, now=0).splitlines()
+    assert 'hardshell_watch_ai_run_deferrals{reason="ai_pipeline_unavailable"} 1' in lines
+    assert "hardshell_watch_ai_deferred_cases 1" in lines
