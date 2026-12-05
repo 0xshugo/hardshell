@@ -8,6 +8,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **hardshell-opsd no longer refuses `apply-monitoring` with an untrusted script chain**
+  (2026-12-05): `ProtectHome=tmpfs` made `/home` a mode-1777 tmpfs inside the sandbox, which the
+  script-chain trust check (unchanged) rejects as world-writable on every run. The unit now uses
+  `ProtectHome=read-only` with the existing `ReadWritePaths` (exposure 2.2, threshold 2.2; the
+  `TemporaryFileSystem=/home:mode=0755` alternative scores 2.3), so the check sees the host's real
+  `/home`. `install-hardshell-opsd.sh --verify` gains `sandbox_script_chain`, which runs the same
+  trust check inside the unit's sandbox (`hardshell opsd check-script-chain` under `systemd-run`)
+  and fails on `ProtectHome=tmpfs` with paths under `/home`. After reinstalling, remove the host
+  drop-in `60-home-mode.conf` (docs/ops/ops-request-queue.md 7.1).
 - **AI readiness is per provider; exit 3 no longer fails the watch unit** (2026-12-05):
   with Jev unavailable (`typesafe_login_missing`) and the local LLM ready, the all-providers
   gate deferred every case (`ai_pipeline_unavailable`) and the LLM never ran, defeating the

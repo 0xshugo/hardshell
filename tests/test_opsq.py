@@ -1208,7 +1208,23 @@ class FakeSystemd:
         self.analyze = ANALYZE
         self.log = log
         self.lsattr = "-----a-------e------- {}\n"
-        self.service = {"User": "root", "Type": "oneshot", "LoadState": "loaded"}
+        self.service = {
+            "User": "root",
+            "Type": "oneshot",
+            "LoadState": "loaded",
+            # The unit's sandbox as `systemctl show` reports it (the repo unit).
+            "ProtectSystem": "strict",
+            "ProtectHome": "read-only",
+            "PrivateTmp": "yes",
+            "TemporaryFileSystem": "",
+            "BindPaths": "",
+            "BindReadOnlyPaths": "",
+            "ReadWritePaths": "/var/spool/hardshell-ops -/home/shugo/hardshell",
+            "ReadOnlyPaths": "",
+            "InaccessiblePaths": "",
+        }
+        self.probe: tuple[int, str] = (0, '{"script": "s", "trusted": true, "message": null}\n')
+        self.probe_calls: list[list[str]] = []
         self.units = {
             n: {"LoadState": "loaded", "ActiveState": state[0], "UnitFileState": state[1]}
             for n in ("hardshell-opsd.path", "hardshell-opsd.timer")
@@ -1219,12 +1235,13 @@ class FakeSystemd:
         argv = list(argv)
         if argv[:2] == ["systemd-analyze", "security"]:
             return 0, self.analyze
+        if argv[0] == "systemd-run":
+            self.probe_calls.append(argv)
+            return self.probe
         if argv[0] == "lsattr":
             return 0, self.lsattr.format(argv[-1])
         if argv[:4] == ["systemctl", "show", "--value", "-p"]:
             prop, unit = argv[4], argv[5]
-            if prop == "InaccessiblePaths":
-                return 0, "\n"
             if unit == "hardshell-opsd.service":
                 return 0, self.service[prop] + "\n"
             if prop in self.path_props and unit == "hardshell-opsd.path":
@@ -1281,6 +1298,7 @@ def test_receipt_passes_on_an_inert_install(ops):
         "requester_group": "pass",
         "audit_log": "pass",
         "executables": "pass",
+        "sandbox_script_chain": "pass",
     }, receipt["checks"]
 
 
@@ -1338,6 +1356,140 @@ def test_receipt_flags_stop_paths_and_untrusted_executables(ops):
     # A writable parent of apply-monitoring.sh is as bad as a writable script.
     (ops.root / "bin").chmod(0o775)
     assert _statuses(_receipt(ops))["executables"] == "fail"
+
+
+def _sandbox_check(receipt: dict) -> dict:
+    return next(c for c in receipt["checks"] if c["name"] == "sandbox_script_chain")
+
+
+def test_receipt_runs_the_trust_check_inside_the_units_sandbox(ops):
+    systemd = FakeSystemd(str(ops.config.dir("requests")), ops.config.log_path)
+    check = _sandbox_check(_receipt(ops, systemd=systemd))
+    assert check["status"] == "pass"
+    (argv,) = systemd.probe_calls
+    assert argv[:5] == ["systemd-run", "--quiet", "--wait", "--pipe", "--collect"]
+    props = [argv[i + 1] for i, a in enumerate(argv) if a == "-p"]
+    assert "ProtectHome=read-only" in props and "ProtectSystem=strict" in props
+    assert any(p.startswith("ReadWritePaths=") and "/home/shugo/hardshell" in p for p in props)
+    assert not any(p.startswith(("TemporaryFileSystem=", "BindPaths=")) for p in props)  # empty
+    assert argv[-4:-1] == ["opsd", "check-script-chain", "--config"]
+
+
+def test_receipt_fails_when_the_sandbox_shows_an_untrusted_parent(ops):
+    refused = (
+        '{"script": "/home/shugo/hardshell/operations/monitoring/apply-monitoring.sh", '
+        '"trusted": false, "message": "/home is group- or world-writable (1777)", '
+        '"untrusted": {"path": "/home", "owner_uid": 0, "mode": 1023, "why": "world_writable"}}\n'
+    )
+    systemd = FakeSystemd(str(ops.config.dir("requests")), ops.config.log_path)
+    systemd.service["ProtectHome"] = "tmpfs"
+    systemd.probe = (1, refused)
+    receipt = _receipt(ops, systemd=systemd)
+    check = _sandbox_check(receipt)
+    assert check["status"] == "fail" and receipt["result"] == "fail"
+    assert "inside the sandbox: /home is group- or world-writable" in check["detail"]
+    assert check["observed"]["probe"]["untrusted"]["why"] == "world_writable"
+
+
+def test_receipt_warns_on_protecthome_tmpfs_even_when_the_probe_cannot_run(ops):
+    cfg_home = {
+        "monitoring_script": "/home/shugo/hardshell/operations/monitoring/apply-monitoring.sh"
+    }
+    systemd = FakeSystemd(str(ops.config.dir("requests")), ops.config.log_path)
+    systemd.service["ProtectHome"] = "tmpfs"
+    systemd.probe = (127, "systemd-run: not found")
+    check = hardening.check_sandbox_script_chain(
+        ops.config.model_copy(update=cfg_home),
+        ops.root / "etc" / "opsd.json",
+        "hardshell-opsd.service",
+        systemd,
+    )
+    assert check.ok is False and "ProtectHome=tmpfs" in check.detail
+    assert "ProtectHome=read-only" in check.detail
+    # A clean unit with no probe is reported as static-only, not silently as a full pass.
+    systemd.service["ProtectHome"] = "read-only"
+    ok = hardening.check_sandbox_script_chain(
+        ops.config.model_copy(update=cfg_home),
+        ops.root / "etc" / "opsd.json",
+        "hardshell-opsd.service",
+        systemd,
+    )
+    assert ok.ok is True and "static check only" in ok.detail
+    assert ok.observed["probe"] == "unavailable"
+
+
+def test_home_sandbox_problems_names_the_unsafe_home_mounts():
+    script = "/home/shugo/hardshell/operations/monitoring/apply-monitoring.sh"
+    problems = hardening.home_sandbox_problems
+    assert problems({"ProtectHome": "read-only"}, script) == []
+    assert problems({"ProtectHome": "no", "TemporaryFileSystem": "/home:mode=0755"}, script) == []
+    assert problems({"ProtectHome": "tmpfs"}, "/opt/x/apply-monitoring.sh") == []
+    assert "ProtectHome=tmpfs" in problems({"ProtectHome": "tmpfs"}, script)[0]
+    assert "no mode" in problems({"TemporaryFileSystem": "/home"}, script)[0]
+    assert "mode 1777" in problems({"TemporaryFileSystem": "/home:mode=1777"}, script)[0]
+    assert "mode 0775" in problems({"TemporaryFileSystem": "/home:rw,mode=0775"}, script)[0]
+    assert problems({"TemporaryFileSystem": "/var/tmp:mode=1777"}, script) == []
+
+
+def test_script_chain_report_uses_the_runners_own_check(ops):
+    path = ops.root / "etc" / "opsd.json"
+    path.write_text(ops.config.model_dump_json())
+    path.chmod(0o644)
+    good = hardening.script_chain_report(path, trusted_uids=(UID,), ceiling=ops.root)
+    assert good["trusted"] is True and good["untrusted"] is None
+    ops.root.chmod(0o1777)
+    try:
+        bad = hardening.script_chain_report(path, trusted_uids=(UID,), ceiling=ops.root)
+    finally:
+        ops.root.chmod(0o755)
+    assert bad["trusted"] is False
+    assert bad["untrusted"]["why"] == "world_writable"
+    assert bad["untrusted"]["path"] == str(ops.root)
+
+
+def test_check_script_chain_command_refuses_an_untrusted_config(ops):
+    path = ops.root / "etc" / "opsd.json"
+    path.write_text(ops.config.model_dump_json())
+    path.chmod(0o644)
+    result = CliRunner().invoke(app, ["opsd", "check-script-chain", "--config", str(path)])
+    assert result.exit_code == 78  # owned by this non-root uid, so not a trusted config
+
+
+def test_a_sticky_world_writable_parent_is_still_untrusted(tmp_path):
+    """Regression for the ProtectHome=tmpfs sandbox: /home was a 1777 tmpfs there.
+
+    The trust check must NOT be relaxed to accept it. Sticky stops other users deleting
+    entries, but anyone can still create entries in it, so it is never a trusted parent.
+    """
+    base = tmp_path.resolve()
+    script = _script_in(base)
+    base.chmod(0o1777)
+    try:
+        fault = runner.untrusted_component(str(script), {UID}, ceiling=base)
+        message = runner.unsafe_script_chain(str(script), {UID}, ceiling=base)
+    finally:
+        base.chmod(0o755)
+    assert fault is not None
+    assert fault[1] == {
+        "path": str(base),
+        "owner_uid": UID,
+        "mode": 0o1777,
+        "why": "world_writable",
+    }
+    assert message is not None and "group- or world-writable" in message
+    # The same directory without the world-writable bit is trusted again.
+    assert runner.untrusted_component(str(script), {UID}, ceiling=base) is None
+
+
+def test_the_service_unit_keeps_home_the_real_read_only_directory():
+    text = SERVICE.read_text()
+    lines = [ln.strip() for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+    assert "ProtectHome=read-only" in lines
+    # tmpfs (mode 1777) is what made the trust check refuse /home on every run.
+    assert not any(ln.startswith("ProtectHome=") and ln != "ProtectHome=read-only" for ln in lines)
+    assert not any(ln.startswith(("TemporaryFileSystem=", "BindPaths=")) for ln in lines)
+    writable = " ".join(ln for ln in lines if ln.startswith("ReadWritePaths="))
+    assert "-/home/shugo/hardshell" in writable and "-/home/shugo/services" in writable
 
 
 def test_the_service_unit_is_a_bounded_root_oneshot():
@@ -1770,6 +1922,7 @@ def test_installer_checks_the_venv_and_prints_the_extra_rollback_steps():
     assert "systemctl reset-failed 'hardshell-opsd.*'" in rollback
     verify = _install("--verify")
     assert "parents are root-owned" in verify.stdout and "up to /" in verify.stdout
+    assert "INSIDE the unit's sandbox" in verify.stdout and "ProtectHome=tmpfs" in verify.stdout
 
 
 # ------------------------------------------- sandboxed requester (--requester-unit)

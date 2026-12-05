@@ -41,7 +41,9 @@
 # "OK", oneshot unit, the verb table self-check, trigger units (inert, or live with
 # --enable-queue), spool owners and modes, the requester group holding only allow-listed
 # accounts (never root or shugo), both STOP paths configured and visible, the audit log
-# append-only, and the three programs a verb can reach root-controlled.
+# append-only, the three programs a verb can reach root-controlled, and the script-chain
+# trust check run inside the unit's own sandbox (a transient systemd-run process with the
+# unit's mount properties; it catches ProtectHome=tmpfs turning /home into a 1777 tmpfs).
 #
 # What it never does: write a request, run a verb, add a login user (shugo) to any
 # group, touch sshd, the firewall, sudoers or packages, or enable anything without
@@ -218,6 +220,7 @@ if [[ "$VERIFY" -eq 1 ]]; then
   step "verify: $VENV and its parents are root-owned and not group/other-writable (checked first)"
   step "verify: wrapper, systemctl, apply-monitoring.sh are root-controlled, and so is every parent"
   step "verify: directory of apply-monitoring.sh up to / owned by root or shugo, not group/other-writable"
+  step "verify: the same script-chain trust check INSIDE the unit's sandbox (systemd-run with its ProtectHome/TemporaryFileSystem/Bind/ReadWrite properties); ProtectHome=tmpfs with paths under /home fails (/home is a 1777 tmpfs there)"
   step "verify: write receipt $RECEIPT"
   if [[ "$DRY_RUN" -eq 0 && ! -x "$VENV/bin/hardshell" ]]; then
     echo "missing $VENV/bin/hardshell; install the executor first" >&2

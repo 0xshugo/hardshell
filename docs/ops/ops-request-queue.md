@@ -205,10 +205,11 @@ config（無ければ example）→ 監査ログ（`chattr +a`）→ ユニッ�
 sshd・firewall・sudoers・パッケージへの変更、`--enable-queue` なしの enable。
 
 `--verify` のレシート（`/var/lib/hardshell-opsd/hardening-receipt.json`、失敗時 exit 6）:
-`systemd-analyze security` ≤ 2.0 かつ OK ／ oneshot・root ／ verb テーブル自己検査 ／ トリガーユニット（既定は inert、
+`systemd-analyze security` ≤ 閾値（既定 2.0、本番は `--threshold 2.2`、7.1）かつ OK ／ oneshot・root ／ verb テーブル自己検査 ／ トリガーユニット（既定は inert、
 `--enable-queue` なら enabled・active・requests を監視）／ spool の owner・group・mode（requests 1730、results 2750、private 0700）／
 `hardshell-ops-req` が許可アカウントのみ（root・ログインユーザー不可）／ STOP パス ／ 監査ログ append-only ／
-wrapper・systemctl・`apply-monitoring.sh` が root 管理（スクリプトは `/` までの親ディレクトリも検査、4.2）。
+wrapper・systemctl・`apply-monitoring.sh` が root 管理（スクリプトは `/` までの親ディレクトリも検査、4.2）／
+同じ信頼チェックを**ユニットのサンドボックス内**で実行（`sandbox_script_chain`、7.1）。
 インストーラは preflight と `--verify` で **venv（`/opt/hardshell-executor/venv` とその親・中身）が root 所有かつ group/other 書込不可**であることも確認する（root が実行するため。満たさなければ中止）。
 `--enable-queue` の「既に有効」判定は `.path` と `.timer` の両方。
 
@@ -245,12 +246,42 @@ sudo systemctl restart orca-server.service
 `hardshell-opsd.service` は **root の oneshot** だが（wrapper が unit 再起動・コンテナ再作成をするため）、できることを絞っている:
 `CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETUID CAP_SETGID`、`NoNewPrivileges`、
 `ProtectSystem=strict`（書込は spool/state/log と HardShell ツリー・compose サービス・collector の配置先のみ）、
-`ProtectHome=tmpfs` ＋ `BindPaths`、`PrivateDevices`、`MemoryDenyWriteExecute`、`SystemCallFilter=@system-service`（`@resources @mount @debug @module @clock` 等を除外）、
+`ProtectHome=read-only` ＋ `ReadWritePaths=-/home/shugo/hardshell -/home/shugo/services`、`PrivateDevices`、`MemoryDenyWriteExecute`、`SystemCallFilter=@system-service`（`@resources @mount @debug @module @clock` 等を除外）、
 ネットワークは `AF_UNIX AF_INET` ＋ `IPAddressDeny=any`/`IPAddressAllow=127.0.0.1`、`CPUQuota=50%`、`MemoryMax=512M`。
-`systemd-analyze security --offline` の露出スコアは **2.0 OK**（基準 ≤ 2.0）。
+`systemd-analyze security --offline`（systemd 255）の露出スコアは **2.2 OK**。本番の基準は 2.2 なので、`--verify` は `--threshold 2.2` で実行する
+（インストーラの既定 2.0 は `CAP_KILL` 追加前の値で、現在のユニットは 2.1 → 本修正後 2.2）。
 
 `CAP_KILL` を追加した（タイムアウト時の `killpg` が uid を切り替えた子に対して EPERM にならないように。root は有効な ambient を必要としないので `AmbientCapabilities=` は空のまま）。
-追加後のスコアは未測定: 適用時に `--verify` で再確認する。サービスは `StartLimitIntervalSec=0`、path は `TriggerLimit` 60 秒 6 回（4.4）。
+サービスは `StartLimitIntervalSec=0`、path は `TriggerLimit` 60 秒 6 回（4.4）。
+
+### 7.1 `/home` の見え方と信頼チェック（`ProtectHome` の選択）
+
+`apply-monitoring` は実行前に、スクリプトから `/` までの全親ディレクトリが root か `shugo` 所有で group/other 書込不可であることを検査する（4.2）。
+この検査はサンドボックス内の `/home` に対して行われる。以前のユニットは `ProtectHome=tmpfs` ＋ `BindPaths` で、サンドボックス内の `/home` が **mode 1777 の tmpfs** になり、
+ホストの実際の `/home` は問題なくても `script_path_untrusted`（`why: world_writable`、`path: /home`）で毎回拒否された（2026-12-05 本番）。
+
+- **対応**: `ProtectHome=read-only`。`/home` はホストの実ディレクトリの read-only 表示（実際の所有者・mode のまま）で、書込は `ReadWritePaths` の 2 つのツリーのみ。`BindPaths` は不要になったので削除した。
+- **信頼チェック自体は緩めていない**: sticky でも world-writable な親は拒否する（`test_a_sticky_world_writable_parent_is_still_untrusted`）。ホストの `/home` のモードも、auto-sync の umask も変えていない。
+- **代案（採用せず）**: `ProtectHome=no` ＋ `TemporaryFileSystem=/home:mode=0755` ＋ `BindPaths`。信頼チェックは通るがスコアは **2.3** で、基準 2.2 を超える（`ProtectHome=no` は 0.2、`read-only`/`tmpfs` は 0.1 の減点で、`TemporaryFileSystem` は加点されない）。
+- 露出スコア（同一ユニットで home 関連の行だけ変更、`systemd-analyze security --offline`）: 旧 `tmpfs` 2.1 ／ **`read-only` 2.2（採用）** ／ 代案 2.3。
+- 副作用: root の本ユニットから他ユーザーの `/home/*` が **読める**（書けない）ようになる。実行できるのは固定の Tier-1 verb のみで、capability は上記の範囲に限られる。
+
+**ホストの drop-in との関係**: ホストに同等の drop-in `/etc/systemd/system/hardshell-opsd.service.d/60-home-mode.conf`
+（`ProtectHome=no` ＋ `TemporaryFileSystem=/home:mode=0755`）が入っていることがある（あらもとが用意）。
+このユニットで再インストールすると drop-in は冗長になるが無害（drop-in が優先されるので動作は同じ）。ただしスコアは drop-in がある間 **2.3** のままなので、
+**再インストール後は drop-in `60-home-mode.conf` を削除して 2.2 に戻す**:
+
+```sh
+sudo rm -f /etc/systemd/system/hardshell-opsd.service.d/60-home-mode.conf
+sudo rmdir --ignore-fail-on-non-empty /etc/systemd/system/hardshell-opsd.service.d
+sudo systemctl daemon-reload
+sudo operations/install-hardshell-opsd.sh --verify --threshold 2.2
+```
+
+`--verify` のレシートには `sandbox_script_chain` が加わる: ユニットの実効プロパティ（drop-in 込み。`systemctl show`）を読み、`ProtectHome=tmpfs` や
+group/other 書込可の `TemporaryFileSystem=` が `/home` 配下のスクリプトを覆っていれば失敗にし、さらに同じプロパティで
+`systemd-run --wait --pipe`（一時的な root の短命プロセス。何も書かない）から `hardshell opsd check-script-chain` を実行して、**サンドボックス内で**ランナーと同じ信頼チェックを行う。
+`systemd-run` 自体が動かない場合は静的チェックのみになり、detail に `static check only` と出る。
 
 ### 有効化前チェックリスト（Shugo の判断事項。この PR では **変更していない**）
 
@@ -261,7 +292,7 @@ sudo systemctl restart orca-server.service
 - [ ] **`sudo -u shugo` と `NoNewPrivileges=yes`**: wrapper が `sudo -u shugo` で git/compose を実行する場合、`NoNewPrivileges` 下では setuid/sudoers の昇格が効かず失敗する。
       wrapper の実装（`sudo`/`setpriv`/`su` のどれか）を確認し、必要なら `NoNewPrivileges` を外す（Tier 2）か wrapper を直接 uid 切替に変える。
 - [ ] 初回は `ref` 付きの無害な verb（例 `timer-start hardshell-watch.timer`）で通し、`output_tail` と監査ログで sandbox の影響が無いことを確認する。
-- [ ] `--verify --enable-queue` のレシートが全て pass（CAP_KILL 追加後の露出スコア ≤ 2.0 を含む）。
+- [ ] `--verify --enable-queue --threshold 2.2` のレシートが全て pass（CAP_KILL 追加後の露出スコア ≤ 2.2 と、サンドボックス内の `sandbox_script_chain` を含む）。
 
 **未検証事項（ホスト未適用）**: この環境では wrapper を実行できないため、sandbox が wrapper の実際の動作
 （git as shugo、docker.sock、`/etc/systemd/system` への書込など）を妨げないかは、有効化後の最初の実行で確認が必要。

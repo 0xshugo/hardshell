@@ -1045,6 +1045,29 @@ def opsd_audit_verify_command(
     typer.echo(f"audit chain valid: {count} records")
 
 
+@opsd_app.command(name="check-script-chain")
+def opsd_check_script_chain_command(
+    config: Annotated[
+        Path, typer.Option("--config", "-c", help="Root-owned opsd config JSON")
+    ] = _OPSD_CONFIG,
+) -> None:
+    """Run the runner's trust check on apply-monitoring.sh in the current mount namespace.
+
+    Read-only. ``--verify`` runs it under ``systemd-run`` with the unit's sandbox
+    properties. Exit 0 trusted, 1 untrusted, 78 on a bad config.
+    """
+    from hardshell.opsq.hardening import script_chain_report
+    from hardshell.opsq.runner import OpsdRefused
+
+    try:
+        report = script_chain_report(config)
+    except OpsdRefused as exc:
+        typer.echo(f"opsd config unusable: {exc}", err=True)
+        raise typer.Exit(78) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False))
+    raise typer.Exit(0 if report["trusted"] else 1)
+
+
 @opsd_app.command(name="hardening-receipt")
 def opsd_hardening_receipt_command(
     config: Annotated[
