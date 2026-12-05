@@ -788,6 +788,65 @@ def test_apply_script_defaults_to_dry_run_and_avoids_secrets() -> None:
         assert secret not in code
 
 
+def _apply_function(name: str) -> str:
+    """Return the source of a top-level function in apply-monitoring.sh (one-line or block)."""
+    text = APPLY.read_text()
+    match = re.search(rf"^{name}\(\) \{{ .*\}}$", text, re.M) or re.search(
+        rf"^{name}\(\) \{{\n.*?^\}}$", text, re.M | re.S
+    )
+    assert match, name
+    return match.group(0)
+
+
+def test_validate_alert_file_does_not_bind_mount_the_candidate() -> None:
+    # The candidate sits in opsd's PrivateTmp; a -v mount is invisible to the host daemon.
+    body = _apply_function("validate_alert_file")
+    assert "-v" not in body.split()
+    assert "promtool_run" not in body
+
+
+@pytest.mark.parametrize("fake_rc", [0, 1])
+def test_validate_alert_file_streams_candidate_on_stdin(tmp_path: Path, fake_rc: int) -> None:
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    argv_log, stdin_log = tmp_path / "argv", tmp_path / "stdin"
+    fake = bindir / "docker"
+    fake.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$@" > "{argv_log}"\n'
+        f'cat > "{stdin_log}"\n'
+        f"exit {fake_rc}\n"
+    )
+    fake.chmod(0o755)
+    candidate = tmp_path / "prometheus-alerts.yml"
+    candidate.write_text("groups:\n  - name: hardshell_alerts\n    rules: []\n")
+    script = "\n".join(
+        [
+            "set -euo pipefail",
+            _apply_function("say"),
+            _apply_function("die"),
+            _apply_function("validate_alert_file"),
+            'validate_alert_file prom/prometheus:test "$1"',
+        ]
+    )
+    proc = subprocess.run(
+        ["bash", "-c", script, "bash", str(candidate)],
+        env={**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+    )
+    argv = argv_log.read_text().splitlines()
+    assert "-v" not in argv
+    assert "-i" in argv
+    assert not any(str(candidate) in a for a in argv)
+    assert stdin_log.read_text() == candidate.read_text()
+    if fake_rc == 0:
+        assert proc.returncode == 0, proc.stderr
+    else:
+        assert proc.returncode == 1
+        assert "promtool check rules failed" in proc.stderr
+
+
 # --- merge helper -------------------------------------------------------------------------
 
 AOI_FIXTURE = """\
