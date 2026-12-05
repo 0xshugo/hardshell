@@ -17,6 +17,21 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   trust check inside the unit's sandbox (`hardshell opsd check-script-chain` under `systemd-run`)
   and fails on `ProtectHome=tmpfs` with paths under `/home`. After reinstalling, remove the host
   drop-in `60-home-mode.conf` (docs/ops/ops-request-queue.md 7.1).
+- **Local LLM fallback can finish a case; AI failures carry a reason** (2026-12-05): the LLM
+  request timeout was 55 s while qwen3:1.7b on 1 CPU takes up to ~60 s per call, so with Jev
+  down the only LLM call of a run always ended `failed` and the rest hit the 30 s run clock.
+  Limits are now per provider and set in `ai-policy.json` (`timeout_seconds`,
+  `run_budget_seconds`, `max_calls_per_run`): Jev 10 s per call within 30 s, LLM 90 s and one
+  uncached call per run. A call starts only if its full timeout fits in the provider's
+  remaining budget (the timeout is also the hard deadline); cases past the allowance are
+  deferred (`run_time_budget` / `run_call_limit`) without using the daily cap, and cache
+  replays stay free. A failed call keeps `ai_review.<provider> == "failed"` and adds
+  `failure_reasons` (`timeout`, `http_error`, `parse_error`) plus
+  `hardshell_watch_ai_run_failures{provider,reason}`. `hardshell-watch.service`
+  `TimeoutStartSec` 240 -> 300 (needs `systemctl daemon-reload` after install). Until that
+  unit is installed, `watch_deadline_seconds` (ai-policy, default 210, from process start)
+  keeps the AI phase safe on its own: a Jev/LLM call starts only if elapsed + its full timeout
+  + 15 s fits, otherwise the case is deferred as `watch_deadline`.
 - **AI readiness is per provider; exit 3 no longer fails the watch unit** (2026-12-05):
   with Jev unavailable (`typesafe_login_missing`) and the local LLM ready, the all-providers
   gate deferred every case (`ai_pipeline_unavailable`) and the LLM never ran, defeating the

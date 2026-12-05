@@ -162,6 +162,16 @@ class BudgetLedger:
             )
             return {"id": cursor.lastrowid, "input_reserved": inputs, "output_reserved": outputs}
 
+    def release(self, ticket):
+        """Drop a reservation whose request was never sent (not a failed attempt)."""
+        try:
+            with self.connect() as db:
+                db.execute(
+                    "DELETE FROM requests WHERE id=? AND status=?", (ticket["id"], "reserved")
+                )
+        except sqlite3.Error:
+            raise BudgetDeniedError("budget_store_unavailable") from None
+
     def finish(self, ticket, body=None):
         try:
             with self.connect() as db:

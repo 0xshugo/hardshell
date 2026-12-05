@@ -100,8 +100,116 @@ def new_stats():
         "llm_cache_hits": 0,
         "llm_failed": 0,
         "llm_skips": {},
+        "jev_fail_reasons": {},
+        "llm_fail_reasons": {},
         "deferrals": {},
     }
+
+
+# Per-provider limits for one watch run; ``ai-policy.json`` may override them under
+# ``providers.<name>`` (``timeout_seconds``, ``run_budget_seconds``, ``max_calls_per_run``).
+# Jev answers in about a second, so its budget allows a few calls. The local LLM
+# (qwen3:1.7b on 1 CPU) needs up to ~60 s per call: its timeout has to clear that with room to
+# spare, and it gets one call per run so the whole AI phase stays far below TimeoutStartSec.
+DEFAULT_LIMITS = {
+    "jev": {"timeout_seconds": 10.0, "run_budget_seconds": 30.0, "max_calls_per_run": None},
+    "llm": {"timeout_seconds": 90.0, "run_budget_seconds": None, "max_calls_per_run": 1},
+}
+MAX_TIMEOUT_SECONDS = 180.0
+MAX_RUN_BUDGET_SECONDS = 600.0
+MAX_CALLS_PER_RUN = 10
+# The watch unit is killed at TimeoutStartSec (240 s on hosts that have not installed the
+# newer unit) and nothing is shared. ``watch_deadline_seconds`` (top level of ai-policy.json)
+# is measured from process start; a call starts only if elapsed + its full timeout + margin
+# fits, whatever the per-provider budgets say.
+DEFAULT_WATCH_DEADLINE_SECONDS = 210.0
+WATCH_DEADLINE_MARGIN_SECONDS = 15.0
+
+
+def _number(value, low, high, default):
+    ok = type(value) in (int, float) and math.isfinite(value) and low <= value <= high
+    return float(value) if ok else default
+
+
+def watch_deadline(policy):
+    """Validated ``watch_deadline_seconds``; bad values fall back to the default."""
+    value = (policy or {}).get("watch_deadline_seconds")
+    return _number(value, 30, 3600, DEFAULT_WATCH_DEADLINE_SECONDS)
+
+
+def provider_limits(policy, provider):
+    """Validated ``timeout_seconds``, ``run_budget_seconds`` and ``max_calls_per_run``.
+
+    A malformed or out-of-range value falls back to the default instead of disabling the
+    provider. The run budget is never smaller than one call's timeout (that would make every
+    call "not fit"); unset, it is ``timeout x max_calls_per_run`` for a capped provider.
+    """
+    default = DEFAULT_LIMITS[provider]
+    config = ((policy or {}).get("providers") or {}).get(provider)
+    config = config if isinstance(config, dict) else {}
+    timeout = _number(
+        config.get("timeout_seconds"), 1, MAX_TIMEOUT_SECONDS, default["timeout_seconds"]
+    )
+    calls = config.get("max_calls_per_run", default["max_calls_per_run"])
+    if not (type(calls) is int and 1 <= calls <= MAX_CALLS_PER_RUN):
+        calls = default["max_calls_per_run"]
+    fallback = default["run_budget_seconds"] or timeout * (calls or 1)
+    run_budget = _number(config.get("run_budget_seconds"), 1, MAX_RUN_BUDGET_SECONDS, fallback)
+    return {
+        "timeout_seconds": timeout,
+        "run_budget_seconds": max(run_budget, timeout),
+        "max_calls_per_run": calls,
+    }
+
+
+class RunLimits:
+    """Per-run, per-provider call and time allowance, checked before a call is sent.
+
+    Time is the wall-clock spent in that provider's own calls, so a slow LLM never eats Jev's
+    allowance (or the reverse). A call may start only if its full timeout fits in what is
+    left; cached replays never reach it and cost nothing.
+    """
+
+    def __init__(self, policy=None, monotonic=time.monotonic, watch_started=None):
+        self.monotonic = monotonic
+        # Without a process start the watch clock starts here (tests, direct callers).
+        self.watch_started = monotonic() if watch_started is None else watch_started
+        self.watch_deadline = watch_deadline(policy)
+        self.limits = {p: provider_limits(policy, p) for p in TRIAGE_PROVIDERS}
+        self.spent = dict.fromkeys(TRIAGE_PROVIDERS, 0.0)
+        self.calls = dict.fromkeys(TRIAGE_PROVIDERS, 0)
+
+    def timeout(self, provider):
+        return self.limits[provider]["timeout_seconds"]
+
+    def gate(self, provider):
+        """Denial code, or None when one more call of ``provider`` may start."""
+        limit = self.limits[provider]
+        elapsed = self.monotonic() - self.watch_started
+        if elapsed + limit["timeout_seconds"] + WATCH_DEADLINE_MARGIN_SECONDS > self.watch_deadline:
+            return "watch_deadline"
+        if limit["max_calls_per_run"] and self.calls[provider] >= limit["max_calls_per_run"]:
+            return "run_call_limit"
+        if limit["run_budget_seconds"] - self.spent[provider] < limit["timeout_seconds"]:
+            return "run_time_budget"
+        return None
+
+
+def failure_reason(exc):
+    """Bounded label for a failed provider call: timeout, http_error or parse_error."""
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "timeout"
+    if isinstance(exc, httpx.HTTPError):
+        return "http_error"
+    return "parse_error"
+
+
+def _record_failure(decision, stats, provider, exc):
+    """Keep ``ai_review[provider] == "failed"`` and say why in ``failure_reasons``."""
+    reason = failure_reason(exc)
+    decision.setdefault("failure_reasons", {})[provider] = reason
+    _bump(stats, provider + "_failed")
+    _count(stats, provider + "_fail_reasons", reason)
 
 
 def _count(stats, group, reason):
@@ -128,7 +236,14 @@ async def post_json(client, url, *, deadline=25, **kwargs):
     return json.loads(body)
 
 
-async def metered_json(client, url, *, budget, provider, stats=None, **kwargs):
+async def metered_json(client, url, *, budget, provider, stats=None, run=None, **kwargs):
+    """Admit through the ledger, then POST with the provider's full timeout as a hard deadline.
+
+    With ``run`` the call is also gated on the per-run allowance. That check comes after the
+    ledger lookup so cached replays stay free, and a denied call releases its reservation:
+    nothing was sent, so it must not count against the daily cap or poison the cache key.
+    """
+    timeout = (run or RunLimits(budget.policy if budget else None)).timeout(provider)
     if budget is None:
         raise BudgetDeniedError("budget_not_configured")
     try:
@@ -151,12 +266,22 @@ async def metered_json(client, url, *, budget, provider, stats=None, **kwargs):
     if "cached" in ticket:
         _bump(stats, provider + "_cache_hits")
         return ticket["cached"]
+    if run is not None:
+        denied = run.gate(provider)
+        if denied:
+            budget.release(ticket)
+            raise BudgetDeniedError(denied)
+        run.calls[provider] += 1
     _bump(stats, "jev_calls" if provider == "jev" else "llm_runs")
+    started = run.monotonic() if run is not None else 0.0
     try:
-        body = await post_json(client, url, deadline=60 if provider == "llm" else 25, **kwargs)
+        body = await post_json(client, url, deadline=timeout, timeout=timeout, **kwargs)
     except Exception:
         budget.finish(ticket)
         raise
+    finally:
+        if run is not None:
+            run.spent[provider] += run.monotonic() - started
     budget.finish(ticket, body)
     return body
 
@@ -172,6 +297,7 @@ async def review(
     budget=None,
     stats=None,
     unavailable=(),
+    run=None,
 ):
     """Judge one case. ``unavailable`` lists providers whose readiness check failed.
 
@@ -190,6 +316,7 @@ async def review(
                 budget=budget,
                 stats=stats,
                 unavailable=unavailable,
+                run=run,
             )
     state = model_state(case)
     decision = {
@@ -211,6 +338,7 @@ async def review(
                 budget=budget,
                 provider="jev",
                 stats=stats,
+                run=run,
                 headers={"Authorization": "Bearer " + jev_key},
                 json={
                     "model": jev_model,
@@ -228,7 +356,6 @@ async def review(
                         }
                     },
                 },
-                timeout=10,
             )
             answer = body["answers"]["relevance"]
             choice, confidence = answer["choice"], answer["confidence"]
@@ -256,9 +383,9 @@ async def review(
         except BudgetDeniedError as exc:
             decision["jev"] = {"status": "deferred", "reason": exc.code}
             _count(stats, "deferrals", "jev:" + exc.code)
-        except (httpx.HTTPError, TimeoutError, KeyError, TypeError, ValueError):
+        except (httpx.HTTPError, TimeoutError, KeyError, TypeError, ValueError) as exc:
             decision["jev"] = "failed"
-            _bump(stats, "jev_failed")
+            _record_failure(decision, stats, "jev", exc)
     else:
         _count(stats, "jev_skips", "not_configured")
     # Jev is the cheap relevance filter: the slow local LLM runs only when Jev says
@@ -312,6 +439,7 @@ async def review(
                 budget=budget,
                 provider="llm",
                 stats=stats,
+                run=run,
                 json={
                     "model": llm_model,
                     "max_tokens": 256,
@@ -337,7 +465,6 @@ async def review(
                         },
                     ],
                 },
-                timeout=55,
             )
             content = body["choices"][0]["message"]["content"]
             if len(content) > 8000:
@@ -363,9 +490,16 @@ async def review(
         except BudgetDeniedError as exc:
             decision["llm"] = {"status": "deferred", "reason": exc.code}
             _count(stats, "deferrals", "llm:" + exc.code)
-        except (httpx.HTTPError, TimeoutError, KeyError, IndexError, TypeError, ValueError):
+        except (
+            httpx.HTTPError,
+            TimeoutError,
+            KeyError,
+            IndexError,
+            TypeError,
+            ValueError,
+        ) as exc:
             decision["llm"] = "failed"
-            _bump(stats, "llm_failed")
+            _record_failure(decision, stats, "llm", exc)
     if (
         isinstance(decision["jev"], dict)
         and "choice" in decision["jev"]
@@ -401,8 +535,8 @@ async def triage_batch(
     llm_url=None,
     llm_model=None,
     client=None,
-    time_budget=10.0,
     monotonic=time.monotonic,
+    watch_started=None,
 ):
     """Attach advice-only ``ai_review`` to cases, highest priority first.
 
@@ -416,10 +550,17 @@ async def triage_batch(
     Readiness is per provider: with one provider unavailable the other still runs (the
     unavailable one is recorded as ``skipped``); ``ai_pipeline_unavailable`` is only for a
     run where no provider is ready. The LLM-only path is bounded by the LLM's own ledger
-    caps and by ``time_budget``, in the same priority order.
+    caps and by its per-run allowance (``RunLimits``), in the same priority order.
+
+    The allowance is per provider: a call starts only if its full timeout fits in that
+    provider's remaining run budget, and the local LLM gets ``max_calls_per_run`` (default 1)
+    uncached calls per run. A call also needs its full timeout plus a margin to fit before
+    ``watch_deadline_seconds`` (from process start, ``watch_started``). Cases it cannot reach
+    are deferred (``run_time_budget`` / ``run_call_limit`` / ``watch_deadline``) and picked up
+    by later runs, highest priority first.
     """
     stats, deferred = new_stats(), []
-    started = monotonic()
+    run = RunLimits(budget.policy if budget is not None else None, monotonic, watch_started)
 
     def defer(case, reason):
         case["ai_review"] = {"status": "deferred", "reason": reason, "executable": False}
@@ -446,8 +587,6 @@ async def triage_batch(
     for case in sorted(cases, key=priority_key):
         if none_ready:
             defer(case, "ai_pipeline_unavailable")
-        elif monotonic() - started > time_budget:
-            defer(case, "run_time_budget")
         elif (
             feed_gaps
             or case.get("status") not in REVIEWABLE_STATUSES
@@ -466,6 +605,7 @@ async def triage_batch(
                     client=client,
                     stats=stats,
                     unavailable=down,
+                    run=run,
                 )
             except ValueError:
                 case["ai_review"] = {

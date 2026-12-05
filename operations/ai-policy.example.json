@@ -1,8 +1,11 @@
 {
+  "watch_deadline_seconds": 210,
   "providers": {
     "jev": {
       "enabled": false,
       "model": "jev-1.13.0",
+      "timeout_seconds": 10,
+      "run_budget_seconds": 30,
       "price_valid_until": "2026-10-29T00:00:00Z",
       "daily": {
         "calls": 10,
@@ -22,6 +25,8 @@
       "enabled": false,
       "model": "SET_EXACT_LOCAL_MODEL_ID",
       "cost_mode": "local_nonbillable",
+      "timeout_seconds": 90,
+      "max_calls_per_run": 1,
       "daily": {
         "calls": 10,
         "input_tokens": 81920,
