@@ -312,6 +312,67 @@ def check_spool_layout(config: OpsdConfig, *, euid: int | None = None) -> None:
         raise OpsdRefused(f"state directory must be private (0700): {config.state_dir}")
 
 
+UNTRUSTED_WHY = ("owner", "group_writable", "world_writable", "not_found")
+# Cap on the path echoed in the result and the audit log (the field stays under 300 chars).
+_UNTRUSTED_PATH_CHARS = 299
+
+
+def _untrusted(path: Path, owner_uid: int | None, mode: int | None, why: str) -> dict[str, Any]:
+    return {
+        "path": str(path)[:_UNTRUSTED_PATH_CHARS],
+        "owner_uid": owner_uid,
+        "mode": mode,
+        "why": why,
+    }
+
+
+def untrusted_component(
+    path: str, owners: Iterable[int], *, ceiling: Path = Path("/")
+) -> tuple[str, dict[str, Any] | None] | None:
+    """The first failing link of the script chain, as ``(message, untrusted)``, else ``None``.
+
+    ``untrusted`` is ``{path, owner_uid, mode, why}`` with ``why`` one of
+    ``UNTRUSTED_WHY``: ``owner``, ``group_writable``, ``world_writable`` (``mode`` is the
+    permission bits) or ``not_found`` (the directory cannot be stat'ed; ``owner_uid``
+    and ``mode`` are ``None``). Symlink and not-a-directory failures have no ``why`` in
+    that vocabulary, so their ``untrusted`` is ``None``; the message still says why.
+    """
+    allowed = frozenset(owners)
+    try:
+        if os.path.realpath(path) != path:
+            return f"{path} is or passes through a symlink", None
+    except OSError as exc:
+        return f"{path} cannot be resolved ({type(exc).__name__})", None
+    current = Path(path).parent
+    while True:
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return (
+                f"{current} cannot be inspected (FileNotFoundError)",
+                _untrusted(current, None, None, "not_found"),
+            )
+        except OSError as exc:
+            return f"{current} cannot be inspected ({type(exc).__name__})", None
+        if not stat.S_ISDIR(info.st_mode):
+            return f"{current} is not a directory", None
+        mode = stat.S_IMODE(info.st_mode)
+        if info.st_uid not in allowed:
+            return (
+                f"{current} is owned by uid {info.st_uid}, which is not trusted",
+                _untrusted(current, info.st_uid, mode, "owner"),
+            )
+        if info.st_mode & 0o022:
+            why = "world_writable" if mode & 0o002 else "group_writable"
+            return (
+                f"{current} is group- or world-writable ({mode:04o})",
+                _untrusted(current, info.st_uid, mode, why),
+            )
+        if current == ceiling or current == current.parent:
+            return None
+        current = current.parent
+
+
 def unsafe_script_chain(
     path: str, owners: Iterable[int], *, ceiling: Path = Path("/")
 ) -> str | None:
@@ -322,27 +383,8 @@ def unsafe_script_chain(
     must not be group- or world-writable: anyone who can write a parent can swap the
     script. Symlinks anywhere on the way are refused by the realpath comparison.
     """
-    allowed = frozenset(owners)
-    try:
-        if os.path.realpath(path) != path:
-            return f"{path} is or passes through a symlink"
-    except OSError as exc:
-        return f"{path} cannot be resolved ({type(exc).__name__})"
-    current = Path(path).parent
-    while True:
-        try:
-            info = os.lstat(current)
-        except OSError as exc:
-            return f"{current} cannot be inspected ({type(exc).__name__})"
-        if not stat.S_ISDIR(info.st_mode):
-            return f"{current} is not a directory"
-        if info.st_uid not in allowed:
-            return f"{current} is owned by uid {info.st_uid}, which is not trusted"
-        if info.st_mode & 0o022:
-            return f"{current} is group- or world-writable ({stat.S_IMODE(info.st_mode):04o})"
-        if current == ceiling or current == current.parent:
-            return None
-        current = current.parent
+    fault = untrusted_component(path, owners, ceiling=ceiling)
+    return None if fault is None else fault[0]
 
 
 # ------------------------------------------------------------------ execution
@@ -857,27 +899,37 @@ class OpsDaemon:
         )
 
     # -- execution
-    def _execute(self, request: Request) -> tuple[str, str, ExecResult | None]:
+    def _execute(
+        self, request: Request
+    ) -> tuple[str, str, ExecResult | None, dict[str, Any] | None]:
+        """Outcome, reason, exec result, and the first untrusted directory (if named)."""
         spec = VERBS[request.verb]
         paths = self.config.paths
         argv = build_argv(request, paths)
         if spec.kind == "script":
             trusted = self._trusted_executable(argv[0], self.script_uids, strict=True)
-            problem = unsafe_script_chain(argv[0], self.script_uids, ceiling=self.script_ceiling)
-            if trusted and problem is not None:
+            fault = untrusted_component(argv[0], self.script_uids, ceiling=self.script_ceiling)
+            if trusted and fault is not None:
+                problem, untrusted = fault
                 log.error("refusing to run %s: %s", argv[0], problem)
-                self._record("opsd.script_untrusted", script=argv[0], problem=problem)
-                return FAILED, "script_path_untrusted", None
+                self._record(
+                    "opsd.script_untrusted",
+                    script=argv[0],
+                    problem=problem,
+                    untrusted=untrusted,
+                )
+                return FAILED, "script_path_untrusted", None, untrusted
         else:
             trusted = self._trusted_executable(argv[0], self.trusted_uids, strict=False)
         if not trusted:
-            return FAILED, "executable_untrusted", None
+            return FAILED, "executable_untrusted", None, None
         result = self.executor(argv, float(spec.timeout_seconds))
         if result.timed_out:
-            return TIMEOUT, (KILL_FAILED if result.kill_failed else "timeout"), result
+            reason = KILL_FAILED if result.kill_failed else "timeout"
+            return TIMEOUT, reason, result, None
         if result.exit_code == 0:
-            return OK, "ok", result
-        return FAILED, f"exit_{result.exit_code}", result
+            return OK, "ok", result, None
+        return FAILED, f"exit_{result.exit_code}", result, None
 
     # -- one request
     def _claim(self, name: str, summary: RunSummary) -> tuple[str, os.stat_result] | None:
@@ -964,8 +1016,11 @@ class OpsDaemon:
         except _LogFailedError:
             self._abort_unlogged(stored, request_id, request, verdict.meta)
             raise
-        outcome, reason, result = self._execute(request)
-        return Verdict(outcome, reason, meta=verdict.meta), result
+        outcome, reason, result, untrusted = self._execute(request)
+        meta = dict(verdict.meta)
+        if untrusted is not None:
+            meta["untrusted"] = untrusted
+        return Verdict(outcome, reason, meta=meta), result
 
     def _abort_unlogged(
         self, stored: str, request_id: str | None, request: Request, meta: dict[str, Any]
@@ -991,6 +1046,7 @@ class OpsDaemon:
             "ref": request.ref if request else None,
             "owner_uid": verdict.meta.get("owner_uid"),
             "sha256": verdict.meta.get("sha256"),
+            "untrusted": verdict.meta.get("untrusted"),
             "started_at": started.isoformat(),
             "finished_at": self.clock().isoformat(),
             "exit_code": result.exit_code if result else None,
@@ -1046,7 +1102,11 @@ class OpsDaemon:
             exit_code=result.exit_code if result else None,
             duration_seconds=round(result.duration_seconds, 3) if result else None,
             output_tail=redact_output(result.output) if result else None,
-            **{k: v for k, v in verdict.meta.items() if k in ("owner_uid", "sha256", "size")},
+            **{
+                k: v
+                for k, v in verdict.meta.items()
+                if k in ("owner_uid", "sha256", "size", "untrusted")
+            },
         )
 
     # -- run

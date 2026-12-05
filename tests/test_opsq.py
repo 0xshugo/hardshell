@@ -1107,6 +1107,27 @@ def test_cli_accepts_a_spool_that_is_search_only(search_only_spool):
     assert pending.exit_code == 3
 
 
+def test_ops_result_shows_the_untrusted_directory_and_keeps_stdout_json(monkeypatch, tmp_path):
+    payload = {
+        "outcome": "failed",
+        "reason": "script_path_untrusted",
+        "untrusted": {
+            "path": "/home/shugo/hardshell/ops",
+            "owner_uid": 1000,
+            "mode": 0o775,
+            "why": "group_writable",
+        },
+    }
+    monkeypatch.setattr(client, "wait_for_result", lambda *args, **kwargs: payload)
+    cli = CliRunner()
+    done = cli.invoke(
+        app, ["ops", "result", "20261204T000000Z-cccccccccccc", "--spool", str(tmp_path)]
+    )
+    assert done.exit_code == 1
+    assert json.loads(done.stdout)["untrusted"]["why"] == "group_writable"
+    assert "why=group_writable owner_uid=1000 mode=0775" in done.stderr
+
+
 # ------------------------------------------------- the real executor wrapper
 class FakePopen:
     instances: list[FakePopen] = []
@@ -1467,7 +1488,14 @@ def test_apply_monitoring_refuses_a_script_below_a_writable_parent(ops):
     ops.daemon().run_once()
     assert len(ops.exec.calls) == 1
     assert ops.result(refused)["reason"] == "script_path_untrusted"
-    assert any(r["event"] == "opsd.script_untrusted" for r in _audit_records(ops))
+    assert ops.result(refused)["untrusted"] == {
+        "path": str(tree),
+        "owner_uid": UID,
+        "mode": 0o775,
+        "why": "group_writable",
+    }
+    refusals = [r for r in _audit_records(ops) if r["event"] == "opsd.script_untrusted"]
+    assert refusals and refusals[-1]["untrusted"]["why"] == "group_writable"
     tree.chmod(0o755)
     ops.root.chmod(0o777)  # the whole chain up to the ceiling is checked, not just the parent
     try:
@@ -1476,6 +1504,8 @@ def test_apply_monitoring_refuses_a_script_below_a_writable_parent(ops):
     finally:
         ops.root.chmod(0o755)
     assert ops.result(again)["reason"] == "script_path_untrusted"
+    assert ops.result(again)["untrusted"]["why"] == "world_writable"
+    assert ops.result(again)["untrusted"]["path"] == str(ops.root)
     assert len(ops.exec.calls) == 1
 
 
@@ -1486,6 +1516,96 @@ def test_script_chain_check_walks_to_root_and_checks_owners(ops):
     # Default ceiling is "/": the sticky, world-writable temp dir above the tree is refused.
     if os.stat(tempfile.gettempdir()).st_mode & 0o002:
         assert "writable" in (runner.unsafe_script_chain(script, {UID, 0}) or "")
+
+
+def _script_in(base: Path, *parts: str) -> Path:
+    """A script under ``base/tree``: the tree is the first directory the check reads."""
+    tree = base / "tree"
+    tree.mkdir(exist_ok=True)
+    tree.chmod(0o755)
+    script = tree / "apply-monitoring.sh"
+    script.write_text("#!/bin/sh\n")
+    return script
+
+
+def test_untrusted_clean_chain_names_nothing(tmp_path):
+    base = tmp_path.resolve()
+    base.chmod(0o755)
+    script = _script_in(base)
+    assert runner.untrusted_component(str(script), {UID}, ceiling=base) is None
+
+
+def test_untrusted_names_owner_when_a_directory_is_foreign(tmp_path):
+    base = tmp_path.resolve()
+    base.chmod(0o755)
+    script = _script_in(base)
+    message, untrusted = runner.untrusted_component(str(script), {UID + 1}, ceiling=base)
+    assert "not trusted" in message
+    assert untrusted == {
+        "path": str(base / "tree"),
+        "owner_uid": UID,
+        "mode": 0o755,
+        "why": "owner",
+    }
+
+
+def test_untrusted_names_group_writable_directory(tmp_path):
+    base = tmp_path.resolve()
+    base.chmod(0o755)
+    script = _script_in(base)
+    (base / "tree").chmod(0o775)
+    message, untrusted = runner.untrusted_component(str(script), {UID}, ceiling=base)
+    assert "group- or world-writable" in message
+    assert untrusted == {
+        "path": str(base / "tree"),
+        "owner_uid": UID,
+        "mode": 0o775,
+        "why": "group_writable",
+    }
+
+
+def test_untrusted_names_world_writable_directory(tmp_path):
+    base = tmp_path.resolve()
+    base.chmod(0o755)
+    script = _script_in(base)
+    (base / "tree").chmod(0o757)
+    _, untrusted = runner.untrusted_component(str(script), {UID}, ceiling=base)
+    assert untrusted == {
+        "path": str(base / "tree"),
+        "owner_uid": UID,
+        "mode": 0o757,
+        "why": "world_writable",
+    }
+
+
+def test_untrusted_names_missing_directory_as_not_found(tmp_path):
+    base = tmp_path.resolve()
+    base.chmod(0o755)
+    script = base / "missing" / "apply-monitoring.sh"
+    message, untrusted = runner.untrusted_component(str(script), {UID}, ceiling=base)
+    assert "cannot be inspected" in message
+    assert untrusted == {
+        "path": str(base / "missing"),
+        "owner_uid": None,
+        "mode": None,
+        "why": "not_found",
+    }
+
+
+def test_untrusted_symlink_has_no_structured_field(tmp_path):
+    base = tmp_path.resolve()
+    base.chmod(0o755)
+    target = _script_in(base)
+    link = base / "link.sh"
+    link.symlink_to(target)
+    message, untrusted = runner.untrusted_component(str(link), {UID}, ceiling=base)
+    assert "symlink" in message
+    assert untrusted is None
+
+
+def test_untrusted_field_is_bounded_to_300_chars():
+    long_path = Path("/" + "a" * 500)
+    assert len(runner._untrusted(long_path, 0, 0o755, "owner")["path"]) < 300
 
 
 def test_a_junk_flood_is_bounded_per_run_and_oversize_files_are_deleted(ops):

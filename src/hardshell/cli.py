@@ -970,6 +970,16 @@ def ops_result_command(
         typer.echo(str(exc), err=True)
         raise typer.Exit(73) from exc
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
+    untrusted = result.get("untrusted")
+    if isinstance(untrusted, dict):
+        # stderr only: stdout stays the JSON result for callers that parse it.
+        mode = untrusted.get("mode")
+        mode_text = f"{mode:04o}" if isinstance(mode, int) else "-"
+        typer.echo(
+            f"untrusted: {untrusted.get('path')} why={untrusted.get('why')} "
+            f"owner_uid={untrusted.get('owner_uid')} mode={mode_text}",
+            err=True,
+        )
     if result.get("outcome") != "ok":
         raise typer.Exit(1)
 
