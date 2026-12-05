@@ -75,6 +75,8 @@ done | sort -zu | while IFS= read -r -d '' dir; do
     chmod go-w "./${dir}"
   fi
 done
+# The opsd trust check walks every ancestor, including the checkout root.
+chmod go-w .
 NORMALIZE
 }
 
@@ -93,6 +95,7 @@ cmd_sync_hardshell() {
   remote_full="$(sgit rev-parse origin/main)"
   local_full="$(sgit rev-parse HEAD)"
   if [[ "${old_branch}" == "main" && "${local_full}" == "${remote_full}" ]]; then
+    normalize_tracked_modes
     echo "SYNC_HARDSHELL_NOOP: already at main@${old_sha}"
     exit 0
   fi

@@ -123,6 +123,7 @@ def _assert_clean_modes(repo: Path) -> None:
         while parent != repo:
             assert not parent.stat().st_mode & 0o022, parent
             parent = parent.parent
+    assert not repo.stat().st_mode & 0o022, repo
 
 
 def test_sync_normalizes_modes_under_umask_0002(repo: Path, tmp_path: Path) -> None:
@@ -130,6 +131,7 @@ def test_sync_normalizes_modes_under_umask_0002(repo: Path, tmp_path: Path) -> N
     (repo / "bin" / "run.sh").chmod(0o775)
     (repo / "README").chmod(0o664)
     (repo / "bin").chmod(0o775)
+    repo.chmod(0o775)
 
     result = _run_sync(repo, tmp_path)
 
@@ -154,9 +156,15 @@ def test_rollback_still_normalizes_modes(repo: Path, tmp_path: Path) -> None:
 
 def test_noop_when_already_current(repo: Path, tmp_path: Path) -> None:
     assert _run_sync(repo, tmp_path).returncode == 0
+    # An up-to-date checkout left with 0775/0664 modes must still be repaired.
+    (repo / "bin" / "run.sh").chmod(0o775)
+    (repo / "README").chmod(0o664)
+    (repo / "bin").chmod(0o775)
+    repo.chmod(0o775)
     result = _run_sync(repo, tmp_path)
     assert result.returncode == 0
     assert "SYNC_HARDSHELL_NOOP" in result.stdout
+    _assert_clean_modes(repo)
 
 
 def test_sourcing_has_no_side_effects(tmp_path: Path) -> None:
