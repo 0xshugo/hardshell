@@ -12,10 +12,12 @@ path unit is live on the requests directory.
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import stat
-from collections.abc import Sequence
+import sys
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -39,6 +41,7 @@ from hardshell.opsq.runner import (
     load_opsd_config,
     resolve_uids,
     unsafe_script_chain,
+    untrusted_component,
 )
 from hardshell.opsq.verbs import self_check
 
@@ -287,6 +290,156 @@ def check_executables(
     )
 
 
+# Properties that shape the mount namespace the script chain is stat'ed in. Read from the
+# loaded unit (so host drop-ins count) and handed to systemd-run for the probe.
+SANDBOX_PROPS = (
+    "ProtectSystem",
+    "ProtectHome",
+    "PrivateTmp",
+    "TemporaryFileSystem",
+    "BindPaths",
+    "BindReadOnlyPaths",
+    "ReadWritePaths",
+    "ReadOnlyPaths",
+    "InaccessiblePaths",
+)
+
+
+def _covers(base: str, path: str) -> bool:
+    return Path(path) == Path(base) or Path(base) in Path(path).parents
+
+
+def home_sandbox_problems(props: Mapping[str, str | None], script: str) -> list[str]:
+    """Static signs that the sandbox gives a script below /home an untrusted parent.
+
+    ``ProtectHome=tmpfs`` mounts a tmpfs on /home with mode 1777, which the script-chain
+    trust check rightly refuses; so does a ``TemporaryFileSystem=`` covering the script
+    without a ``mode=`` that is neither group- nor world-writable.
+    """
+    problems = []
+    if (props.get("ProtectHome") or "").strip() == "tmpfs" and _covers("/home", script):
+        problems.append(
+            "ProtectHome=tmpfs mounts /home as a tmpfs with mode 1777 inside the sandbox, so "
+            f"the trust check refuses it as world-writable for {script}; use "
+            "ProtectHome=read-only with ReadWritePaths"
+        )
+    for entry in (props.get("TemporaryFileSystem") or "").split():
+        base, _, options = entry.partition(":")
+        if not _covers(base, script):
+            continue
+        mode = None
+        for option in options.split(","):
+            if option.startswith("mode="):
+                try:
+                    mode = int(option[5:], 8)
+                except ValueError:
+                    mode = None
+        if mode is None or mode & 0o022:
+            shown = "no mode (tmpfs default 1777)" if mode is None else f"mode {mode & 0o7777:04o}"
+            problems.append(
+                f"TemporaryFileSystem={base} has {shown}; the trust check refuses a "
+                f"group/world-writable parent of {script} (use mode=0755)"
+            )
+    return problems
+
+
+def script_chain_report(
+    config_path: Path,
+    *,
+    trusted_uids: Sequence[int] = (0,),
+    ceiling: Path = Path("/"),
+) -> dict[str, Any]:
+    """Run the runner's own trust check on apply-monitoring.sh in *this* mount namespace.
+
+    ``hardshell opsd check-script-chain`` prints this; ``check_sandbox_script_chain`` runs
+    it under ``systemd-run`` with the unit's sandbox properties. Same function as the
+    runner uses, no second implementation.
+    """
+    config = load_opsd_config(config_path, trusted_uids=trusted_uids)
+    owners = set(trusted_uids) | resolve_uids(config.script_owner_users)
+    fault = untrusted_component(config.monitoring_script, owners, ceiling=ceiling)
+    return {
+        "script": config.monitoring_script,
+        "trusted": fault is None,
+        "message": None if fault is None else fault[0],
+        "untrusted": None if fault is None else fault[1],
+    }
+
+
+def _probe_report(rc: int, out: str) -> dict[str, Any] | None:
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                data = json.loads(line)
+            except ValueError:
+                return None
+            if isinstance(data, dict) and isinstance(data.get("trusted"), bool):
+                return data
+            return None
+    return None
+
+
+def check_sandbox_script_chain(
+    config: OpsdConfig,
+    config_path: Path,
+    unit: str,
+    runner: Runner,
+    *,
+    python: str | None = None,
+) -> Check:
+    """The script chain is still trusted *inside the unit's sandbox*, not only on the host.
+
+    The host's real directories can pass while the sandbox presents others (``ProtectHome=tmpfs``
+    makes /home a 1777 tmpfs), which the runner would refuse on every request. Two layers:
+    the unit's effective properties are checked for known-bad combinations, and the runner's
+    trust check is run for real under ``systemd-run`` with those properties (a transient,
+    sandboxed, short-lived root process; it reads and writes nothing).
+    """
+    props = {p: _show(unit, p, runner) for p in SANDBOX_PROPS}
+    script = config.monitoring_script
+    static = home_sandbox_problems(props, script)
+    observed: dict[str, Any] = {"script": script, "properties": props}
+    argv = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect"]
+    for name in SANDBOX_PROPS:
+        if props[name]:
+            argv += ["-p", f"{name}={props[name]}"]
+    argv += [
+        python or sys.executable,
+        "-I",
+        "-m",
+        "hardshell",
+        "opsd",
+        "check-script-chain",
+        "--config",
+        str(config_path),
+    ]
+    rc, out = runner(argv)
+    report = _probe_report(rc, out)
+    observed["probe_exit_code"] = rc
+    if report is None:
+        # The probe itself could not run (no systemd-run, unparseable property, ...). The
+        # static rules still catch the known-bad combination; say plainly what was skipped.
+        note = f"probe under systemd-run did not run (exit {rc}); static check only"
+        observed["probe"] = "unavailable"
+        return Check(
+            "sandbox_script_chain",
+            not static,
+            "; ".join(static) or f"no known-bad /home sandbox settings ({note})",
+            observed,
+        )
+    observed["probe"] = report
+    if report["trusted"]:
+        return Check(
+            "sandbox_script_chain",
+            True,
+            f"{script} and its parents are trusted inside the unit's sandbox",
+            observed,
+        )
+    detail = f"inside the sandbox: {report.get('message')}"
+    return Check("sandbox_script_chain", False, "; ".join([detail, *static]), observed)
+
+
 def check_verb_table() -> Check:
     problems = self_check()
     return Check(
@@ -332,6 +485,7 @@ def build_receipt(
             check_stop_paths(config, unit, runner),
             check_audit_log(config, runner),
             check_executables(config, ident, trusted_uids, script_ceiling=script_ceiling),
+            check_sandbox_script_chain(config, config_path, unit, runner),
         ]
     ok = all(c.ok for c in checks)
     return {

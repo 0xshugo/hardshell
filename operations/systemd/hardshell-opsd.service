@@ -38,9 +38,13 @@ ProtectSystem=strict
 ReadWritePaths=/var/spool/hardshell-ops /var/lib/hardshell-opsd /var/log/hardshell-opsd
 # apply-monitoring.sh installs the collector copy and its unit files.
 ReadWritePaths=-/usr/local/libexec/hardshell -/etc/systemd/system
-# Home is an empty tmpfs; only the HardShell tree and the compose services are bound in.
-ProtectHome=tmpfs
-BindPaths=-/home/shugo/hardshell -/home/shugo/services
+# /home stays the host's real, read-only directory; only the HardShell tree and the compose
+# services are writable. NOT ProtectHome=tmpfs: that makes /home a tmpfs with mode 1777 inside
+# the sandbox, and the script-chain trust check (hardshell.opsq.runner.untrusted_component)
+# refuses a world-writable parent, so every apply-monitoring was refused. The trust check
+# itself is deliberately unchanged; --verify now runs it inside this sandbox
+# (docs/ops/ops-request-queue.md 7).
+ProtectHome=read-only
 ReadWritePaths=-/home/shugo/hardshell -/home/shugo/services
 PrivateTmp=yes
 PrivateDevices=yes
