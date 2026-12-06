@@ -63,6 +63,7 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [HardshellFeedGaps](#hardshellfeedgaps) | warning | hardshell_alerts | bot（PR）→ あらもと | 0 / 0–1 |
 | [HardshellCoverageGapsGrowing](#hardshellcoveragegapsgrowing) | warning | hardshell_alerts | Shugo sudo（プレイブック） | 0 / 2 |
 | [HardshellScanStale](#hardshellscanstale) | warning | hardshell_alerts | Shugo sudo | 0 / 2 |
+| [HardshellScannerFailed](#hardshellscannerfailed) | warning | hardshell_alerts | bot（調査）→ Shugo | 0 / 0–2 |
 | [HardshellNewCriticalFindings](#hardshellnewcriticalfindings) | warning | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 0–2 |
 | [HardshellNewKEV](#hardshellnewkev) | critical | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 2 |
 | [HardshellNewHighEPSS](#hardshellnewhighepss) | warning | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 0–2 |
@@ -229,6 +230,20 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **修正**: `sudo crontab -l` と `bin/scan.sh` の再実行は Shugo。
 - **Tier**: 0 / 2
 - **誤検知**: weekly の初回実行前（系列が無いと発火しない）。手動の `hardshell scan` は push しないので解消しない。
+
+### HardshellScannerFailed
+
+- **意味**: 最新の daily / weekly スキャンでスキャナが失敗し（`scanner_ok == 0`）、そのスキャナの検出がレポートに無い（`status=="partial"`）。ラベル `mode` と `scanner` で特定する。
+- **診断**:
+  ```bash
+  jq '{timestamp, status, scanner_status}' /var/lib/hardshell-shared/daily-latest.json
+  jq '.scanner_evidence | to_entries[] | select(.value.failure) | {scanner: .key, failure: .value.failure, returncode: .value.returncode, retried: .value.retried, stderr_tail: .value.stderr_tail}' /var/lib/hardshell-shared/daily-latest.json
+  pq 'hardshell_scanner_ok == 0'
+  ```
+- **原因**: trivy が実行中に消えたファイルで walk を中断（`lstat … no such file or directory`。1 回再実行しても同じファイルが消えた場合）、タイムアウト、DB 取得失敗、スキャナ未導入（`unavailable`）。
+- **修正**: 原因をレポートで確認し、skip 対象の追加や設定修正は bot が PR。次の成功スキャンで自動解消する。再実行（`bin/scan.sh`）は Shugo。
+- **Tier**: 0 / 0–2
+- **誤検知**: スキャン中の一過性エラーは再実行 1 回で救済済みなので、鳴った時点で 2 回連続の失敗。weekly だけの `trivy-image` / `lynis` は weekly 実行後にのみ系列が出る。
 
 ### HardshellNewCriticalFindings
 

@@ -156,3 +156,66 @@ async def test_push_includes_exit_status_and_ai_ready(monkeypatch):
     assert await push_watch_metrics(report, "http://127.0.0.1:9091", exit_status=3) is True
     assert "hardshell_watch_exit_status 3" in posted[0].splitlines()
     assert 'hardshell_watch_ai_ready{provider="jev"} 0' in posted[0].splitlines()
+
+
+def test_metrics_sh_pushes_scanner_ok_per_scanner(tmp_path):
+    report = tmp_path / "daily.json"
+    report.write_text(
+        json.dumps(
+            {
+                "timestamp": "2026-12-07T06:01:00+09:00",
+                "summary": {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "total": 0},
+                "findings": [],
+                "scanner_status": {
+                    "system": "ok",
+                    "trivy": "failed",
+                    "lynis": "unavailable",
+                    "agent-registry": {"status": "timeout"},
+                    "tool-mcp": {"status": "ok"},
+                },
+            }
+        )
+    )
+    out_file = tmp_path / "pushed.txt"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    curl = fake_bin / "curl"
+    curl.write_text(f"#!/bin/sh\ncat > {out_file}\n")
+    curl.chmod(0o700)
+    env = os.environ.copy()
+    env["PATH"] = str(fake_bin) + os.pathsep + env["PATH"]
+    script = Path(__file__).resolve().parents[1] / "bin" / "metrics.sh"
+    res = subprocess.run(["bash", str(script), str(report), "daily"], env=env, capture_output=True)
+    assert res.returncode == 0, res.stderr.decode()
+    pushed = out_file.read_text()
+    assert "# TYPE hardshell_scanner_ok gauge" in pushed
+    assert 'hardshell_scanner_ok{scanner="system"} 1' in pushed
+    assert 'hardshell_scanner_ok{scanner="trivy"} 0' in pushed
+    assert 'hardshell_scanner_ok{scanner="lynis"} 0' in pushed
+    assert 'hardshell_scanner_ok{scanner="agent-registry"} 0' in pushed
+    assert 'hardshell_scanner_ok{scanner="tool-mcp"} 1' in pushed
+
+
+def test_metrics_sh_omits_scanner_ok_for_reports_without_scanner_status(tmp_path):
+    report = tmp_path / "legacy.json"
+    report.write_text(
+        json.dumps(
+            {
+                "timestamp": "2026-12-07T06:01:00+09:00",
+                "summary": {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "total": 0},
+                "findings": [],
+            }
+        )
+    )
+    out_file = tmp_path / "pushed.txt"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    curl = fake_bin / "curl"
+    curl.write_text(f"#!/bin/sh\ncat > {out_file}\n")
+    curl.chmod(0o700)
+    env = os.environ.copy()
+    env["PATH"] = str(fake_bin) + os.pathsep + env["PATH"]
+    script = Path(__file__).resolve().parents[1] / "bin" / "metrics.sh"
+    res = subprocess.run(["bash", str(script), str(report), "daily"], env=env, capture_output=True)
+    assert res.returncode == 0, res.stderr.decode()
+    assert "hardshell_scanner_ok" not in out_file.read_text()
