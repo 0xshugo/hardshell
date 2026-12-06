@@ -282,6 +282,7 @@ def test_hardshell_rule_metrics_are_emitted_by_hardshell() -> None:
     assert "/metrics/job/hardshell_share" in share_sh  # source of the job label
     metrics_sh = (ROOT / "bin" / "metrics.sh").read_text(encoding="utf-8")
     emitted |= set(re.findall(r'echo "(hardshell_[a-z_]+)[{ ]', metrics_sh))
+    emitted |= set(re.findall(r'echo "# TYPE (hardshell_[a-z_]+) gauge"', metrics_sh))
     assert "/metrics/job/hardshell/mode/$MODE" in metrics_sh  # source of the mode label
     used: set[str] = set()
     for rule in _alerts(HARDSHELL_RULES):

@@ -104,6 +104,7 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | HardshellFeedGaps | `hardshell_watch_feed_gaps_total > 0` 1h | warning |
 | HardshellCoverageGapsGrowing | coverage gaps が 24h 前より多い 30m | warning |
 | HardshellScanStale | daily > 26h / weekly > 8d（mode ごとに判定） | warning |
+| HardshellScannerFailed | `hardshell_scanner_ok == 0`（最新スキャンで失敗したスキャナ。mode / scanner ごと） | warning |
 | HardshellNewCriticalFindings | daily critical が 24h 前より 10 件超増加 | warning |
 | HardshellNewKEV | daily KEV 件数が 24h 前より多い | critical |
 | HardshellNewHighEPSS | daily EPSS-high 件数が 24h 前より多い | warning |
@@ -206,6 +207,17 @@ jq '{watch, ai, shared_files, share_results}' /var/lib/hardshell-shared/version.
 daily（26h 超）または weekly（8 日超）のスキャン結果が Pushgateway に届いていない。
 mode ごとに括弧で独立判定しているので、ラベル `mode` を見ればどちらかわかる。root cron の
 `bin/scan.sh` エントリと最新の `reports/<mode>-*.json` を確認する。
+
+### HardshellScannerFailed
+
+最新の daily / weekly スキャンで、あるスキャナ（ラベル `scanner`）が失敗し、そのスキャナの検出結果がレポートに
+入っていない（`status: partial`）。スキャン自体は metrics を push するので `HardshellScanStale` は鳴らない。
+`bin/metrics.sh` が `scanner_status` から `hardshell_scanner_ok{scanner}` を 1（ok）/ 0（それ以外）で push し、
+Pushgateway は最新実行の系列だけを持つので、次に成功したスキャンで自動的に解消する。
+`jq '.scanner_evidence' /var/lib/hardshell-shared/daily-latest.json` で `failure` と伏字済み `stderr_tail` を確認する。
+trivy の rootfs で実行中に消えるファイル（SQLite の `-shm` など）が原因の場合は、`*-shm` / `*-wal` / `*-journal` と
+実行時ロック名を skip し、該当エラーのときだけ 1 回再実行する（`scanner_evidence.trivy` の `retried` と `first_error`）。
+2 回目も失敗したときだけ `failed` になる。
 
 ### HardshellNewCriticalFindings
 

@@ -196,3 +196,113 @@ async def test_failed_scanner_evidence_lands_in_report(tmp_path):
     report = json.loads(output.read_text())
     assert report["scanner_status"]["trivy"] == "failed"
     assert report["scanner_evidence"]["trivy"]["stderr_tail"] == "boom"
+
+
+# --- vanishing files during the rootfs walk ---
+
+VANISHED = (
+    b"FATAL Fatal error run error: rootfs scan error: scan error: scan failed: failed analysis: "
+    b"analyze with traversal: walk dir error: "
+    b"unknown error with /home/u/.codex/goals_1.sqlite-shm: "
+    b"file info error: lstat /home/u/.codex/goals_1.sqlite-shm: no such file or directory"
+)
+CLEAN_REPORT = json.dumps(
+    {
+        "Results": [
+            {
+                "Target": "host",
+                "Vulnerabilities": [
+                    {"VulnerabilityID": "CVE-2026-0001", "Severity": "HIGH", "PkgName": "libx"}
+                ],
+            }
+        ]
+    }
+).encode()
+
+
+def _fake_trivy(*outcomes):
+    """Patch process creation with one (returncode, stdout, stderr) outcome per run."""
+    calls = []
+    procs = []
+    for returncode, stdout, stderr in outcomes:
+        proc = AsyncMock(returncode=returncode)
+        proc.communicate.return_value = (stdout, stderr)
+        procs.append(proc)
+
+    async def create(*cmd, **kwargs):
+        calls.append(list(cmd))
+        return procs[len(calls) - 1]
+
+    return patch("asyncio.create_subprocess_exec", side_effect=create), calls
+
+
+@pytest.mark.asyncio
+async def test_vanished_file_is_retried_once_and_recorded():
+    patcher, calls = _fake_trivy((1, b"", VANISHED), (0, CLEAN_REPORT, b""))
+    scanner = TrivyScanner()
+    with patcher:
+        findings = await scanner.scan(ScanConfig())
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+    assert [f.id for f in findings] == ["CVE-2026-0001"]
+    assert scanner.evidence["retried"] is True
+    assert "goals_1.sqlite-shm" in scanner.evidence["first_error"]
+    assert "no such file or directory" in scanner.evidence["first_error"]
+    assert "failure" not in scanner.evidence
+
+
+@pytest.mark.asyncio
+async def test_vanished_file_twice_stays_failed_with_both_errors():
+    other = VANISHED.replace(b"goals_1.sqlite-shm", b"other.sqlite-wal")
+    patcher, calls = _fake_trivy((1, b"", VANISHED), (1, b"", other))
+    scanner = TrivyScanner()
+    with patcher:
+        with pytest.raises(RuntimeError, match="scanner_nonzero"):
+            await scanner.scan(ScanConfig())
+    assert len(calls) == 2
+    ev = scanner.evidence
+    assert ev["failure"] == "scanner_nonzero"
+    assert ev["retried"] is True
+    assert "goals_1.sqlite-shm" in ev["first_error"]
+    assert "other.sqlite-wal" in ev["stderr_tail"]
+
+
+@pytest.mark.asyncio
+async def test_other_failures_are_not_retried():
+    patcher, calls = _fake_trivy((1, b"", b"FATAL scan error: DB download failed: timeout"))
+    scanner = TrivyScanner()
+    with patcher:
+        with pytest.raises(RuntimeError, match="scanner_nonzero"):
+            await scanner.scan(ScanConfig())
+    assert len(calls) == 1
+    assert "retried" not in scanner.evidence
+
+
+@pytest.mark.asyncio
+async def test_clean_first_run_records_no_retry_evidence():
+    patcher, calls = _fake_trivy((0, CLEAN_REPORT, b""))
+    scanner = TrivyScanner()
+    with patcher:
+        await scanner.scan(ScanConfig())
+    assert len(calls) == 1
+    assert scanner.evidence is None
+
+
+@pytest.mark.asyncio
+async def test_rootfs_scan_passes_skip_files_globs():
+    patcher, calls = _fake_trivy((0, CLEAN_REPORT, b""))
+    with patcher:
+        await TrivyScanner().scan(ScanConfig())
+    cmd = calls[0]
+    skipped = {cmd[i + 1] for i, a in enumerate(cmd) if a == "--skip-files"}
+    assert skipped == {
+        "**/*-shm",
+        "**/*-wal",
+        "**/*-journal",
+        "**/LOCK",
+        "**/.lock",
+        "**/*.lck",
+    }
+    # Lockfiles that carry packages and whole app trees are never skipped.
+    assert "**/*.lock" not in cmd
+    assert not {"/home", "/srv", "/opt", "/usr", "/var/lib"} & set(cmd)

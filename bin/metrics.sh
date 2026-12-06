@@ -44,6 +44,14 @@ IMAGE_METRICS=$(jq -r '
     "hardshell_trivy_image_images{state=\"failed\"} \($e.images_failed)"
 ' "$JSON_FILE" 2>/dev/null || true)
 
+# 1 when the scanner finished ok, 0 for failed / unavailable / anything else. A failed scanner
+# leaves its coverage out of the report (status=partial), so HardshellScannerFailed keys on this.
+SCANNER_OK_METRICS=$(jq -r '
+  (.scanner_status // {}) | to_entries[]
+  | ((.value | if type == "object" then .status else . end) == "ok") as $ok
+  | "hardshell_scanner_ok{scanner=\"\(.key)\"} \(if $ok then 1 else 0 end)"
+' "$JSON_FILE" 2>/dev/null || true)
+
 SCAN_TS=$(jq -r '.timestamp' "$JSON_FILE" | xargs -I{} date -d {} +%s 2>/dev/null || date +%s)
 
 {
@@ -83,6 +91,12 @@ SCAN_TS=$(jq -r '.timestamp' "$JSON_FILE" | xargs -I{} date -d {} +%s 2>/dev/nul
   echo "# HELP hardshell_scanner_findings_total Findings by scanner"
   echo "# TYPE hardshell_scanner_findings_total gauge"
   echo "$SCANNER_METRICS"
+
+  if [[ -n "$SCANNER_OK_METRICS" ]]; then
+    echo "# HELP hardshell_scanner_ok 1 if the scanner finished ok in the latest run, 0 if it failed"
+    echo "# TYPE hardshell_scanner_ok gauge"
+    echo "$SCANNER_OK_METRICS"
+  fi
 
   if [[ -n "$IMAGE_METRICS" ]]; then
     echo "# HELP hardshell_trivy_image_images Running-container images by trivy-image scan state"

@@ -8,6 +8,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **trivy rootfs scan survives files that vanish mid-walk; failed scanners alert** (2026-12-07): a
+  deleted SQLite `-shm` file (`~/.codex/goals_1.sqlite-shm`) aborted the whole daily rootfs scan
+  (`scanner_status.trivy: failed`). The rootfs scan now passes `--skip-files` for
+  `**/*-shm`, `**/*-wal`, `**/*-journal`, `**/LOCK`, `**/.lock` and `**/*.lck` (no directory is
+  skipped and `*.lock` package manifests are still scanned), and reruns once when stderr is a
+  walk / lstat "no such file or directory" error. The rerun is recorded as
+  `scanner_evidence.trivy.retried: true` with `first_error`; a second failure stays `failed`.
+  `bin/metrics.sh` pushes `hardshell_scanner_ok{mode,scanner}` (1 ok, 0 otherwise) and the new
+  `HardshellScannerFailed` warning alert fires on `== 0` (needs `apply-monitoring`).
 - **hardshell-opsd no longer refuses `apply-monitoring` with an untrusted script chain**
   (2026-12-05): `ProtectHome=tmpfs` made `/home` a mode-1777 tmpfs inside the sandbox, which the
   script-chain trust check (unchanged) rejects as world-writable on every run. The unit now uses

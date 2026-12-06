@@ -206,6 +206,8 @@ def test_trivy_rootfs_skips_container_storage_and_volatile_dirs():
     assert args[-1] == "/"
     skipped = {args[i + 1] for i, a in enumerate(args) if a == "--skip-dirs"}
     assert {"/var/lib/docker", "/proc", "/tmp", "/var/tmp", "**/.orca/agent-runtimes"} <= skipped
+    skipped_files = {args[i + 1] for i, a in enumerate(args) if a == "--skip-files"}
+    assert {"**/*-shm", "**/*-wal", "**/*-journal"} <= skipped_files
 
 
 def test_trivy_fs_target_has_no_rootfs_skips():
@@ -213,3 +215,4 @@ def test_trivy_fs_target_has_no_rootfs_skips():
 
     assert args[1] == "fs"
     assert "--skip-dirs" not in args
+    assert "--skip-files" not in args

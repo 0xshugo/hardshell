@@ -36,6 +36,27 @@ ROOTFS_SKIP_DIRS = (
     "**/.orca/agent-runtimes",
 )
 
+# Volatile files that are created and deleted while an app runs and never carry packages.
+# A file that vanishes between readdir and lstat aborts the whole rootfs walk (2026-12-07:
+# ~/.codex/goals_1.sqlite-shm), so these are skipped by name. Only SQLite side files and
+# runtime lock artifacts are listed. Do not add ``*.lock``: poetry.lock, yarn.lock,
+# Cargo.lock, Gemfile.lock and composer.lock are package manifests trivy must still read.
+ROOTFS_SKIP_FILES = (
+    "**/*-shm",
+    "**/*-wal",
+    "**/*-journal",
+    "**/LOCK",
+    "**/.lock",
+    "**/*.lck",
+)
+
+# trivy's walk error when a file disappears mid-scan, e.g.
+# "walk dir error: unknown error with /x/y-shm: file info error: lstat /x/y-shm: no such file".
+_VANISHED_FILE = re.compile(
+    r"(?:walk dir error|file info error|lstat\b)[^\n]*no such file or directory",
+    re.IGNORECASE,
+)
+
 _SECRET_KEY = (
     r"[\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key"
     r"|auth\w*|credential\w*|private[_-]?key)[\w.-]*"
@@ -230,28 +251,46 @@ class TrivyScanner:
         if subcommand == "rootfs":
             for path in ROOTFS_SKIP_DIRS:
                 cmd += ["--skip-dirs", path]
+            for pattern in ROOTFS_SKIP_FILES:
+                cmd += ["--skip-files", pattern]
         return cmd + [target]
 
-    async def scan(self, config: ScanConfig) -> list[Finding]:
-        self.evidence = None
-        cmd = self._build_cmd(config.trivy_target, config.trivy_cache_dir)
-
+    @staticmethod
+    async def _run(cmd: list[str]) -> tuple[int | None, bytes, bytes]:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         stdout, stderr = await proc.communicate()
+        return proc.returncode, stdout, stderr
 
-        if proc.returncode != 0:
-            self.evidence = failure_evidence("scanner_nonzero", proc.returncode, stdout, stderr)
+    async def scan(self, config: ScanConfig) -> list[Finding]:
+        self.evidence = None
+        cmd = self._build_cmd(config.trivy_target, config.trivy_cache_dir)
+
+        returncode, stdout, stderr = await self._run(cmd)
+        retry: dict[str, object] = {}
+        if returncode != 0 and _VANISHED_FILE.search((stderr or b"").decode(errors="replace")):
+            # A file vanished mid-walk. Rerun once; a second failure stays failed.
+            retry = {"retried": True, "first_error": stderr_tail(stderr or b"")}
+            returncode, stdout, stderr = await self._run(cmd)
+
+        if returncode != 0:
+            self.evidence = {
+                **failure_evidence("scanner_nonzero", returncode, stdout, stderr),
+                **retry,
+            }
             raise RuntimeError("scanner_nonzero")
 
         try:
-            return self._parse(stdout.decode(errors="replace"))
+            findings = self._parse(stdout.decode(errors="replace"))
         except RuntimeError as exc:
-            self.evidence = failure_evidence(str(exc), proc.returncode, stdout, stderr)
+            self.evidence = {**failure_evidence(str(exc), returncode, stdout, stderr), **retry}
             raise
+        if retry:
+            self.evidence = retry
+        return findings
 
     def _parse(self, raw: str) -> list[Finding]:
         return result_findings(parse_report(raw), self.name)

@@ -17,7 +17,8 @@
 #   hardshell_watch_*                      src/hardshell/watch_metrics.py (job hardshell_watch)
 #   hardshell_shared_file_timestamp        operations/share/hardshell-share-report.sh (job hardshell_share)
 #   hardshell_findings_total, *_count,
-#   hardshell_scan_timestamp               bin/metrics.sh (job hardshell, label mode=daily|weekly)
+#   hardshell_scan_timestamp,
+#   hardshell_scanner_ok                   bin/metrics.sh (job hardshell, label mode=daily|weekly)
 groups:
   - name: hardshell_alerts
     rules:
@@ -135,6 +136,21 @@ groups:
             The {{ $labels.mode }} scan has not pushed results in time (daily > 26h,
             weekly > 8d). Check the root cron entry for bin/scan.sh and the latest
             reports/{{ $labels.mode }}-*.json. Runbook: docs/ops/monitoring.md#hardshellscanstale
+
+      # A scanner that failed leaves its coverage out of the report (status=partial) while the
+      # scan itself still pushes fresh metrics, so HardshellScanStale stays quiet. The
+      # Pushgateway keeps only the latest run's series, so this clears on the next good run.
+      - alert: HardshellScannerFailed
+        expr: hardshell_scanner_ok == 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "hardshell {{ $labels.mode }} scan: scanner {{ $labels.scanner }} failed"
+          description: >-
+            The latest {{ $labels.mode }} scan could not finish {{ $labels.scanner }}, so its
+            findings are missing from the report (status=partial). Read the reason with
+            `jq '.scanner_evidence' /var/lib/hardshell-shared/daily-latest.json`.
+            Runbook: docs/ops/monitoring.md#hardshellscannerfailed
 
       # Change-based replacements for the old always-firing absolute-count alerts.
       - alert: HardshellNewCriticalFindings
