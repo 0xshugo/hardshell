@@ -53,7 +53,10 @@ STALE_ALERTS = {"watch": "HardshellWatchStale", "scan": "HardshellScanStale"}
 WATCH_OK_EXIT_STATUS = (0, 2)
 
 # Schedules (root cron, operations/monitoring/rules/hardshell-alerts.yml): daily 06:00 JST,
-# weekly Sunday 07:00 JST. The watch timer aims at one run every 30 minutes.
+# weekly Sunday 07:00 JST.
+# The watch timer waits 25 minutes after a run ends (hardshell-watch.timer.d/10-interval.conf),
+# plus up to 2 minutes of random delay. Intervals here are measured run to run, so they also
+# hold the run itself and are compared with 30 minutes, not with the 25-minute idle time.
 SCAN_SCHEDULE = {"daily": {"hour": 6, "weekday": None}, "weekly": {"hour": 7, "weekday": 6}}
 WATCH_SCHEDULE_SECONDS = 1800
 # Runs can be a few minutes apart (manual runs), so a coarser step would miss some.
@@ -635,7 +638,10 @@ def watch_runs(prom: Prometheus, start: datetime, now: datetime) -> dict[float, 
 
 
 def watch_intervals(prom: Prometheus, now: datetime) -> dict[str, Any]:
-    out: dict[str, Any] = {"schedule_seconds": WATCH_SCHEDULE_SECONDS}
+    out: dict[str, Any] = {
+        "schedule_seconds": WATCH_SCHEDULE_SECONDS,
+        "schedule_basis": "start to start: 25 min timer idle time plus jitter and run time",
+    }
     for window, span in WINDOWS.items():
         try:
             runs = sorted(watch_runs(prom, now - span, now))
@@ -890,16 +896,15 @@ def case_reversal(
         return unknown("no case appears in two records from the last 7 days")
 
     transitions: dict[tuple[str, str], int] = {}
-    changed, flagged, reversed_ids = 0, 0, []
-    for case_id, sequence in comparable.items():
+    changed = 0
+    for sequence in comparable.values():
         moves = [(a, b) for a, b in zip(sequence, sequence[1:], strict=False) if a != b]
         changed += bool(moves)
         for move in moves:
             transitions[move] = transitions.get(move, 0) + 1
-        if any(status in FLAGGED_STATUSES for status in sequence):
-            flagged += 1
-            if sequence[-1] == "not_affected":
-                reversed_ids.append(case_id)
+    # Spec section 1.1 divides by every case ever flagged, including one seen only once.
+    flagged = {k: v for k, v in sequences.items() if any(s in FLAGGED_STATUSES for s in v)}
+    reversed_ids = [k for k, v in flagged.items() if v[-1] == "not_affected"]
 
     reasons = {
         case["case_id"]: case.get("reason") or "none"
@@ -920,9 +925,9 @@ def case_reversal(
             {"from": a, "to": b, "count": n} for (a, b), n in sorted(transitions.items())
         ],
         # Spec section 1.1: flagged cases that moved to not_affected.
-        "flagged_cases": flagged,
+        "flagged_cases": len(flagged),
         "reversed_to_not_affected": len(reversed_ids),
-        "reversal_rate": round(len(reversed_ids) / flagged, 4)
+        "reversal_rate": round(len(reversed_ids) / len(flagged), 4)
         if flagged
         else unknown("no case was actionable or potentially_affected in the window"),
         "reversed_by_reason": dict(sorted(by_reason.items())),

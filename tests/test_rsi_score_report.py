@@ -969,6 +969,17 @@ def test_case_reversal_from_accumulated_case_status(tmp_path):
     assert score["reversed_by_reason"] == {"none": 1}
 
 
+def test_case_reversal_denominator_includes_cases_seen_once(tmp_path):
+    shared, out = make_shared(tmp_path), tmp_path / "out"
+    # c4 was actionable and is now not_affected; "gone" and the current c3 are seen only once.
+    put_record(out, timedelta(days=1), case_status={"c4": "actionable", "gone": "actionable"})
+    score = build_with_history(shared, out)["scores"]["case_reversal_rate"]
+    assert score["cases_compared"] == 1
+    assert score["flagged_cases"] == 3
+    assert score["reversed_to_not_affected"] == 1
+    assert score["reversal_rate"] == 0.3333
+
+
 def test_case_reversal_without_current_cases_is_a_gap(tmp_path):
     out = tmp_path / "out"
     put_record(out, timedelta(days=1), case_status={"c1": "actionable"})
