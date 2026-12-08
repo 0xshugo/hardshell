@@ -10,6 +10,7 @@ Sources, all read-only:
   Prometheus   http://127.0.0.1:9099  (instant and range queries)
   Alertmanager http://127.0.0.1:9093  (GET /api/v2/status and /api/v2/alerts)
   Shared files /var/lib/hardshell-shared/{early-warning,daily-latest,weekly-latest,version}.json
+  Own history  earlier DIR/rsi-score-YYYYMMDD.json records (only with --out DIR)
 
 Network access goes to 127.0.0.1 only, with a timeout, no proxy and no redirects. Nothing is
 written to production paths. Exit status: 0 record produced (gaps included), 2 bad usage.
@@ -20,6 +21,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import statistics
 import sys
 import urllib.error
 import urllib.parse
@@ -48,6 +51,21 @@ STALE_ALERTS = {"watch": "HardshellWatchStale", "scan": "HardshellScanStale"}
 # share-report publishes after watch exits 0, 2 or 3 (operations/share/hardshell-share-report.sh),
 # but exit 3 means AI was unavailable, so it is not an "ok" run.
 WATCH_OK_EXIT_STATUS = (0, 2)
+
+# Schedules (root cron, operations/monitoring/rules/hardshell-alerts.yml): daily 06:00 JST,
+# weekly Sunday 07:00 JST. The watch timer aims at one run every 30 minutes.
+SCAN_SCHEDULE = {"daily": {"hour": 6, "weekday": None}, "weekly": {"hour": 7, "weekday": 6}}
+WATCH_SCHEDULE_SECONDS = 1800
+# Runs can be a few minutes apart (manual runs), so a coarser step would miss some.
+RUN_STEP_SECONDS = 60
+AI_PROVIDERS = ("jev", "llm")
+FINDING_DROP_SHARE = 0.9
+SHORT_EPISODE_SECONDS = 15 * 60
+FLAGGED_STATUSES = ("actionable", "potentially_affected")
+MAX_HISTORY_RECORDS = 60
+MAX_RECORD_BYTES = 8 * 1024 * 1024
+HISTORY_NAME = re.compile(r"rsi-score-\d{8}\.json")
+REASON_CODE = re.compile(r"[a-z0-9_:.-]{1,64}")
 
 CASE_STATUSES = ("actionable", "potentially_affected", "needs_evidence", "not_affected")
 SHARED_FILES = ("version.json", "early-warning.json", "daily-latest.json", "weekly-latest.json")
@@ -507,30 +525,498 @@ def production_tree(shared: dict[str, SharedFile]) -> dict[str, Any]:
         return unknown(str(exc))
 
 
+# --- accumulated records ---------------------------------------------------------------------
+
+
+@dataclass
+class History:
+    """Earlier records from the --out directory, oldest first."""
+
+    records: list[tuple[datetime, dict[str, Any]]]
+    error: str | None = None
+    unreadable: int = 0
+
+
+def load_history(history_dir: Path | None, now: datetime) -> History:
+    if history_dir is None:
+        return History([], "no history: earlier records are read only with --out DIR")
+    records: list[tuple[datetime, dict[str, Any]]] = []
+    unreadable = 0
+    try:
+        if not history_dir.exists():
+            return History([])
+        names = sorted(p.name for p in history_dir.iterdir() if HISTORY_NAME.fullmatch(p.name))
+    except OSError as exc:
+        return History([], f"history directory unreadable ({type(exc).__name__})")
+    for name in names[-MAX_HISTORY_RECORDS:]:
+        try:
+            path = history_dir / name
+            if path.stat().st_size > MAX_RECORD_BYTES:
+                raise ValueError("record too large")
+            with path.open("rb") as handle:
+                data = json.load(handle)
+            if data["schema"] != SCHEMA or not isinstance(data["scores"], dict):
+                raise ValueError("not a score record")
+            moment = parse_time(data["generated_at"])
+        except (OSError, KeyError, TypeError, ValueError):
+            unreadable += 1
+            continue
+        if moment < now:
+            records.append((moment, data))
+    return History(sorted(records, key=lambda r: r[0]), unreadable=unreadable)
+
+
+# --- scan delay and coverage -----------------------------------------------------------------
+
+
+def _reason_code(value: Any) -> str:
+    """Reasons are copied only when they look like a code, never as free text."""
+    return value if isinstance(value, str) and REASON_CODE.fullmatch(value) else "other"
+
+
+def _count_reasons(items: list[Any]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for item in items:
+        reason = _reason_code(item.get("reason") if isinstance(item, dict) else None)
+        counts[reason] = counts.get(reason, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def _report(shared: dict[str, SharedFile], mode: str) -> dict[str, Any]:
+    name = f"{mode}-latest.json"
+    item = shared[name]
+    if item.error:
+        raise SourceError(shared_gap(item, name))
+    if not isinstance(item.data, dict):
+        raise SourceError(f"{name}: not a JSON object")
+    return item.data
+
+
+def scheduled_slot(mode: str, moment: datetime) -> datetime:
+    """The latest scheduled start (JST) at or before moment."""
+    plan = SCAN_SCHEDULE[mode]
+    local = moment.astimezone(JST)
+    slot = local.replace(hour=plan["hour"], minute=0, second=0, microsecond=0)
+    if plan["weekday"] is not None:
+        slot -= timedelta(days=(slot.weekday() - plan["weekday"]) % 7)
+    if slot > local:
+        slot -= timedelta(days=1 if plan["weekday"] is None else 7)
+    return slot.astimezone(UTC)
+
+
+def report_delay(mode: str, shared: dict[str, SharedFile], now: datetime) -> dict[str, Any]:
+    try:
+        reported = parse_time(_report(shared, mode)["timestamp"]).replace(microsecond=0)
+    except SECTION_ERRORS as exc:
+        return unknown(str(exc))
+    slot, due = scheduled_slot(mode, reported), scheduled_slot(mode, now)
+    return {
+        "schedule": "06:00 JST daily" if mode == "daily" else "Sunday 07:00 JST",
+        "report_at": iso(reported),
+        "scheduled_at": iso(slot),
+        "delay_seconds": int((reported - slot).total_seconds()),
+        "latest_due_at": iso(due),
+        "latest_due_reported": reported >= due,
+        "seconds_since_latest_due": int((now - due).total_seconds()),
+    }
+
+
+def _samples(series_list: list[dict[str, Any]]) -> dict[float, float]:
+    return {float(t): float(v) for series in series_list for t, v in series["values"]}
+
+
+def watch_runs(prom: Prometheus, start: datetime, now: datetime) -> dict[float, float]:
+    """{run timestamp: last sample time that showed it}, from the pushed last-run gauge."""
+    result = prom.range("hardshell_watch_last_run_timestamp", start, now, RUN_STEP_SECONDS)
+    runs: dict[float, float] = {}
+    for sample_time, run in sorted(_samples(result).items()):
+        runs[run] = sample_time
+    return runs
+
+
+def watch_intervals(prom: Prometheus, now: datetime) -> dict[str, Any]:
+    out: dict[str, Any] = {"schedule_seconds": WATCH_SCHEDULE_SECONDS}
+    for window, span in WINDOWS.items():
+        try:
+            runs = sorted(watch_runs(prom, now - span, now))
+            start = (now - span).timestamp()
+            # An interval counts when it ends inside the window.
+            intervals = [int(b - a) for a, b in zip(runs, runs[1:], strict=False) if b >= start]
+            if not intervals:
+                raise SourceError("fewer than two watch runs in the window")
+            median = int(statistics.median(intervals))
+            out[window] = {
+                "runs": sum(1 for run in runs if run >= start),
+                "median_interval_seconds": median,
+                "max_interval_seconds": max(intervals),
+                "median_minus_schedule_seconds": median - WATCH_SCHEDULE_SECONDS,
+                "intervals_over_twice_schedule": sum(
+                    1 for i in intervals if i > 2 * WATCH_SCHEDULE_SECONDS
+                ),
+            }
+        except SECTION_ERRORS as exc:
+            out[window] = unknown(f"watch run history: {exc}")
+    return out
+
+
+def scan_delay(prom: Prometheus, shared: dict[str, SharedFile], now: datetime) -> dict[str, Any]:
+    return {
+        "basis": "report timestamp minus the latest scheduled start before it, so it includes "
+        "the scan run time; an off-schedule rerun counts against the previous slot",
+        "daily": report_delay("daily", shared, now),
+        "weekly": report_delay("weekly", shared, now),
+        "watch": watch_intervals(prom, now),
+    }
+
+
+def report_coverage(mode: str, shared: dict[str, SharedFile]) -> dict[str, Any]:
+    try:
+        data = _report(shared, mode)
+        status = data["scanner_status"]
+        expected = sorted(set(status) | set(data.get("scanners_used") or []))
+        if not expected:
+            raise SourceError(f"{mode}-latest.json lists no scanners")
+        ok = [name for name in expected if status.get(name) == "ok"]
+        coverage: dict[str, Any] = {
+            "report_at": iso(parse_time(data["timestamp"])),
+            "expected": len(expected),
+            "ok": len(ok),
+            "ratio": round(len(ok) / len(expected), 4),
+            "not_ok": {n: _reason_code(status.get(n, "missing")) for n in expected if n not in ok},
+        }
+        images = (data.get("scanner_evidence") or {}).get("trivy-image")
+        if isinstance(images, dict) and "images_total" in images:
+            coverage["images"] = {
+                key: images.get(f"images_{key}")
+                for key in ("total", "scanned", "skipped", "failed")
+            }
+            coverage["images"]["skipped_by_reason"] = _count_reasons(images.get("skipped") or [])
+        return coverage
+    except SECTION_ERRORS as exc:
+        return unknown(str(exc))
+
+
+def watch_coverage(shared: dict[str, SharedFile]) -> dict[str, Any]:
+    early = shared["early-warning.json"]
+    try:
+        if early.error:
+            raise SourceError(shared_gap(early, "early-warning.json"))
+        coverage, feed = early.data["coverage_gaps"], early.data["feed_gaps"]
+        if not isinstance(coverage, list) or not isinstance(feed, list):
+            raise SourceError("early-warning.json gap lists are not lists")
+        return {
+            "generated_at": iso(parse_time(early.data["generated_at"])),
+            "coverage_gaps": len(coverage),
+            "coverage_gaps_by_reason": _count_reasons(coverage),
+            "feed_gaps": len(feed),
+            "feed_gaps_by_reason": _count_reasons(feed),
+        }
+    except SECTION_ERRORS as exc:
+        return unknown(str(exc))
+
+
+def scan_coverage(shared: dict[str, SharedFile]) -> dict[str, Any]:
+    return {
+        "basis": "scanners with scanner_status ok over scanners named in scanners_used or "
+        "scanner_status of the latest report",
+        "daily": report_coverage("daily", shared),
+        "weekly": report_coverage("weekly", shared),
+        "watch": watch_coverage(shared),
+    }
+
+
+# --- AI readiness ----------------------------------------------------------------------------
+
+
+def ai_readiness_share(prom: Prometheus, now: datetime) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "basis": "hardshell_watch_ai_ready sampled per watch run; a run with AI disabled "
+        "keeps the previous value in the Pushgateway",
+    }
+    for window, span in WINDOWS.items():
+        try:
+            runs = {
+                run: seen
+                for run, seen in watch_runs(prom, now - span, now).items()
+                if run >= (now - span).timestamp()
+            }
+            if not runs:
+                raise SourceError("no watch run in the window")
+            result = prom.range("hardshell_watch_ai_ready", now - span, now, RUN_STEP_SECONDS)
+            shares: dict[str, Any] = {}
+            for provider in AI_PROVIDERS:
+                ready = _samples([s for s in result if s["metric"].get("provider") == provider])
+                values = [ready[seen] for seen in runs.values() if seen in ready]
+                if not values:
+                    shares[provider] = unknown(
+                        f"no hardshell_watch_ai_ready{{provider={provider}}} sample for any run"
+                    )
+                    continue
+                ready_runs = sum(1 for v in values if v == 1)
+                shares[provider] = {
+                    "runs": len(values),
+                    "ready_runs": ready_runs,
+                    "share": round(ready_runs / len(values), 4),
+                    "runs_without_value": len(runs) - len(values),
+                }
+            out[window] = shares
+        except SECTION_ERRORS as exc:
+            out[window] = unknown(f"watch AI metrics: {exc}")
+    return out
+
+
+# --- scanner silent failure ------------------------------------------------------------------
+
+
+def scanner_findings(shared: dict[str, SharedFile]) -> dict[str, Any]:
+    """Per-scanner finding counts of the latest reports; stored for the next comparison."""
+    out: dict[str, Any] = {}
+    for mode in SCAN_SCHEDULE:
+        try:
+            data = _report(shared, mode)
+            status = data["scanner_status"]
+            counts = dict.fromkeys(set(status) | set(data.get("scanners_used") or []), 0)
+            findings = data["findings"]
+            if not isinstance(findings, list):
+                raise SourceError(f"{mode}-latest.json findings is not a list")
+            for finding in findings:
+                name = finding["scanner"]
+                counts[name] = counts.get(name, 0) + 1
+            out[mode] = {
+                "report_at": iso(parse_time(data["timestamp"])),
+                "scanners": {
+                    name: {"status": _reason_code(status.get(name)), "findings": count}
+                    for name, count in sorted(counts.items())
+                },
+            }
+        except SECTION_ERRORS as exc:
+            out[mode] = unknown(str(exc))
+    return out
+
+
+def _earlier_reports(history: History, mode: str, before: datetime) -> list[tuple[datetime, dict]]:
+    """Stored counts of reports older than `before`, oldest first, one per report."""
+    reports: dict[datetime, dict] = {}
+    for _, record in history.records:
+        try:
+            entry = record["scores"]["scanner_findings"][mode]
+            reported = parse_time(entry["report_at"])
+            scanners = {
+                name: (value["status"], int(value["findings"]))
+                for name, value in entry["scanners"].items()
+            }
+        except SECTION_ERRORS:
+            continue
+        if reported < before:
+            reports[reported] = scanners
+    return sorted(reports.items())
+
+
+def compare_scanner_counts(mode: str, current: dict[str, Any], history: History) -> dict[str, Any]:
+    if "gap" in current:
+        return unknown(current["gap"])
+    if history.error:
+        return unknown(history.error)
+    earlier = _earlier_reports(history, mode, parse_time(current["report_at"]))
+    if not earlier:
+        return unknown(f"no earlier record stores per-scanner counts of an older {mode} report")
+    compared, suspects = 0, []
+    for name, value in current["scanners"].items():
+        if value["status"] != "ok":
+            continue
+        # Baseline: the newest older report in which this scanner ran ok.
+        baseline = next(
+            ((at, s[name][1]) for at, s in reversed(earlier) if s.get(name, ("", 0))[0] == "ok"),
+            None,
+        )
+        if baseline is None:
+            continue
+        compared += 1
+        at, previous = baseline
+        count = value["findings"]
+        if previous > 0 and (count == 0 or (previous - count) / previous > FINDING_DROP_SHARE):
+            suspects.append(
+                {"scanner": name, "previous": previous, "current": count, "previous_at": iso(at)}
+            )
+    last_at, last = earlier[-1]
+    return {
+        "report_at": current["report_at"],
+        "compared": compared,
+        "suspects": suspects,
+        "no_longer_reported": sorted(set(last) - set(current["scanners"])),
+        "previous_report_at": iso(last_at),
+    }
+
+
+def silent_failure_check(counts: dict[str, Any], history: History) -> dict[str, Any]:
+    return {
+        "basis": "a scanner reported ok with 0 findings, or more than 90% fewer, than in the "
+        "newest older report where it ran ok (and had findings)",
+        **{mode: compare_scanner_counts(mode, counts[mode], history) for mode in SCAN_SCHEDULE},
+    }
+
+
+# --- case reversal ---------------------------------------------------------------------------
+
+
+def case_reversal(
+    cases: dict[str, Any], history: History, shared: dict[str, SharedFile], now: datetime
+) -> dict[str, Any]:
+    if "gap" in cases:
+        return unknown(cases["gap"])
+    if history.error:
+        return unknown(history.error)
+    # One hour of slack keeps the record made exactly seven days ago despite timer jitter.
+    cutoff = now - WINDOWS["last_7d"] - timedelta(hours=1)
+    snapshots: list[tuple[datetime, dict[str, str]]] = []
+    for moment, record in history.records:
+        if moment < cutoff:
+            continue
+        try:
+            statuses = record["scores"]["cases"]["case_status"]
+            snapshots.append((moment, {str(k): str(v) for k, v in statuses.items()}))
+        except SECTION_ERRORS:
+            continue
+    if not snapshots:
+        return unknown("no earlier record from the last 7 days stores case_status")
+    snapshots.append((now, cases["case_status"]))
+
+    sequences: dict[str, list[str]] = {}
+    for _, statuses in snapshots:
+        for case_id, status in statuses.items():
+            sequences.setdefault(case_id, []).append(status)
+    comparable = {k: v for k, v in sequences.items() if len(v) > 1}
+    if not comparable:
+        return unknown("no case appears in two records from the last 7 days")
+
+    transitions: dict[tuple[str, str], int] = {}
+    changed, flagged, reversed_ids = 0, 0, []
+    for case_id, sequence in comparable.items():
+        moves = [(a, b) for a, b in zip(sequence, sequence[1:], strict=False) if a != b]
+        changed += bool(moves)
+        for move in moves:
+            transitions[move] = transitions.get(move, 0) + 1
+        if any(status in FLAGGED_STATUSES for status in sequence):
+            flagged += 1
+            if sequence[-1] == "not_affected":
+                reversed_ids.append(case_id)
+
+    reasons = {
+        case["case_id"]: case.get("reason") or "none"
+        for case in shared["early-warning.json"].data["cases"]
+    }
+    by_reason: dict[str, int] = {}
+    for case_id in reversed_ids:
+        reason = reasons.get(case_id, "case_no_longer_present")
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+    return {
+        "window_start": iso(snapshots[0][0]),
+        "records_used": len(snapshots) - 1,
+        "records_unreadable": history.unreadable,
+        "cases_compared": len(comparable),
+        "cases_changed": changed,
+        "changed_share": round(changed / len(comparable), 4),
+        "transitions": [
+            {"from": a, "to": b, "count": n} for (a, b), n in sorted(transitions.items())
+        ],
+        # Spec section 1.1: flagged cases that moved to not_affected.
+        "flagged_cases": flagged,
+        "reversed_to_not_affected": len(reversed_ids),
+        "reversal_rate": round(len(reversed_ids) / flagged, 4)
+        if flagged
+        else unknown("no case was actionable or potentially_affected in the window"),
+        "reversed_by_reason": dict(sorted(by_reason.items())),
+    }
+
+
+# --- alert false-alarm proxy -----------------------------------------------------------------
+
+
+def short_episodes(result: list[dict[str, Any]], start: float, end: float) -> list[dict[str, Any]]:
+    step = RUN_STEP_SECONDS
+    totals: dict[str, dict[str, int]] = {}
+    for series in result:
+        name = series["metric"].get("alertname", "unknown")
+        runs: list[list[float]] = []
+        for stamp in sorted(float(sample[0]) for sample in series["values"]):
+            if runs and stamp - runs[-1][1] <= step * 1.5:
+                runs[-1][1] = stamp
+            else:
+                runs.append([stamp, stamp])
+        for first, last in runs:
+            total = totals.setdefault(name, {"episodes": 0, "resolved": 0, "short": 0})
+            total["episodes"] += 1
+            if end - last <= step * 1.5:  # still firing
+                continue
+            seconds = last - first + step
+            # Began before the window: the length is unknown unless it is already long.
+            if first - start < step and seconds <= SHORT_EPISODE_SECONDS:
+                continue
+            total["resolved"] += 1
+            total["short"] += seconds <= SHORT_EPISODE_SECONDS
+    return [
+        {
+            "alertname": name,
+            "episodes": t["episodes"],
+            "resolved": t["resolved"],
+            "resolved_within_15m": t["short"],
+            "share": round(t["short"] / t["resolved"], 4) if t["resolved"] else "unknown",
+        }
+        for name, t in sorted(totals.items())
+    ]
+
+
+def false_alarm_proxy(prom: Prometheus, now: datetime) -> dict[str, Any]:
+    start = now - WINDOWS["last_7d"]
+    try:
+        result = prom.range('ALERTS{alertstate="firing"}', start, now, RUN_STEP_SECONDS)
+        by_alert = short_episodes(result, start.timestamp(), now.timestamp())
+    except SECTION_ERRORS as exc:
+        return unknown(f"ALERTS range query failed: {exc}")
+    resolved = sum(a["resolved"] for a in by_alert)
+    short = sum(a["resolved_within_15m"] for a in by_alert)
+    return {
+        "basis": "proxy, not an owner label: firing episodes of the last 7 days that resolved "
+        "within 15 minutes",
+        "resolved_episodes": resolved,
+        "resolved_within_15m": short,
+        "share": round(short / resolved, 4)
+        if resolved
+        else unknown("no alert episode resolved in the window"),
+        "by_alert": by_alert,
+    }
+
+
 UNSCORED = {
-    "case_reversal_rate": "needs case status across runs; early-warning.json is overwritten each "
-    "run. This record stores case_status so the rate can be computed from accumulated records",
-    "case_confirmation_rate": "needs case status across runs plus owner action; see "
-    "case_reversal_rate and the Orca item gap",
+    "case_confirmation_rate": "needs the owner action (Orca item answer, playbook applied), which "
+    "this script cannot read; status moves to actionable are in case_reversal_rate.transitions",
     "advisory_miss": "needs Orca or Linear text that cites an advisory id; not readable here",
-    "kev_real_vs_stale": "needs per-finding history; only the latest daily and weekly report "
-    "are shared",
-    "alert_false_alarm_rate": "needs Orca item outcome labels; there is no durable export "
-    "(spec section 1.1 gap). Alert volume is recorded as a proxy input only",
-    "action_rate": "needs Orca item state and answers; no durable export (spec section 1.2 gap)",
-    "ignored_deferred_autoclosed": "needs Orca item state; no durable export "
-    "(spec section 1.2 gap)",
+    "kev_real_vs_stale": "needs which KEV ids were known earlier and whether the asset still runs; "
+    "only the latest reports are shared and records do not store KEV ids or asset presence",
+    "action_rate": "needs Orca item state and answers; there is no export file and this script "
+    "does not call the Orca CLI (spec section 1.2 gap)",
+    "ignored_deferred_autoclosed": "needs Orca item state and answers; there is no export file "
+    "and this script does not call the Orca CLI (spec section 1.2 gap)",
     "time_to_acknowledge": "needs Orca or Linear comment timestamps; the owner ack is not "
     "readable here (Discord is not readable at all)",
     "noise_per_owner_decision": "needs Orca items and Discord counts; neither is readable here",
-    "scanner_silent_failure_cross_check": "not implemented in v0; needs consecutive-run "
-    "per-scanner finding counts, which the shared files do not retain",
-    "scan_delay": "source exists (report timestamp, elapsed_seconds) but is not implemented in v0",
-    "scan_coverage": "source exists (trivy-image counts, coverage_gaps) but is not "
-    "implemented in v0",
-    "ai_readiness_share": "source exists (early-warning.json ai_readiness) but is not "
-    "implemented in v0",
 }
+# Computed since they were listed under unscored; the keys stay so old readers still find them.
+MOVED_FROM_UNSCORED = (
+    "case_reversal_rate",
+    "alert_false_alarm_rate",
+    "scanner_silent_failure_cross_check",
+    "scan_delay",
+    "scan_coverage",
+    "ai_readiness_share",
+)
+
+
+def unscored_section() -> dict[str, Any]:
+    section: dict[str, Any] = {name: unknown(gap) for name, gap in UNSCORED.items()}
+    for name in MOVED_FROM_UNSCORED:
+        section[name] = {"value": "moved", "see": f"scores.{name}"}
+    return section
 
 
 def collect_gaps(node: Any, path: str = "") -> list[dict[str, str]]:
@@ -556,6 +1042,7 @@ def build_record(
     alertmanager: str = DEFAULT_ALERTMANAGER,
     timeout: float = DEFAULT_TIMEOUT,
     now: datetime | None = None,
+    history_dir: Path | None = None,
 ) -> dict[str, Any]:
     now = (now or datetime.now(UTC)).astimezone(UTC).replace(microsecond=0)
     for url in (prometheus, alertmanager):
@@ -563,7 +1050,11 @@ def build_record(
     prom = Prometheus(fetch, prometheus, timeout)
     shared = load_shared(shared_dir)
 
+    history = load_history(history_dir, now)
+
     volume = alert_volume(prom, now)
+    cases = case_counts(shared, now)
+    findings = scanner_findings(shared)
     scores: dict[str, Any] = {
         "source_inventory": source_inventory(prom, fetch, alertmanager, timeout, now, shared),
         "production_tree": production_tree(shared),
@@ -577,8 +1068,15 @@ def build_record(
             "chronic": chronic_alerts(prom, now),
             "alertmanager_now": alertmanager_snapshot(fetch, alertmanager, timeout),
         },
-        "cases": case_counts(shared, now),
-        "unscored": {name: unknown(gap) for name, gap in UNSCORED.items()},
+        "cases": cases,
+        "scan_delay": scan_delay(prom, shared, now),
+        "scan_coverage": scan_coverage(shared),
+        "ai_readiness_share": ai_readiness_share(prom, now),
+        "scanner_findings": findings,
+        "scanner_silent_failure_cross_check": silent_failure_check(findings, history),
+        "case_reversal_rate": case_reversal(cases, history, shared, now),
+        "alert_false_alarm_rate": false_alarm_proxy(prom, now),
+        "unscored": unscored_section(),
     }
     return {
         "schema": SCHEMA,
@@ -642,6 +1140,7 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = http_fetch) -> int:
         prometheus=args.prometheus,
         alertmanager=args.alertmanager,
         timeout=args.timeout,
+        history_dir=out_dir,
     )
     print(json.dumps(record, indent=2, ensure_ascii=False))
     if out_dir is not None:

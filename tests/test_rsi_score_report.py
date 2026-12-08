@@ -103,7 +103,8 @@ class FakeHttp:
 
     @staticmethod
     def _range(params: dict[str, str]) -> dict[str, Any]:
-        assert params["query"] == 'ALERTS{alertstate="firing"}'
+        if params["query"] != 'ALERTS{alertstate="firing"}':
+            return matrix()  # no watch history unless a test provides it
         span = float(params["end"]) - float(params["start"])
         # One alert fired in two separate runs (3 and 2 samples) over the last 24 hours.
         day = [
@@ -333,7 +334,9 @@ def test_unscored_items_are_unknown_with_a_reason(tmp_path):
     record = build(make_shared(tmp_path))
     unscored = record["scores"]["unscored"]
     assert {"case_reversal_rate", "time_to_acknowledge", "alert_false_alarm_rate"} <= set(unscored)
-    for value in unscored.values():
+    for name, value in unscored.items():
+        if name in sr.MOVED_FROM_UNSCORED:
+            continue
         assert set(value) == {"value", "gap"}
         assert value["value"] == "unknown" and value["gap"]
     assert "unscored.time_to_acknowledge" in gap_paths(record)
@@ -649,3 +652,394 @@ def test_script_has_no_third_party_or_write_imports():
     source = SCRIPT.read_text()
     for banned in ("import requests", "import httpx", "import subprocess", "import socket"):
         assert banned not in source
+
+
+# --- scan delay ---
+
+
+def valued(*items: tuple[dict[str, str], list[tuple[float, float]]]) -> dict[str, Any]:
+    result = [{"metric": m, "values": [[at, str(v)] for at, v in pairs]} for m, pairs in items]
+    return {"status": "success", "data": {"resultType": "matrix", "result": result}}
+
+
+def with_watch_runs(http: FakeHttp, ages: list[int], ready: dict[str, list[int]]) -> FakeHttp:
+    """Watch runs `ages` seconds before NOW (oldest first), each seen 60 s after it ran."""
+    runs = [NOW.timestamp() - age for age in ages]
+    seen = [run + 60 for run in runs]
+    http.overrides["hardshell_watch_last_run_timestamp"] = valued(
+        ({"job": "hardshell_watch"}, list(zip(seen, runs, strict=True)))
+    )
+    http.overrides["hardshell_watch_ai_ready"] = valued(
+        *(
+            ({"provider": name}, list(zip(seen[len(seen) - len(vs) :], vs, strict=True)))
+            for name, vs in ready.items()
+        )
+    )
+    return http
+
+
+class RangeOnly(FakeHttp):
+    """Overrides apply to range queries only, so the instant queries keep working."""
+
+    def __call__(self, url: str, timeout: float) -> bytes:
+        overrides = self.overrides
+        if urlsplit(url).path != "/api/v1/query_range":
+            self.overrides = {}
+        try:
+            return super().__call__(url, timeout)
+        finally:
+            self.overrides = overrides
+
+
+def test_scheduled_slot_is_the_latest_jst_start():
+    # NOW is Saturday 2026-12-05 09:00 JST.
+    assert sr.scheduled_slot("daily", NOW) == datetime(2026, 12, 4, 21, 0, tzinfo=UTC)
+    assert sr.scheduled_slot("weekly", NOW) == datetime(2026, 11, 28, 22, 0, tzinfo=UTC)
+    just_before = datetime(2026, 12, 5, 20, 59, tzinfo=UTC)  # Sunday 05:59 JST
+    assert sr.scheduled_slot("daily", just_before) == datetime(2026, 12, 4, 21, 0, tzinfo=UTC)
+    sunday_0630 = datetime(2026, 12, 5, 21, 30, tzinfo=UTC)
+    assert sr.scheduled_slot("weekly", sunday_0630) == datetime(2026, 11, 28, 22, 0, tzinfo=UTC)
+
+
+def test_scan_delay_from_report_timestamps(tmp_path):
+    delay = build(make_shared(tmp_path))["scores"]["scan_delay"]
+    # The daily report is 18 h before NOW: 15:00 JST on 12-04, 9 h after the 06:00 slot.
+    assert delay["daily"]["scheduled_at"] == "2026-12-03T21:00:00Z"
+    assert delay["daily"]["delay_seconds"] == 9 * 3600
+    assert delay["daily"]["latest_due_at"] == "2026-12-04T21:00:00Z"
+    assert delay["daily"]["latest_due_reported"] is False
+    assert delay["daily"]["seconds_since_latest_due"] == 3 * 3600
+    # The weekly report is 8 days old: Friday 09:00 JST, 5 days after Sunday 07:00.
+    assert delay["weekly"]["delay_seconds"] == 5 * 86400 + 2 * 3600
+    assert delay["weekly"]["latest_due_reported"] is False
+
+
+def test_watch_interval_against_the_30_minute_schedule(tmp_path):
+    http = with_watch_runs(RangeOnly(), [90000, 20000, 5600, 3800, 2000, 200], {})
+    watch = build(make_shared(tmp_path), http)["scores"]["scan_delay"]["watch"]
+    assert watch["schedule_seconds"] == 1800
+    day = watch["last_24h"]
+    assert day["runs"] == 5  # the run 25 h ago only opens the first interval
+    assert day["max_interval_seconds"] == 70000
+    assert day["median_interval_seconds"] == 1800
+    assert day["median_minus_schedule_seconds"] == 0
+    assert day["intervals_over_twice_schedule"] == 2
+
+
+def test_scan_delay_missing_inputs_are_gaps(tmp_path):
+    record = build(make_shared(tmp_path, omit=("daily-latest.json",)))
+    delay = record["scores"]["scan_delay"]
+    assert delay["daily"]["value"] == "unknown" and "missing" in delay["daily"]["gap"]
+    assert delay["watch"]["last_24h"]["value"] == "unknown"
+    assert "delay_seconds" in delay["weekly"]
+    assert {"scan_delay.daily", "scan_delay.watch.last_24h"} <= gap_paths(record)
+
+
+# --- scan coverage ---
+
+
+def test_scan_coverage_counts_ok_scanners_and_watch_gaps(tmp_path):
+    shared = make_shared(tmp_path)
+    write_json(
+        shared / "weekly-latest.json",
+        {
+            "timestamp": iso(timedelta(days=1)),
+            "status": "partial",
+            "scanners_used": ["system", "trivy-image", "lynis"],
+            "scanner_status": {"system": "ok", "trivy-image": "ok", "nuclei": "unavailable"},
+            "scanner_evidence": {
+                "trivy-image": {
+                    "images_total": 4,
+                    "images_scanned": 2,
+                    "images_skipped": 2,
+                    "images_failed": 0,
+                    "skipped": [
+                        {"image_ref": "registry/private:1", "reason": "budget_exhausted"},
+                        {"image_ref": "registry/private:2", "reason": "timeout"},
+                    ],
+                }
+            },
+            "findings": [],
+        },
+    )
+    record = build(shared)
+    coverage = record["scores"]["scan_coverage"]
+    assert coverage["daily"]["expected"] == 2 and coverage["daily"]["ok"] == 1
+    assert coverage["daily"]["ratio"] == 0.5
+    assert coverage["daily"]["not_ok"] == {"trivy": "failed"}
+    weekly = coverage["weekly"]
+    assert (weekly["expected"], weekly["ok"]) == (4, 2)
+    assert weekly["not_ok"] == {"lynis": "missing", "nuclei": "unavailable"}
+    assert weekly["images"] == {
+        "total": 4,
+        "scanned": 2,
+        "skipped": 2,
+        "failed": 0,
+        "skipped_by_reason": {"budget_exhausted": 1, "timeout": 1},
+    }
+    assert coverage["watch"]["coverage_gaps"] == 1
+    assert coverage["watch"]["coverage_gaps_by_reason"] == {"budget_exhausted": 1}
+    assert coverage["watch"]["feed_gaps"] == 0
+    assert "registry/private" not in json.dumps(record)
+
+
+def test_scan_coverage_missing_inputs_are_gaps(tmp_path):
+    shared = make_shared(tmp_path, omit=("daily-latest.json",))
+    write_json(shared / "weekly-latest.json", {"timestamp": iso(timedelta(days=1))})
+    write_json(shared / "early-warning.json", {"generated_at": iso(timedelta(hours=1))})
+    record = build(shared)
+    for part in ("daily", "weekly", "watch"):
+        assert record["scores"]["scan_coverage"][part]["value"] == "unknown"
+        assert f"scan_coverage.{part}" in gap_paths(record)
+
+
+# --- AI readiness ---
+
+
+def test_ai_readiness_share_per_provider_and_window(tmp_path):
+    http = with_watch_runs(
+        RangeOnly(),
+        [200000, 7200, 5400, 3600, 1800],
+        {"jev": [0, 0, 0, 0], "llm": [1, 0, 1, 1]},
+    )
+    share = build(make_shared(tmp_path), http)["scores"]["ai_readiness_share"]
+    assert share["last_24h"]["llm"] == {
+        "runs": 4,
+        "ready_runs": 3,
+        "share": 0.75,
+        "runs_without_value": 0,
+    }
+    assert share["last_24h"]["jev"]["share"] == 0.0  # a real zero: four runs, none ready
+    assert share["last_7d"]["llm"]["runs"] == 4
+    assert share["last_7d"]["llm"]["runs_without_value"] == 1
+
+
+def test_ai_readiness_missing_metrics_are_gaps(tmp_path):
+    shared = make_shared(tmp_path)
+    none = build(shared)
+    assert none["scores"]["ai_readiness_share"]["last_24h"]["value"] == "unknown"
+
+    http = with_watch_runs(RangeOnly(), [3600, 1800], {"llm": [1, 1]})
+    one = build(shared, http)["scores"]["ai_readiness_share"]
+    assert one["last_24h"]["jev"]["value"] == "unknown"
+    assert one["last_24h"]["llm"]["share"] == 1.0
+
+    down = build(shared, FakeHttp(prometheus=False))["scores"]["ai_readiness_share"]
+    assert down["last_7d"]["value"] == "unknown"
+
+
+# --- accumulated records: scanner counts and case reversal ---
+
+
+def put_record(
+    out: Path,
+    age: timedelta,
+    *,
+    counts: dict[str, tuple[str, int]] | None = None,
+    report_age: timedelta | None = None,
+    case_status: dict[str, str] | None = None,
+) -> None:
+    out.mkdir(exist_ok=True)
+    scores: dict[str, Any] = {}
+    if counts is not None:
+        scores["scanner_findings"] = {
+            "daily": {
+                "report_at": iso(report_age if report_age is not None else age),
+                "scanners": {k: {"status": s, "findings": n} for k, (s, n) in counts.items()},
+            }
+        }
+    if case_status is not None:
+        scores["cases"] = {"case_status": case_status}
+    stamp = (NOW - age).astimezone(sr.JST).strftime("%Y%m%d")
+    write_json(
+        out / f"rsi-score-{stamp}.json",
+        {"schema": sr.SCHEMA, "generated_at": iso(age), "scores": scores},
+    )
+
+
+def build_with_history(shared: Path, out: Path) -> dict[str, Any]:
+    return sr.build_record(
+        fetch=FakeHttp(),
+        shared_dir=shared,
+        prometheus=PROM,
+        alertmanager=AM,
+        now=NOW,
+        history_dir=out,
+    )
+
+
+def daily_report(shared: Path, status: dict[str, str], counts: dict[str, int]) -> None:
+    findings = [{"scanner": name, "id": "x"} for name, n in counts.items() for _ in range(n)]
+    write_json(
+        shared / "daily-latest.json",
+        {
+            "timestamp": iso(timedelta(hours=3)),
+            "status": "complete",
+            "scanners_used": list(status),
+            "scanner_status": status,
+            "findings": findings,
+        },
+    )
+
+
+def test_scanner_finding_counts_are_stored_in_the_record(tmp_path):
+    shared = make_shared(tmp_path)
+    daily_report(shared, {"system": "ok", "ssl": "ok"}, {"system": 3})
+    stored = build(shared)["scores"]["scanner_findings"]["daily"]
+    assert stored["scanners"] == {
+        "ssl": {"status": "ok", "findings": 0},
+        "system": {"status": "ok", "findings": 3},
+    }
+
+
+def test_silent_failure_flags_ok_scanners_that_dropped(tmp_path):
+    shared, out = make_shared(tmp_path), tmp_path / "out"
+    names = ["zeroed", "dropped", "ninety", "steady", "was_zero", "broken"]
+    status = dict.fromkeys(names, "ok") | {"broken": "failed"}
+    daily_report(shared, status, {"dropped": 9, "ninety": 10, "steady": 100})
+    previous = {name: ("ok", 100) for name in names} | {"was_zero": ("ok", 0), "gone": ("ok", 5)}
+    put_record(out, timedelta(days=2), counts=previous)
+    # A rerun that stored the current report is not a baseline for itself.
+    put_record(out, timedelta(hours=1), counts={"zeroed": ("ok", 0)}, report_age=timedelta(hours=3))
+    check = build_with_history(shared, out)["scores"]["scanner_silent_failure_cross_check"]
+    daily = check["daily"]
+    assert [(s["scanner"], s["previous"], s["current"]) for s in daily["suspects"]] == [
+        ("dropped", 100, 9),
+        ("zeroed", 100, 0),
+    ]
+    assert daily["compared"] == 5  # the failed scanner is not compared
+    assert daily["no_longer_reported"] == ["gone"]
+    assert check["weekly"]["value"] == "unknown"  # no stored weekly counts
+
+
+def test_silent_failure_baseline_skips_a_failed_run(tmp_path):
+    shared, out = make_shared(tmp_path), tmp_path / "out"
+    daily_report(shared, {"trivy": "ok"}, {})
+    put_record(out, timedelta(days=2), counts={"trivy": ("ok", 50)})
+    put_record(out, timedelta(days=1), counts={"trivy": ("failed", 0)})
+    check = build_with_history(shared, out)["scores"]["scanner_silent_failure_cross_check"]
+    assert check["daily"]["suspects"][0]["previous"] == 50
+
+
+def test_history_scores_without_history_are_gaps(tmp_path):
+    shared = make_shared(tmp_path)
+    for record in (build(shared), build_with_history(shared, tmp_path / "absent")):
+        scores = record["scores"]
+        assert scores["scanner_silent_failure_cross_check"]["daily"]["value"] == "unknown"
+        assert scores["case_reversal_rate"]["value"] == "unknown"
+        assert "case_reversal_rate" in gap_paths(record)
+
+
+def test_old_and_corrupt_records_are_tolerated(tmp_path):
+    shared, out = make_shared(tmp_path), tmp_path / "out"
+    put_record(out, timedelta(days=1))  # a v0 record without the new fields
+    (out / "rsi-score-20261201.json").write_text("{not json", encoding="utf-8")
+    write_json(out / "rsi-score-20261202.json", ["not", "a", "record"])
+    scores = build_with_history(shared, out)["scores"]
+    assert scores["scanner_silent_failure_cross_check"]["daily"]["value"] == "unknown"
+    assert scores["case_reversal_rate"]["value"] == "unknown"
+
+
+def test_case_reversal_from_accumulated_case_status(tmp_path):
+    shared, out = make_shared(tmp_path), tmp_path / "out"
+    # Current: c1, c2 needs_evidence; c3 potentially_affected; c4 not_affected.
+    put_record(out, timedelta(days=9), case_status={"c1": "actionable"})  # outside the window
+    put_record(
+        out,
+        timedelta(days=7, seconds=30),
+        case_status={"c1": "needs_evidence", "c3": "needs_evidence", "c4": "actionable"},
+    )
+    put_record(
+        out,
+        timedelta(days=1),
+        case_status={"c1": "needs_evidence", "c3": "potentially_affected", "c4": "actionable"},
+    )
+    score = build_with_history(shared, out)["scores"]["case_reversal_rate"]
+    assert score["records_used"] == 2
+    assert score["cases_compared"] == 3  # c2 is new
+    assert score["cases_changed"] == 2
+    assert score["changed_share"] == 0.6667
+    assert score["transitions"] == [
+        {"from": "actionable", "to": "not_affected", "count": 1},
+        {"from": "needs_evidence", "to": "potentially_affected", "count": 1},
+    ]
+    assert score["flagged_cases"] == 2
+    assert score["reversed_to_not_affected"] == 1
+    assert score["reversal_rate"] == 0.5
+    assert score["reversed_by_reason"] == {"none": 1}
+
+
+def test_case_reversal_without_current_cases_is_a_gap(tmp_path):
+    out = tmp_path / "out"
+    put_record(out, timedelta(days=1), case_status={"c1": "actionable"})
+    shared = make_shared(tmp_path, omit=("early-warning.json",))
+    score = build_with_history(shared, out)["scores"]["case_reversal_rate"]
+    assert score["value"] == "unknown" and "early-warning.json" in score["gap"]
+
+
+def test_main_out_compares_against_its_own_earlier_records(tmp_path, capsys):
+    shared, out = make_shared(tmp_path), tmp_path / "records"
+    out.mkdir()
+    write_json(
+        out / "rsi-score-20200101.json",
+        {
+            "schema": sr.SCHEMA,
+            "generated_at": (datetime.now(UTC) - timedelta(days=1)).isoformat(),
+            "scores": {"cases": {"case_status": {"c3": "needs_evidence"}}},
+        },
+    )
+    code, text, _ = run_main(capsys, FakeHttp(), "--shared-dir", str(shared), "--out", str(out))
+    assert code == 0
+    assert json.loads(text)["scores"]["case_reversal_rate"]["cases_changed"] == 1
+
+
+# --- alert false-alarm proxy ---
+
+
+def test_short_resolved_episodes_by_alert_name(tmp_path):
+    def run(start_ago: timedelta, count: int) -> list[float]:
+        return samples(start_ago, count, step=60)
+
+    http = RangeOnly()
+    http.overrides['ALERTS{alertstate="firing"}'] = matrix(
+        # 15 minutes (short), 16 minutes (long), and one still firing.
+        ({"alertname": "Flap"}, run(timedelta(days=2), 15) + run(timedelta(days=1), 16)),
+        ({"alertname": "Flap", "name": "b"}, run(timedelta(minutes=5), 6)),
+        # Already firing at the window start: the length is unknown, so not counted.
+        ({"alertname": "Old"}, run(timedelta(days=7), 3)),
+    )
+    score = build(make_shared(tmp_path), http)["scores"]["alert_false_alarm_rate"]
+    assert score["by_alert"] == [
+        {"alertname": "Flap", "episodes": 3, "resolved": 2, "resolved_within_15m": 1, "share": 0.5},
+        {
+            "alertname": "Old",
+            "episodes": 1,
+            "resolved": 0,
+            "resolved_within_15m": 0,
+            "share": "unknown",
+        },
+    ]
+    assert score["resolved_episodes"] == 2 and score["share"] == 0.5
+    assert "proxy" in score["basis"]
+
+
+def test_false_alarm_proxy_gaps(tmp_path):
+    shared = make_shared(tmp_path)
+    down = build(shared, FakeHttp(prometheus=False))
+    assert down["scores"]["alert_false_alarm_rate"]["value"] == "unknown"
+    assert "alert_false_alarm_rate" in gap_paths(down)
+
+    http = RangeOnly()
+    http.overrides['ALERTS{alertstate="firing"}'] = matrix()
+    quiet = build(shared, http)["scores"]["alert_false_alarm_rate"]
+    assert quiet["share"]["value"] == "unknown"  # no episodes is not a zero rate
+
+
+def test_moved_scores_keep_their_unscored_keys(tmp_path):
+    record = build(make_shared(tmp_path))
+    unscored = record["scores"]["unscored"]
+    assert len(unscored) == 13
+    for name in sr.MOVED_FROM_UNSCORED:
+        assert unscored[name] == {"value": "moved", "see": f"scores.{name}"}
+        assert name in record["scores"]
+        assert f"unscored.{name}" not in gap_paths(record)
