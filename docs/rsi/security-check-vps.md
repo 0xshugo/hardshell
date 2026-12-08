@@ -202,7 +202,7 @@ This section describes how the data collection of §8 runs. It adds no behaviour
 What exists:
 - `docs/rsi/ledger.jsonl` — the §2 ledger. It was seeded on 2026-12-05 with the five owner-approved changes adopted on 2026-12-04/05, each as `proposed`, `approved` and `adopted` lines. The seed is retroactive: dates come from PR creation and merge, and every `baseline` is `unknown` (allowed at stage 0). Entries are only ever appended, by PR. A new RSI change adds its lines in the same PR as the change.
 - `scripts/rsi/validate_ledger.py [PATH]` — checks the ledger format (valid JSON per line, `rsi-YYYYMMDD-NNN` ids, allowed events, all §2 fields, boolean `reduces_detection`, event order per id). CI runs it through `tests/test_rsi_ledger.py`.
-- `scripts/rsi/score_report.py` — read-only, Python 3.12 stdlib only. It reads Prometheus `127.0.0.1:9099`, Alertmanager `127.0.0.1:9093` and `/var/lib/hardshell-shared/{early-warning,daily-latest,weekly-latest,version}.json`, and prints one `hardshell.rsi-score/v0` JSON record. Network access is 127.0.0.1 only, with timeouts. With `--out DIR` it also writes `DIR/rsi-score-YYYYMMDD.json` (JST date, mode 0600) and refuses production paths.
+- `scripts/rsi/score_report.py` — read-only, Python 3.12 stdlib only. It reads Prometheus `127.0.0.1:9099`, Alertmanager `127.0.0.1:9093` and `/var/lib/hardshell-shared/{early-warning,daily-latest,weekly-latest,version}.json`, plus the earlier records in its `--out` directory, and prints one `hardshell.rsi-score/v0` JSON record. Network access is 127.0.0.1 only, with timeouts. With `--out DIR` it also writes `DIR/rsi-score-YYYYMMDD.json` (JST date, mode 0600) and refuses production paths.
 
 How it runs:
 - The bot runs `python3 scripts/rsi/score_report.py --out "$HOME/rsi-scores"` once a day from its own Orca automation, in its workspace checkout of this repo. Records accrue under the bot's home. Nothing is written to `/var/lib/hardshell-shared`, `/home/shugo/hardshell` or any other production path.
@@ -214,6 +214,14 @@ What a record holds (§8 steps):
 2. `scores.scan_health` (§1.3): watch, daily and weekly freshness, last report, last success and `HardshellWatchStale` / `HardshellScanStale` fires.
 3. `scores.alert_volume` (§1.2): firing series, episodes and firing seconds by alertname and severity for 24 h and 7 d from `ALERTS`, chronic alerts (over 24 h and over 72 h) from `ALERTS_FOR_STATE`, and a current Alertmanager snapshot.
 4. `scores.cases` (§1.1): case counts by status and reason, plus each `case_id` with its status. This is the per-run snapshot that case reversal and confirmation need (§8 step 4); only counts and hashes are kept, not the file.
-5. Anything without a source (labels, owner ack time from Orca or Linear, Discord) is `{"value": "unknown", "gap": "<why>"}` under `scores.unscored`. The record also lists every gap in `gaps`. Labels (§8 step 5) are not part of this run.
+5. `scores.scan_delay` (§1.3): latest daily and weekly report timestamp minus the scheduled start (daily 06:00, Sunday 07:00 JST; the value includes the scan run time), and watch run intervals against the 30-minute schedule for 24 h and 7 d.
+6. `scores.scan_coverage` (§1.3): scanners `ok` over scanners named in the latest daily and weekly report, `trivy-image` image counts, and `coverage_gaps` / `feed_gaps` by reason.
+7. `scores.ai_readiness_share` (§1.3): share of watch runs in 24 h and 7 d with `hardshell_watch_ai_ready` 1, per provider (`jev`, `llm`).
+8. `scores.scanner_findings` and `scores.scanner_silent_failure_cross_check` (§1.3): per-scanner finding counts, and scanners reported `ok` whose count fell to 0 or by more than 90% against the newest older report where they ran `ok`.
+9. `scores.case_reversal_rate` (§1.1): from `case_status` in the records of the last 7 days: the share of cases that changed status with each from/to count, and the §1.1 reversal rate (flagged cases now `not_affected`). Changes between two records are not seen.
+10. `scores.alert_false_alarm_rate` (§1.1): **a proxy only** — the share of resolved firing episodes of the last 7 days that lasted 15 minutes or less, by alert name. It is not the §1.1 score, which needs owner or bot action and runbook labels.
+11. Anything without a source (labels, owner ack time from Orca or Linear, Discord) is `{"value": "unknown", "gap": "<why>"}` under `scores.unscored`. Keys of the scores computed in 5–10 stay there as `{"value": "moved", "see": "scores.<name>"}`. The record also lists every gap in `gaps`. Labels (§8 step 5) are not part of this run.
 
-Limits: the report computes no threshold and decides no stage change (§7). `scan_delay`, `scan_coverage` and `ai_readiness_share` have sources but are not computed in v0 and are listed as gaps. Changing the scoring itself is a PR approved only by the owner (§5).
+Items 8 and 9 compare against earlier records, so they are gaps without `--out` and until an older record holds the data.
+
+Limits: the report computes no threshold and decides no stage change (§7); the 90% and 15-minute cut-offs only select what is listed. Changing the scoring itself is a PR approved only by the owner (§5).
