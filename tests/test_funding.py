@@ -159,7 +159,14 @@ def test_watch_writes_budget_failure_and_keeps_detection_report(tmp_path, monkey
 
 def _watch_offline(tmp_path, monkeypatch):
     import hardshell.early_warning as warning
+    import hardshell.scan_restore as scan_restore
     from hardshell.intel import vendor
+
+    async def no_restore(url, reports_dir):
+        return [f"restore {url} {reports_dir.name}"]
+
+    # These tests set a Pushgateway URL: never reach a real one from here.
+    monkeypatch.setattr(scan_restore, "restore_scan_metrics", no_restore)
 
     async def intel(**kwargs):
         return {"advisories": [], "gaps": []}
@@ -193,6 +200,7 @@ def test_watch_pushes_ai_ready_and_exit_status_before_exiting_3(tmp_path, monkey
     ((url, report, kwargs),) = pushed
     assert url == "http://127.0.0.1:9091"
     assert kwargs == {"exit_status": 3}
+    assert "restore http://127.0.0.1:9091 reports" in result.output
     assert report["ai_readiness"]["jev"]["status"] == "unavailable"
     text = watch_metrics.format_watch_metrics(report, exit_status=3)
     assert 'hardshell_watch_ai_ready{provider="jev"} 0' in text

@@ -8,6 +8,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Scan staleness is still detected after a Pushgateway restart** (2026-12-10): the host rebooted
+  at 04:02, the Pushgateway keeps no persistence, and `hardshell_scan_timestamp{mode="weekly"}`
+  was gone until the next Sunday, so `HardshellScanStale` could not fire for it. Each
+  `hardshell watch` run now restores an absent `hardshell_scan_timestamp` /
+  `hardshell_scanner_ok` from the newest report in `reports/`, with the report's own timestamp.
+  Present series are never replaced; `bin/metrics.sh` takes the same `flock` on the report
+  directory. No root step: `sync-hardshell` is enough.
 - **trivy rootfs scan survives files that vanish mid-walk; failed scanners alert** (2026-12-07): a
   deleted SQLite `-shm` file (`~/.codex/goals_1.sqlite-shm`) aborted the whole daily rootfs scan
   (`scanner_status.trivy: failed`). The rootfs scan now passes `--skip-files` for

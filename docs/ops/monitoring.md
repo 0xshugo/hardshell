@@ -208,6 +208,12 @@ daily（26h 超）または weekly（8 日超）のスキャン結果が Pushgat
 mode ごとに括弧で独立判定しているので、ラベル `mode` を見ればどちらかわかる。root cron の
 `bin/scan.sh` エントリと最新の `reports/<mode>-*.json` を確認する。
 
+Pushgateway は永続化していないので、再起動（ホスト再起動を含む）で系列が消える。系列が無い間このアラートは鳴らないため、
+`hardshell watch` が毎回、消えている `hardshell_scan_timestamp` と `hardshell_scanner_ok` を `reports/` の最新レポートから
+戻す（`src/hardshell/scan_restore.py`）。時刻はレポート内の `timestamp` なので、古いスキャンは古いままでアラートが鳴る。
+系列があるときは何も push しない（`bin/metrics.sh` と同じロックで排他）。件数系（`hardshell_findings_total` など）は戻さず、
+次のスキャンで戻る。`Scan metrics not restored` / `restore skipped` は `journalctl -u hardshell-watch.service` で確認する。
+
 ### HardshellScannerFailed
 
 最新の daily / weekly スキャンで、あるスキャナ（ラベル `scanner`）が失敗し、そのスキャナの検出結果がレポートに
