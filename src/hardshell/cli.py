@@ -1141,7 +1141,7 @@ def _watch_php_policy(config_path):
 
 def _latest_image_scan(reports_dir: Path):
     """trivy-image evidence of the newest ``reports/weekly-YYYY-MM-DD.json`` (or None)."""
-    from hardshell.early_warning import image_scan_evidence
+    from hardshell.early_warning import load_image_scan_evidence
 
     try:
         candidates = sorted(reports_dir.glob("weekly-????-??-??.json"))
@@ -1150,7 +1150,7 @@ def _latest_image_scan(reports_dir: Path):
         latest = candidates[-1]
         if latest.stat().st_size > 256 * 1024 * 1024:
             return None
-        return image_scan_evidence(json.loads(latest.read_text()), source=latest.name)
+        return load_image_scan_evidence(latest)
     except (OSError, ValueError):
         return None
 
