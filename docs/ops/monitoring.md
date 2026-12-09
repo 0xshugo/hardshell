@@ -181,7 +181,8 @@ Tier とコマンドは [`runbook-alerts.md`](runbook-alerts.md#hardshellaiunava
 動いていても古い結果を見ることになる（2026-12-03〜05 に exit 3 で公開が止まった事故）。共有ステップが
 各 watch の後に `hardshell_shared_file_timestamp{file}`（共有ファイルの mtime = 元レポートの mtime）を
 Pushgateway（job `hardshell_share`）へ push する。`early-warning.json` は 2h 超、`daily-latest.json` は
-30h 超で発火する。
+30h 超、`weekly-latest.json` は 8d 超で発火する。上限（`HARDSHELL_SHARE_MAX_BYTES`、既定 256 MiB）を
+超えたレポートはコピーされないので、このアラートと `share_results` の `too_large` で分かる。
 
 ```bash
 jq '{watch, ai, shared_files, share_results}' /var/lib/hardshell-shared/version.json

@@ -8,6 +8,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A larger weekly report is still shared with orca-control** (2026-12-10): the share step skips a
+  file over its cap, the weekly report was already 116 MB against 128 MiB, and a skipped weekly
+  copy raised no alert. The default cap is now 256 MiB (`HARDSHELL_SHARE_MAX_BYTES`, the bound the
+  readers already use); reports are still copied whole with the same permissions, or not at all.
+  `HardshellSharedStale` now also fires for `weekly-latest.json` older than 8 days.
+  `score_report.py` reads the daily and weekly reports one finding at a time: on the same files its
+  peak fell from 495 MiB to 36 MiB. Needs `sudo operations/grant-orca-readonly.sh` (the helper is
+  a root-owned copy) and a rule merge on the host.
 - **`hardshell watch` no longer loads the weekly report whole** (2026-12-10): reading the ~110 MB
   report for the distro-nginx evidence peaked at about 450 MiB under the unit's `MemoryMax=512M`
   with `OOMPolicy=stop`, so a somewhat larger report would have stopped monitoring. The report is

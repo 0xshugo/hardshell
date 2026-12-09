@@ -33,8 +33,9 @@
 #   HARDSHELL_SHARED_DIR    /var/lib/hardshell-shared
 #   HARDSHELL_OWNER         owner of $HARDSHELL_HOME (shugo)
 #   HARDSHELL_SHARED_GROUP  orca-control
-#   HARDSHELL_SHARE_MAX_BYTES  per-file size cap (default 128 MiB; daily reports
-#                              are ~27 MB in production)
+#   HARDSHELL_SHARE_MAX_BYTES  per-file size cap (default 256 MiB, the same bound the
+#                              readers use; weekly reports are ~116 MB in production).
+#                              A file over it is not copied at all, never truncated.
 #   HARDSHELL_PUSHGATEWAY_URL  the watch unit's own setting (30-metrics.conf); unset = no push
 #   HARDSHELL_SHARE_CURL       curl binary used for the push (default curl; tests replace it)
 #
@@ -52,8 +53,8 @@ REPORT_DIR="${HARDSHELL_REPORT_DIR:-$HARDSHELL_HOME/reports}"
 SHARED_DIR="${HARDSHELL_SHARED_DIR:-/var/lib/hardshell-shared}"
 OWNER="${HARDSHELL_OWNER:-$(stat -c %U "$HARDSHELL_HOME" 2>/dev/null || echo shugo)}"
 SHARED_GROUP="${HARDSHELL_SHARED_GROUP:-orca-control}"
-MAX_BYTES="${HARDSHELL_SHARE_MAX_BYTES:-134217728}"
-[[ "$MAX_BYTES" =~ ^[0-9]+$ ]] || MAX_BYTES=134217728
+MAX_BYTES="${HARDSHELL_SHARE_MAX_BYTES:-268435456}"
+[[ "$MAX_BYTES" =~ ^[0-9]+$ ]] || MAX_BYTES=268435456
 SHARED_NAMES=(early-warning.json daily-latest.json weekly-latest.json)
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
