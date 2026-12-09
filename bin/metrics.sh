@@ -54,6 +54,14 @@ SCANNER_OK_METRICS=$(jq -r '
 
 SCAN_TS=$(jq -r '.timestamp' "$JSON_FILE" | xargs -I{} date -d {} +%s 2>/dev/null || date +%s)
 
+# `hardshell watch` restores a lost scan series (src/hardshell/scan_restore.py) while holding
+# this lock on the report directory, so it cannot overwrite this newer push with older values.
+# The lock never blocks a push for good.
+if command -v flock >/dev/null 2>&1; then
+  exec 9<"$(dirname "$JSON_FILE")"
+  flock -w 30 9 || echo "WARN: metrics lock busy; pushing anyway" >&2
+fi
+
 {
   # Status
   echo "# HELP hardshell_status 0=OK, 1=Critical/High found"

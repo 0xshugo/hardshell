@@ -1343,6 +1343,11 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
 
         if not await push_watch_metrics(result, pushgateway_url, exit_status=exit_status):
             console.print("[yellow]Pushgateway metrics push skipped/failed[/yellow]")
+        from hardshell.scan_restore import restore_scan_metrics
+
+        # A Pushgateway restart drops the scan series until the next scan; put them back.
+        for note in await restore_scan_metrics(pushgateway_url, _guardian_root() / "reports"):
+            console.print(note)
     for note in notes:
         console.print(note)
     if exit_status:
