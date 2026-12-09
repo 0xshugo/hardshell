@@ -10,8 +10,10 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from hardshell.intel.vendor import VERSION, nginx_version_affected
+from hardshell.report_stream import read_report
 
 NGINX_VERSION_LINE = re.compile(r"nginx/(\d+\.\d+\.\d+)", re.I)
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -803,6 +805,57 @@ def _php_cases(asset, advisories, now):
     return cases
 
 
+class _ImageScanEvidence:
+    """Collects :func:`image_scan_evidence` one finding at a time."""
+
+    def __init__(self) -> None:
+        self.scanned: set[str] = set()
+        self.packages: dict[str, dict[str, str]] = {}
+        self.findings: dict[str, dict[str, list[dict]]] = {}
+
+    def add(self, finding) -> None:
+        if not isinstance(finding, dict) or finding.get("scanner") != "trivy-image":
+            return
+        meta = finding.get("metadata") or {}
+        image_id = meta.get("image_id")
+        if not isinstance(image_id, str) or not DIGEST.fullmatch(image_id):
+            return
+        self.scanned.add(image_id)
+        if str(meta.get("target_type") or "").lower() not in DISTRO_TARGET_TYPES:
+            return
+        package = str(finding.get("affected") or "").split(" (", 1)[0]
+        if not DISTRO_NGINX_PACKAGES.fullmatch(package):
+            return
+        installed = finding.get("current_version")
+        if isinstance(installed, str):
+            self.packages.setdefault(image_id, {})[package] = installed
+        self.findings.setdefault(image_id, {}).setdefault(str(finding.get("id")), []).append(
+            {
+                "package": package,
+                "installed": installed,
+                "fixed": finding.get("fixed_version") or None,
+            }
+        )
+
+    def result(self, report: dict | None, source: str | None) -> dict | None:
+        """``report`` supplies the scan status and any findings not already added."""
+        if not isinstance(report, dict):
+            return None
+        if (report.get("scanner_status") or {}).get("trivy-image") != "ok":
+            return None
+        evidence = (report.get("scanner_evidence") or {}).get("trivy-image") or {}
+        listed = {i for i in evidence.get("scanned_image_ids") or [] if isinstance(i, str)}
+        for finding in report.get("findings") or []:
+            self.add(finding)
+        return {
+            "source": source,
+            "scanned_at": report.get("timestamp"),
+            "scanned_image_ids": listed | self.scanned,
+            "packages": self.packages,
+            "findings": self.findings,
+        }
+
+
 def image_scan_evidence(report: dict | None, source: str | None = None) -> dict | None:
     """Distro nginx evidence from a weekly scan report's ``trivy-image`` findings.
 
@@ -811,44 +864,13 @@ def image_scan_evidence(report: dict | None, source: str | None = None) -> dict 
     ``packages`` (image ID -> distro nginx package -> installed version) and ``findings``
     (image ID -> CVE -> package rows). Only Debian/Ubuntu OS-package findings count.
     """
-    if not isinstance(report, dict):
-        return None
-    if (report.get("scanner_status") or {}).get("trivy-image") != "ok":
-        return None
-    evidence = (report.get("scanner_evidence") or {}).get("trivy-image") or {}
-    scanned = {i for i in evidence.get("scanned_image_ids") or [] if isinstance(i, str)}
-    packages: dict[str, dict[str, str]] = {}
-    findings: dict[str, dict[str, list[dict]]] = {}
-    for finding in report.get("findings") or []:
-        if not isinstance(finding, dict) or finding.get("scanner") != "trivy-image":
-            continue
-        meta = finding.get("metadata") or {}
-        image_id = meta.get("image_id")
-        if not isinstance(image_id, str) or not DIGEST.fullmatch(image_id):
-            continue
-        scanned.add(image_id)
-        if str(meta.get("target_type") or "").lower() not in DISTRO_TARGET_TYPES:
-            continue
-        package = str(finding.get("affected") or "").split(" (", 1)[0]
-        if not DISTRO_NGINX_PACKAGES.fullmatch(package):
-            continue
-        installed = finding.get("current_version")
-        if isinstance(installed, str):
-            packages.setdefault(image_id, {})[package] = installed
-        findings.setdefault(image_id, {}).setdefault(str(finding.get("id")), []).append(
-            {
-                "package": package,
-                "installed": installed,
-                "fixed": finding.get("fixed_version") or None,
-            }
-        )
-    return {
-        "source": source,
-        "scanned_at": report.get("timestamp"),
-        "scanned_image_ids": scanned,
-        "packages": packages,
-        "findings": findings,
-    }
+    return _ImageScanEvidence().result(report, source)
+
+
+def load_image_scan_evidence(path: Path) -> dict | None:
+    """:func:`image_scan_evidence` of a report file, without loading the file whole."""
+    header, collected = read_report(path, _ImageScanEvidence, _ImageScanEvidence.add)
+    return collected.result(header, path.name)
 
 
 def update_advisory_first_seen(ledger: dict | None, advisories, now) -> dict:

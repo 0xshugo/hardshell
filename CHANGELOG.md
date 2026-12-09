@@ -8,6 +8,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **`hardshell watch` no longer loads the weekly report whole** (2026-12-10): reading the ~110 MB
+  report for the distro-nginx evidence peaked at about 450 MiB under the unit's `MemoryMax=512M`
+  with `OOMPolicy=stop`, so a somewhat larger report would have stopped monitoring. The report is
+  now read one finding at a time (`report_stream.py`, standard library only); on the same report a
+  whole `watch` run peaks at 56 MiB and publishes the same cases. `MemoryMax` is unchanged. No
+  root step: `sync-hardshell` is enough.
 - **Scan staleness is still detected after a Pushgateway restart** (2026-12-10): the host rebooted
   at 04:02, the Pushgateway keeps no persistence, and `hardshell_scan_timestamp{mode="weekly"}`
   was gone until the next Sunday, so `HardshellScanStale` could not fire for it. Each
