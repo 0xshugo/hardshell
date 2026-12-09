@@ -1,8 +1,10 @@
 """Shell-level tests for the orca-control read-only share and the actionable precheck."""
 
 import getpass
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -249,6 +251,61 @@ def test_default_cap_shares_production_sized_daily_report(prod_tree):
     assert version["share_results"]["daily-latest.json"] == {"status": "ok"}
     assert version["report_sources"]["daily"] == "daily-2026-11-22.json"
     assert version["shared_files"]["daily-latest.json"]
+
+
+def _default_cap() -> int:
+    return int(re.search(r"HARDSHELL_SHARE_MAX_BYTES:-(\d+)\}", SHARE.read_text()).group(1))
+
+
+def _sparse_report(path: Path, size: int) -> Path:
+    """A report of exactly ``size`` bytes without writing them all; the helper only copies."""
+    with path.open("wb") as fh:
+        fh.write(b"head")
+        fh.seek(size - 4)
+        fh.write(b"tail")
+    return path
+
+
+def _digest(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def test_default_cap_is_bounded_and_matches_the_score_report_read_cap():
+    assert _default_cap() == 256 * 1024 * 1024
+    reader = (ROOT / "scripts" / "rsi" / "score_report.py").read_text()
+    assert "MAX_SHARED_BYTES = 256 * 1024 * 1024 " in reader
+
+
+def test_default_cap_shares_a_weekly_report_over_128_mib_in_full(prod_tree):
+    home, shared = prod_tree
+    big = _sparse_report(home / "reports" / "weekly-2026-12-13.json", 129 * 1024 * 1024)
+    _share(home, shared, "publish")
+    copy = shared / "weekly-latest.json"
+    assert copy.stat().st_size == big.stat().st_size
+    assert _digest(copy) == _digest(big)
+    assert oct(copy.stat().st_mode & 0o777) == "0o640"
+    assert _version(home, shared)["share_results"]["weekly-latest.json"] == {"status": "ok"}
+
+
+def test_report_over_the_default_cap_keeps_the_previous_copy_and_says_so(prod_tree):
+    home, shared = prod_tree
+    _share(home, shared, "publish")
+    size = _default_cap() + 1
+    _sparse_report(home / "reports" / "weekly-2026-12-13.json", size)
+    res = _share(home, shared, "publish")
+    assert res.returncode == 0
+    assert "larger than" in res.stderr
+    assert (shared / "weekly-latest.json").read_text() == '{"week": 47}'  # not truncated
+    assert not list(shared.glob(".weekly-latest.json.*"))  # no partial file left behind
+    version = _version(home, shared)
+    assert version["report_sources"]["weekly"] == "weekly-2026-11-16.json"
+    assert version["share_results"]["weekly-latest.json"] == {
+        "status": "skipped",
+        "reason": "too_large",
+        "bytes": size,
+        "max_bytes": _default_cap(),
+    }
 
 
 def test_share_results_record_too_large_skip(prod_tree):

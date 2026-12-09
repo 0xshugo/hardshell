@@ -176,15 +176,15 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 
 ### HardshellSharedStale
 
-- **意味**: `/var/lib/hardshell-shared` の `early-warning.json`（2 時間超）または `daily-latest.json`（30 時間超）が更新されていない。bot と RSI score report はこのコピーを読むので、検知が動いていても古い結果を見る。ラベル `file` でどちらか分かる。
+- **意味**: `/var/lib/hardshell-shared` の `early-warning.json`（2 時間超）、`daily-latest.json`（30 時間超）または `weekly-latest.json`（8 日超）が更新されていない。bot と RSI score report はこのコピーを読むので、検知が動いていても古い結果を見る。ラベル `file` でどちらか分かる。
 - **診断**:
   ```bash
   jq '{watch, ai, shared_files, share_results}' /var/lib/hardshell-shared/version.json
   pq 'time() - hardshell_shared_file_timestamp'
   pq 'time() - hardshell_watch_last_run_timestamp'
   ```
-  `watch.share_decision` が `skip` なら、watch が exit 0 / 2 / 3 以外（exit 1・シグナル・タイムアウト）で終わっている。`publish` で `share_results` が `ok` なのに古いなら、元の `build/early-warning.json` または `reports/daily-*.json` 自体が古い（daily は `HardshellScanStale` も見る）。`share_results` が `skipped` なら理由（`too_large` など）がそのまま原因。
-- **原因**: watch が exit 1 で落ち続けている（`journalctl` は Shugo）、daily スキャンが走っていない、ファイルが `HARDSHELL_SHARE_MAX_BYTES` 超過、共有ヘルパ（`/usr/local/libexec/hardshell/share-report`）が古くて exit 3 を公開しない（2026-12-03〜05 の事故。`operations/grant-orca-readonly.sh` で再導入が必要）。
+  `watch.share_decision` が `skip` なら、watch が exit 0 / 2 / 3 以外（exit 1・シグナル・タイムアウト）で終わっている。`publish` で `share_results` が `ok` なのに古いなら、元の `build/early-warning.json` または `reports/{daily,weekly}-*.json` 自体が古い（daily / weekly は `HardshellScanStale` も見る）。`share_results` が `skipped` なら理由（`too_large` など）がそのまま原因。
+- **原因**: watch が exit 1 で落ち続けている（`journalctl` は Shugo）、daily / weekly スキャンが走っていない、ファイルが `HARDSHELL_SHARE_MAX_BYTES` 超過、共有ヘルパ（`/usr/local/libexec/hardshell/share-report`）が古くて exit 3 を公開しない（2026-12-03〜05 の事故。`operations/grant-orca-readonly.sh` で再導入が必要）。
 - **修正**: ヘルパ・drop-in の再導入（`sudo operations/grant-orca-readonly.sh`、`daemon-reload`）と `journalctl -u hardshell-watch.service -n 50` は Shugo。watch の失敗原因が実装なら bot が PR。
 - **Tier**: 0 / 2
 - **誤検知**: Pushgateway を再作成して永続化が無いと系列が消えるだけで発火はしない（古い値が残る場合のみ発火）。daily は元レポートの mtime で判定するため、cron の daily が 30 時間止まると `HardshellScanStale` と同時に出る。

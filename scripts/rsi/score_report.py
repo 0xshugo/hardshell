@@ -12,6 +12,9 @@ Sources, all read-only:
   Shared files /var/lib/hardshell-shared/{early-warning,daily-latest,weekly-latest,version}.json
   Own history  earlier DIR/rsi-score-YYYYMMDD.json records (only with --out DIR)
 
+The daily and weekly reports are read one finding at a time (they are over 100 MB), using
+hardshell.report_stream from this checkout.
+
 Network access goes to 127.0.0.1 only, with a timeout, no proxy and no redirects. Nothing is
 written to production paths. Exit status: 0 record produced (gaps included), 2 bad usage.
 """
@@ -33,13 +36,17 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))  # also under python -I
+
+from hardshell.report_stream import read_report  # noqa: E402
+
 SCHEMA = "hardshell.rsi-score/v0"
 DEFAULT_PROMETHEUS = "http://127.0.0.1:9099"
 DEFAULT_ALERTMANAGER = "http://127.0.0.1:9093"
 DEFAULT_SHARED_DIR = Path("/var/lib/hardshell-shared")
 DEFAULT_TIMEOUT = 5.0
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
-MAX_SHARED_BYTES = 256 * 1024 * 1024  # daily reports are ~20 MB; share-report caps at 128 MiB
+MAX_SHARED_BYTES = 256 * 1024 * 1024  # the share-report cap (HARDSHELL_SHARE_MAX_BYTES)
 
 RANGE_STEP_SECONDS = 300
 WINDOWS = {"last_24h": timedelta(hours=24), "last_7d": timedelta(days=7)}
@@ -72,6 +79,7 @@ REASON_CODE = re.compile(r"[a-z0-9_:.-]{1,64}")
 
 CASE_STATUSES = ("actionable", "potentially_affected", "needs_evidence", "not_affected")
 SHARED_FILES = ("version.json", "early-warning.json", "daily-latest.json", "weekly-latest.json")
+STREAMED_FILES = ("daily-latest.json", "weekly-latest.json")
 JST = timezone(timedelta(hours=9))
 
 # Never write the report under these (read-only host rule, spec section 8 method rules).
@@ -190,6 +198,38 @@ class SharedFile:
     size: int = 0
 
 
+class FindingCounts:
+    """Stands in for a report's ``findings`` array: per-scanner counts, not the findings."""
+
+    def __init__(self) -> None:
+        self.by_scanner: dict[str, int] = {}
+        self.error: Exception | None = None
+
+    def add(self, finding: Any) -> None:
+        if self.error:
+            return
+        try:
+            name = finding["scanner"]
+            self.by_scanner[name] = self.by_scanner.get(name, 0) + 1
+        except (KeyError, TypeError) as exc:  # only the finding counts become a gap
+            self.error = exc
+
+
+def load_report(path: Path) -> Any:
+    """A scan report with its ``findings`` array replaced by :class:`FindingCounts`."""
+    tallies: list[FindingCounts] = []
+
+    def new_tally() -> FindingCounts:
+        tallies.append(FindingCounts())
+        return tallies[-1]
+
+    header, tally = read_report(path, new_tally, FindingCounts.add)
+    # read_report starts a new sink for each "findings" key and keeps a non-array in header.
+    if header is not None and "findings" not in header and len(tallies) > 1:
+        header["findings"] = tally
+    return header
+
+
 def load_shared(shared_dir: Path) -> dict[str, SharedFile]:
     loaded = {}
     for name in SHARED_FILES:
@@ -200,6 +240,8 @@ def load_shared(shared_dir: Path) -> dict[str, SharedFile]:
             item.size, item.modified = stat.st_size, datetime.fromtimestamp(stat.st_mtime, UTC)
             if item.size > MAX_SHARED_BYTES:
                 item.error = "file is larger than the read cap"
+            elif name in STREAMED_FILES:
+                item.data = load_report(path)
             else:
                 with path.open("rb") as handle:
                     item.data = json.load(handle)
@@ -783,11 +825,11 @@ def scanner_findings(shared: dict[str, SharedFile]) -> dict[str, Any]:
             status = data["scanner_status"]
             counts = dict.fromkeys(set(status) | set(data.get("scanners_used") or []), 0)
             findings = data["findings"]
-            if not isinstance(findings, list):
+            if not isinstance(findings, FindingCounts):
                 raise SourceError(f"{mode}-latest.json findings is not a list")
-            for finding in findings:
-                name = finding["scanner"]
-                counts[name] = counts.get(name, 0) + 1
+            if findings.error:
+                raise findings.error
+            counts.update(findings.by_scanner)
             out[mode] = {
                 "report_at": iso(parse_time(data["timestamp"])),
                 "scanners": {

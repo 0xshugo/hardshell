@@ -9,8 +9,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import stat
+import subprocess
 import sys
 import threading
+import tracemalloc
 import urllib.error
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1054,3 +1056,70 @@ def test_moved_scores_keep_their_unscored_keys(tmp_path):
         assert unscored[name] == {"value": "moved", "see": f"scores.{name}"}
         assert name in record["scores"]
         assert f"unscored.{name}" not in gap_paths(record)
+
+
+# --- large reports are read one finding at a time --------------------------------------------
+
+
+def weekly_with(tmp_path: Path, **report: Any) -> Path:
+    shared = make_shared(tmp_path)
+    base = {"timestamp": iso(timedelta(days=1)), "status": "complete"}
+    write_json(shared / "weekly-latest.json", {**base, "scanner_status": {"trivy": "ok"}, **report})
+    return shared
+
+
+def test_findings_are_counted_per_scanner_without_loading_the_report(tmp_path):
+    findings = [
+        {"scanner": "trivy" if i % 4 else "system", "description": "x" * 2000, "n": i}
+        for i in range(8000)
+    ]
+    shared = weekly_with(tmp_path, findings=findings)
+    path = shared / "weekly-latest.json"
+    assert path.stat().st_size > 15 * 1024 * 1024
+
+    tracemalloc.start()
+    try:
+        loaded = sr.load_shared(shared)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 4 * 1024 * 1024
+    scanners = sr.scanner_findings(loaded)["weekly"]["scanners"]
+    assert scanners["trivy"] == {"status": "ok", "findings": 6000}
+    assert scanners["system"]["findings"] == 2000
+
+
+@pytest.mark.parametrize(
+    ("report", "gap"),
+    [
+        ({}, "'findings'"),
+        ({"findings": {"x": 1}}, "weekly-latest.json findings is not a list"),
+        ({"findings": [{"scanner": "trivy"}, {"id": "no-scanner"}]}, "'scanner'"),
+    ],
+)
+def test_bad_findings_are_a_gap_in_the_counts_only(tmp_path, report, gap):
+    loaded = sr.load_shared(weekly_with(tmp_path, **report))
+    assert sr.scanner_findings(loaded)["weekly"] == {"value": "unknown", "gap": gap}
+    assert sr.report_coverage("weekly", loaded)["ok"] == 1
+
+
+def test_truncated_report_is_unreadable_not_partly_counted(tmp_path):
+    shared = weekly_with(tmp_path, findings=[{"scanner": "trivy"}] * 3)
+    path = shared / "weekly-latest.json"
+    path.write_text(path.read_text()[:-20])
+    item = sr.load_shared(shared)["weekly-latest.json"]
+    assert item.data is None
+    assert item.error.startswith("unreadable (")
+
+
+def test_script_finds_the_report_reader_in_isolated_mode(tmp_path):
+    # The bot's precheck runs it as `python3 -I <checkout>/scripts/rsi/score_report.py`.
+    res = subprocess.run(
+        [sys.executable, "-I", "-S", str(SCRIPT), "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr

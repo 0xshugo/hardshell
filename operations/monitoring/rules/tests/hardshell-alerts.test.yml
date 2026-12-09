@@ -272,7 +272,8 @@ tests:
       exp_annotations:
         summary: shared file early-warning.json in /var/lib/hardshell-shared is stale
         description: 'early-warning.json has not been updated in time (early-warning.json > 2h, daily-latest.json
-          > 30h), so the bot and the RSI score report read old detection output. Check `jq ''{watch, ai,
+          > 30h, weekly-latest.json > 8d), so the bot and the RSI score report read old detection output.
+          A report over the size cap is not copied and shows as `too_large`. Check `jq ''{watch, ai,
           shared_files, share_results}'' /var/lib/hardshell-shared/version.json`. Runbook: docs/ops/monitoring.md#hardshellsharedstale'
 - interval: 5m
   input_series:
@@ -294,7 +295,30 @@ tests:
       exp_annotations:
         summary: shared file daily-latest.json in /var/lib/hardshell-shared is stale
         description: 'daily-latest.json has not been updated in time (early-warning.json > 2h, daily-latest.json
-          > 30h), so the bot and the RSI score report read old detection output. Check `jq ''{watch, ai,
+          > 30h, weekly-latest.json > 8d), so the bot and the RSI score report read old detection output.
+          A report over the size cap is not copied and shows as `too_large`. Check `jq ''{watch, ai,
+          shared_files, share_results}'' /var/lib/hardshell-shared/version.json`. Runbook: docs/ops/monitoring.md#hardshellsharedstale'
+# weekly-latest.json stays on the previous report when a new one is not copied (over the cap).
+- interval: 1h
+  input_series:
+  - series: hardshell_shared_file_timestamp{job="hardshell_share",file="weekly-latest.json"}
+    values: 0x240
+  alert_rule_test:
+  - eval_time: 8d
+    alertname: HardshellSharedStale
+    exp_alerts: []
+  - eval_time: 193h
+    alertname: HardshellSharedStale
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: hardshell_share
+        file: weekly-latest.json
+      exp_annotations:
+        summary: shared file weekly-latest.json in /var/lib/hardshell-shared is stale
+        description: 'weekly-latest.json has not been updated in time (early-warning.json > 2h, daily-latest.json
+          > 30h, weekly-latest.json > 8d), so the bot and the RSI score report read old detection output.
+          A report over the size cap is not copied and shows as `too_large`. Check `jq ''{watch, ai,
           shared_files, share_results}'' /var/lib/hardshell-shared/version.json`. Runbook: docs/ops/monitoring.md#hardshellsharedstale'
 - interval: 1m
   input_series:
