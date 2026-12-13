@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# apply-monitoring: install the host-health collector and the HardShell, host, resource,
-# container and app alert rules.
+# apply-monitoring: install the host-health and app-restarts collectors and the HardShell,
+# host, resource, container and app alert rules.
 #
 # The owner runs this from the production tree (/home/shugo/hardshell). Default is a
 # dry run that changes nothing and prints every command it would run.
@@ -42,8 +42,11 @@ PROM_API="http://127.0.0.1:9099"
 PUSHGATEWAY="http://127.0.0.1:9091"
 LIBEXEC_DIR="/usr/local/libexec/hardshell"
 COLLECTOR_DEST="$LIBEXEC_DIR/host-health-push"
+APP_RESTARTS_DEST="$LIBEXEC_DIR/app-restarts-push"
 UNIT_DIR="/etc/systemd/system"
-UNITS=("hardshell-host-health.service" "hardshell-host-health.timer")
+UNITS=("hardshell-host-health.service" "hardshell-host-health.timer"
+       "hardshell-app-restarts.service" "hardshell-app-restarts.timer")
+TIMERS=("hardshell-host-health.timer" "hardshell-app-restarts.timer")
 COLLECTOR_USER="orca-control"
 
 MODE="dry-run"
@@ -92,10 +95,12 @@ print_rollback() {
   local backup="${1:-$ALERTS_FILE.bak-<timestamp>}"
   cat <<EOF
 Rollback (run as root):
-  systemctl disable --now hardshell-host-health.timer
+  systemctl disable --now hardshell-host-health.timer hardshell-app-restarts.timer
   rm -f $UNIT_DIR/hardshell-host-health.service $UNIT_DIR/hardshell-host-health.timer $COLLECTOR_DEST
+  rm -f $UNIT_DIR/hardshell-app-restarts.service $UNIT_DIR/hardshell-app-restarts.timer $APP_RESTARTS_DEST
   systemctl daemon-reload
   curl -fsS -X DELETE $PUSHGATEWAY/metrics/job/host_health
+  curl -fsS -X DELETE $PUSHGATEWAY/metrics/job/hardshell_app_restarts
   # alert rules: copy the backup back IN PLACE (cp, not mv: the file is a single-file bind mount)
   cp $backup $ALERTS_FILE
   docker kill -s HUP $PROM_CONTAINER
@@ -196,16 +201,21 @@ EOF
 }
 
 # --- 1. collector service/timer ------------------------------------------------------------
-section "1. host-health collector ($MODE)"
+section "1. host-health and app-restarts collectors ($MODE)"
 if ! id "$COLLECTOR_USER" >/dev/null 2>&1; then
   die "user $COLLECTOR_USER does not exist"
 fi
 say "preview of the metrics (collector --print, read-only):"
 bash "$SCRIPT_DIR/host-health-push.sh" --print \
   | grep -v '^#' | sed 's/^/  /' || true
+# Prints app names and restart counts only; pm2's raw output never leaves the collector.
+say "preview of the app restart counters (app-restarts-push.sh --print):"
+bash "$SCRIPT_DIR/app-restarts-push.sh" --print \
+  | grep -v '^#' | sed 's/^/  /' || true
 
 changed=0
 if ! cmp -s "$SCRIPT_DIR/host-health-push.sh" "$COLLECTOR_DEST" 2>/dev/null; then changed=1; fi
+if ! cmp -s "$SCRIPT_DIR/app-restarts-push.sh" "$APP_RESTARTS_DEST" 2>/dev/null; then changed=1; fi
 for unit in "${UNITS[@]}"; do
   if ! cmp -s "$SCRIPT_DIR/$unit" "$UNIT_DIR/$unit" 2>/dev/null; then changed=1; fi
 done
@@ -214,13 +224,14 @@ if ((changed)); then say "collector files differ from the installed copies; inst
 
 run install -d -o root -g root -m 0755 "$LIBEXEC_DIR"
 run install -o root -g root -m 0755 "$SCRIPT_DIR/host-health-push.sh" "$COLLECTOR_DEST"
+run install -o root -g root -m 0755 "$SCRIPT_DIR/app-restarts-push.sh" "$APP_RESTARTS_DEST"
 for unit in "${UNITS[@]}"; do
   run install -o root -g root -m 0644 "$SCRIPT_DIR/$unit" "$UNIT_DIR/$unit"
 done
 run systemctl daemon-reload
-run systemctl enable --now hardshell-host-health.timer
-run systemctl start hardshell-host-health.service
-say "verify: curl -s $PUSHGATEWAY/metrics | grep -E '^(orca_server|host_|systemd_unit_active)'"
+run systemctl enable --now "${TIMERS[@]}"
+run systemctl start hardshell-host-health.service hardshell-app-restarts.service
+say "verify: curl -s $PUSHGATEWAY/metrics | grep -E '^(orca_server|host_|systemd_unit_active|hardshell_app_restarts)'"
 
 # --- 2. validate rules ---------------------------------------------------------------------
 section "2. validate rule files"

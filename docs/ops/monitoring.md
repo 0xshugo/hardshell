@@ -52,6 +52,7 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 | 計画停止の unit | `systemd_unit_paused{unit}`（`/etc/hardshell/paused-units` の各行） | `host-health-push.sh`（ファイルが無ければ出さない） |
 | コンテナの healthcheck | `host_container_health{name,status}`（稼働中コンテナごとに 1。`status` は `healthy` / `unhealthy` / `starting` / `none`＝healthcheck なし）, `host_health_docker_readable` | `host-health-push.sh`（`docker ps -q` と `docker inspect --format` の read-only 呼び出しのみ。各 10 秒の timeout、最大 200 コンテナ） |
 | 収集器自身 | `push_time_seconds{job="host_health"}` | Pushgateway が付与 |
+| コンテナ内のプロセスマネージャ（pm2） | `hardshell_app_restarts_total{container,manager,app,pm_id}`（pm2 の `restart_time`。pm2 自体が再起動すると 0 に戻る counter）, `hardshell_app_restarts_probe_ok{container,manager}`, `push_time_seconds{job="hardshell_app_restarts"}` | `app-restarts-push.sh`（60 秒ごと。allowlist のコンテナ＝現状 `postiz-nklfpjy8ssp6du6itxinr4jd` にだけ固定コマンド `pm2 jlist` を exec し、出力は jq で name / pm_id / restart_time だけ抜く。env を含む生出力は保存もログ出力もしない） |
 | コンテナ（制限付き） | `container_memory_working_set_bytes`, `container_spec_memory_limit_bytes`, `container_cpu_usage_seconds_total`, `container_spec_cpu_quota`（CPU 上限のあるコンテナだけが出す）, `container_spec_cpu_period` | cadvisor |
 | コンテナの生存 | `container_last_seen` | cadvisor |
 | アプリ | `up`, `http_request_duration_seconds_bucket`, `http_requests_total`（`task-api`） | Prometheus のスクレイプ |
@@ -157,6 +158,9 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | ScrapeTargetDown | `up == 0` 2m | critical |
 | SlowAPIResponses | `http_request_duration_seconds` の P95 > 2s 5m | warning |
 | HighErrorRate | job 単位の 5xx の割合 > 5%（0.1 req/s 以上の job のみ）5m | critical |
+| AppRestartLoop | `increase(hardshell_app_restarts_total[10m]) > 3`（pm2 がアプリを 10 分で 4 回以上再起動。`for` なし） | critical |
+| AppRestartProbeFailing | `hardshell_app_restarts_probe_ok == 0` 15m（稼働中なのに pm2 が応答しない） | warning |
+| AppRestartProbeStale | `push_time_seconds{job="hardshell_app_restarts"}` が 300s 超古い（または系列なし）5m | warning |
 
 ### HardshellWatchStale
 
@@ -476,13 +480,34 @@ live から引き継いだ式は同じラベル（`status_code` を含む）の�
 あれば 100% になっていたので修正した（`for: 5m`・severity・summary は live のまま）。対応は
 [`runbook-alerts.md`](runbook-alerts.md#higherrorrate)。
 
+### AppRestartLoop
+
+コンテナ内のプロセスマネージャ（pm2）が、同じアプリを直近 10 分で 4 回以上再起動した。Docker からは
+PID 1 しか見えないので、pm2 配下のアプリがクラッシュループしてもコンテナは `running` / `healthy` のまま、
+`RestartCount` も 0 で、ContainerDown・ContainerUnhealthy は鳴らない（2026-12 の postiz で発生）。
+`hardshell_app_restarts_total` は pm2 自身の `restart_time` で、`app-restarts-push.sh` が 60 秒ごとに push する。
+コンテナが再起動すると pm2 の値は 0 に戻るが、`increase()` は counter のリセットとして扱うので誤発火しない。
+`for` を付けないのは、ループ中は 1 回の評価で十分に確定しているため（10 分で 3 回までの散発的な再起動は鳴らない）。
+**pm2 単体を restart しない。コンテナごと再起動する。** 対応は [`runbook-alerts.md`](runbook-alerts.md#apprestartloop)。
+
+### AppRestartProbeFailing
+
+allowlist のコンテナは稼働中なのに、`pm2 jlist` が失敗した（pm2 デーモンが落ちている、timeout、出力が JSON でない）
+状態が 15 分続いた。その間 AppRestartLoop は鳴らない。停止中・存在しないコンテナは系列を出さない
+（ContainerDown が受け持つ）。対応は [`runbook-alerts.md`](runbook-alerts.md#apprestartprobefailing)。
+
+### AppRestartProbeStale
+
+`app-restarts-push.sh`（`hardshell-app-restarts.timer`）が 5 分以上 push していない。AppRestartLoop と
+AppRestartProbeFailing はその間盲目。対応は [`runbook-alerts.md`](runbook-alerts.md#apprestartprobestale)。
+
 ## インストール（オーナー、本番ツリーで）
 
 ```bash
 cd /home/shugo/hardshell && git pull
 sudo operations/monitoring/apply-monitoring.sh                  # 1. dry-run（何も変えない）
 sudo operations/monitoring/apply-monitoring.sh --validate       # 2. promtool check + test
-sudo operations/monitoring/apply-monitoring.sh --apply          # 3. 収集器 service/timer を導入
+sudo operations/monitoring/apply-monitoring.sh --apply          # 3. 収集器 service/timer（host-health, app-restarts）を導入
 # 4a. ルール統合を手で行う場合: 3. の出力の "Manual merge" 手順に従う
 # 4b. 自動で行う場合（差分確認 → 適用。YAML コメントは失われる、バックアップあり）
 sudo operations/monitoring/apply-monitoring.sh --merge

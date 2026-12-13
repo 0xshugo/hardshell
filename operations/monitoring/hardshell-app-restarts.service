@@ -1,0 +1,46 @@
+[Unit]
+Description=Push in-container process-manager (pm2) restart counters to Pushgateway
+Documentation=file:///home/shugo/hardshell/docs/ops/monitoring.md
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=orca-control
+Group=orca-control
+# `docker inspect` and one fixed `docker exec <allowlisted> sh -c '... pm2 jlist'` per
+# container (see the script header). orca-control is already in the docker group; listed
+# explicitly so the unit does not depend on initgroups.
+SupplementaryGroups=docker
+# Root-owned copy installed by operations/monitoring/apply-monitoring.sh.
+ExecStart=/usr/local/libexec/hardshell/app-restarts-push
+TimeoutStartSec=45
+Nice=10
+CPUQuota=10%
+MemoryMax=128M
+TasksMax=32
+
+# Hardening: the collector only talks to /run/docker.sock and PUTs to 127.0.0.1:9091.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+# AF_UNIX for /run/docker.sock, AF_INET for the Pushgateway.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
