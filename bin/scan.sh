@@ -22,6 +22,23 @@ MODE="${1:-daily}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARDSHELL_HOME="${HARDSHELL_HOME:-$(dirname "$SCRIPT_DIR")}"
 
+# One EXIT handler (a second `trap ... EXIT` would replace it): remove the temporary report,
+# then record the run's result in Nexus where the recorder is installed. Recording never
+# changes the exit status. Dry runs are not recorded: the recorder keys results by job and
+# date, so one would stand in for that day's real scan.
+SCAN_OUTPUT=""
+NEXUS_RECORD="${HARDSHELL_NEXUS_RECORD:-/usr/local/bin/nexus-record-outcome}"
+on_exit() {
+  local rc=$? ver
+  if [[ -n "$SCAN_OUTPUT" ]]; then rm -f "$SCAN_OUTPUT" || true; fi
+  if [[ -x "$NEXUS_RECORD" && ! "${HARDSHELL_DRY_RUN:-}" =~ ^(1|true|yes|on)$ ]]; then
+    ver=$(git -C "$HARDSHELL_HOME" rev-parse --short HEAD 2>/dev/null || echo na)
+    "$NEXUS_RECORD" "hardshell-${MODE}" "$rc" "git:${ver}" || true
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
+
 # 運用ユーザー: 未指定時はリポジトリ所有者 (root cron でも所有者のホームを参照できる)
 # ディレクトリ未存在時 (dry-run 等) は実行ユーザーにフォールバック
 HARDSHELL_USER="${HARDSHELL_USER:-$(stat -c %U "$HARDSHELL_HOME" 2>/dev/null || stat -f %Su "$HARDSHELL_HOME" 2>/dev/null || id -un)}"
@@ -142,7 +159,6 @@ fi
 echo "[$(date)] Starting $MODE scan for report_date=$REPORT_DATE..."
 SCAN_RC=0
 SCAN_OUTPUT=$(mktemp "$REPORT_DIR/.scan-XXXXXX")
-trap 'rm -f "$SCAN_OUTPUT"' EXIT
 ${SUDO[@]+"${SUDO[@]}"} "$HARDSHELL" scan \
   -s "$SCANNERS" -e ${ANALYZE_ARGS[@]+"${ANALYZE_ARGS[@]}"} -f json -o "$SCAN_OUTPUT" -c "$CONFIG" || SCAN_RC=$?
 if [[ ! -s "$SCAN_OUTPUT" ]]; then

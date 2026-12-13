@@ -179,3 +179,78 @@ def test_partial_scan_still_reports_status_and_never_runs_remediation(tmp_path):
     assert result.returncode == 2, result.stderr
     assert (bin_dir / "status-rendered").exists(), result.stdout
     assert not (bin_dir / "unexpected-fix").exists()
+
+
+def run_scan(tmp_path: Path, *, scan: str, recorder_rc: int = 0, recorder: bool = True):
+    """A real (non dry) backfill run against fakes; returns the result and the recorded calls."""
+    home, fakes, log = tmp_path / "home", tmp_path / "fakes", tmp_path / "nexus.log"
+    home.mkdir()
+    fakes.mkdir()
+    scripts = {
+        # Writes the report to the -o path unless the scan is meant to die without one.
+        "hardshell": f"[[ $1 == scan ]] || exit 0\nwhile [[ $1 != -o ]]; do shift; done\n{scan}\n",
+        "sudo": 'shift\nexec "$@"\n',
+        "nexus": f'echo "$*" >> "{log}"\nexit {recorder_rc}\n',
+    }
+    for name, body in scripts.items():
+        (fakes / name).write_text("#!/usr/bin/env bash\n" + body)
+        (fakes / name).chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{fakes}:{os.environ['PATH']}",
+        "HARDSHELL_HOME": str(home),
+        "HARDSHELL_BIN": str(fakes / "hardshell"),
+        "HARDSHELL_ENV_FILE": str(tmp_path / "no.env"),
+        "HARDSHELL_NEXUS_RECORD": str(fakes / ("nexus" if recorder else "absent")),
+    }
+    for name in ("AUTO_FIX", "DELTA_NOTIFY", "STATUS_REPORT", "METRICS", "SCRATCH_SYNC"):
+        env["HARDSHELL_" + name] = "false"
+    env.pop("HARDSHELL_DRY_RUN", None)
+    result = subprocess.run(
+        ["bash", str(SCAN_WRAPPER), "daily", "2026-01-01"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert not list((home / "reports").glob(".scan-*")), "temporary report left behind"
+    return result, log.read_text().splitlines() if log.exists() else []
+
+
+def test_successful_scan_is_recorded(tmp_path: Path) -> None:
+    result, calls = run_scan(tmp_path, scan='echo "{}" > "$2"')
+
+    assert result.returncode == 0, result.stderr
+    assert calls == ["hardshell-daily 0 git:na"]
+
+
+def test_failed_scan_is_recorded_with_its_exit_code(tmp_path: Path) -> None:
+    result, calls = run_scan(tmp_path, scan="exit 3")
+
+    assert result.returncode == 3
+    assert calls == ["hardshell-daily 3 git:na"]
+
+
+def test_recorder_failure_never_changes_the_scan_result(tmp_path: Path) -> None:
+    result, calls = run_scan(tmp_path, scan='echo "{}" > "$2"', recorder_rc=1)
+
+    assert result.returncode == 0, result.stderr
+    assert len(calls) == 1
+
+
+def test_scan_runs_without_the_recorder(tmp_path: Path) -> None:
+    result, calls = run_scan(tmp_path, scan='echo "{}" > "$2"; exit 2', recorder=False)
+
+    assert result.returncode == 2
+    assert calls == []
+
+
+def test_dry_run_is_not_recorded(tmp_path: Path) -> None:
+    log = tmp_path / "nexus.log"
+    recorder = tmp_path / "nexus"
+    recorder.write_text(f'#!/usr/bin/env bash\necho "$*" >> "{log}"\n')
+    recorder.chmod(0o755)
+
+    run_scan_dry_run("daily", HARDSHELL_NEXUS_RECORD=str(recorder))
+
+    assert not log.exists()
