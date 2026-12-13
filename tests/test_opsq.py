@@ -1635,6 +1635,13 @@ def test_the_service_unit_keeps_home_the_real_read_only_directory():
     assert "-/home/shugo/hardshell" in writable and "-/home/shugo/services" in writable
 
 
+def test_the_service_unit_lets_the_resource_guard_read_proc():
+    """ProcSubset=pid hides /proc/loadavg and /proc/meminfo: every guarded verb would defer."""
+    lines = [ln.strip() for ln in SERVICE.read_text().splitlines()]
+    assert "ProcSubset=pid" not in lines
+    assert "ProtectProc=invisible" in lines and "ProtectKernelTunables=yes" in lines
+
+
 def test_the_service_unit_is_a_bounded_root_oneshot():
     text = SERVICE.read_text()
     assert "Type=oneshot" in text and "User=root" in text

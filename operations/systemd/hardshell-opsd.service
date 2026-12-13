@@ -59,7 +59,10 @@ ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
-ProcSubset=pid
+# No ProcSubset=pid: the resource guard for runner-prune / restart-container reads
+# /proc/loadavg and /proc/meminfo, which pid-only /proc hides (it would defer every
+# request). /proc/sys stays read-only through ProtectKernelTunables.
+ProcSubset=all
 
 # --- privilege: root, but only the capabilities the wrapper needs ---
 NoNewPrivileges=yes
