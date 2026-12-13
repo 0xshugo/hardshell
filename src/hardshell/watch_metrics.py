@@ -137,6 +137,34 @@ def _ai_ready_lines(report: dict[str, Any]) -> list[str]:
     ]
 
 
+def _ai_unavailable_lines(report: dict[str, Any]) -> list[str]:
+    """``hardshell_watch_ai_unavailable{provider,reason}``: why a provider is not ready.
+
+    A ready provider is 0 with reason="none". Every run emits the family for every provider
+    because the push keeps families it does not mention: an omitted reason would linger.
+    """
+    readiness = report.get("ai_readiness")
+    if not isinstance(readiness, dict):
+        return []
+    rows = []
+    for provider, state in sorted(readiness.items()):
+        if not isinstance(state, dict):
+            continue
+        ready = state.get("status") == "ready"
+        reason = "none" if ready else _label(state.get("reason") or "unknown")
+        rows.append(
+            f'hardshell_watch_ai_unavailable{{provider="{_label(provider)}",reason="{reason}"}} '
+            f"{0 if ready else 1}"
+        )
+    if not rows:
+        return []
+    return [
+        "# HELP hardshell_watch_ai_unavailable 1 with the reason while the provider is not ready",
+        "# TYPE hardshell_watch_ai_unavailable gauge",
+        *rows,
+    ]
+
+
 def format_watch_metrics(
     report: dict[str, Any], *, now: float | None = None, exit_status: int | None = None
 ) -> str:
@@ -200,6 +228,7 @@ def format_watch_metrics(
             ]
         )
     lines.extend(_ai_ready_lines(report))
+    lines.extend(_ai_unavailable_lines(report))
     lines.extend(_ai_lines(report))
     return "\n".join(lines) + "\n"
 

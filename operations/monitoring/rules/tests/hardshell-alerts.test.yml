@@ -228,12 +228,86 @@ tests:
         provider: jev
       exp_annotations:
         summary: hardshell AI provider jev has been unavailable for 2 hours
-        description: 'The jev readiness check failed in every watch run for 2 hours, so cases get no AI
-          advice (detection and sharing are not affected). Read the reason with `jq .ai /var/lib/hardshell-shared/version.json`.
+        description: 'The jev readiness check failed for a reason other than a spent budget cap in every
+          watch run for 2 hours, so cases get no new AI advice from it (detection and sharing are not affected). Read the reason with `jq .ai /var/lib/hardshell-shared/version.json`.
           Runbook: docs/ops/monitoring.md#hardshellaiunavailable'
   - eval_time: 250m
     alertname: HardshellAIUnavailable
     exp_alerts: []
+# A daily cap spent for hours is not an outage; a monthly cap has its own warning.
+- interval: 1m
+  input_series:
+  - series: 'hardshell_watch_ai_ready{job="hardshell_watch",provider="llm"}'
+    values: '0x600'
+  - series: 'hardshell_watch_ai_unavailable{job="hardshell_watch",provider="llm",reason="daily_budget_exhausted"}'
+    values: '1x600'
+  - series: 'hardshell_watch_ai_ready{job="hardshell_watch",provider="jev"}'
+    values: '0x600'
+  - series: 'hardshell_watch_ai_unavailable{job="hardshell_watch",provider="jev",reason="monthly_budget_exhausted"}'
+    values: '1x600'
+  alert_rule_test:
+  - eval_time: 500m
+    alertname: HardshellAIUnavailable
+    exp_alerts: []
+  - eval_time: 500m
+    alertname: HardshellAIDailyBudgetShort
+    exp_alerts: []
+  - eval_time: 110m
+    alertname: HardshellAIMonthlyBudgetExhausted
+    exp_alerts: []
+  - eval_time: 130m
+    alertname: HardshellAIMonthlyBudgetExhausted
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: hardshell_watch
+        provider: jev
+        reason: monthly_budget_exhausted
+      exp_annotations:
+        summary: 'hardshell AI provider jev has used up its monthly budget'
+        description: 'No new jev judgments until the 1st of next month (UTC); cached answers are still replayed. Changing the caps in policy.json is the owner''s decision. Runbook: docs/ops/monitoring.md#hardshellaimonthlybudgetexhausted'
+# Real faults still warn after 2h, also when the reason changes during those 2h.
+- interval: 1m
+  input_series:
+  - series: 'hardshell_watch_ai_ready{job="hardshell_watch",provider="jev"}'
+    values: '0x200'
+  - series: 'hardshell_watch_ai_unavailable{job="hardshell_watch",provider="jev",reason="funding_check_in_progress"}'
+    values: '1x60 _x140'
+  - series: 'hardshell_watch_ai_unavailable{job="hardshell_watch",provider="jev",reason="organization_binding_missing_or_mismatch"}'
+    values: '_x60 1x140'
+  alert_rule_test:
+  - eval_time: 130m
+    alertname: HardshellAIUnavailable
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: hardshell_watch
+        provider: jev
+      exp_annotations:
+        summary: 'hardshell AI provider jev has been unavailable for 2 hours'
+        description: 'The jev readiness check failed for a reason other than a spent budget cap in every watch run for 2 hours, so cases get no new AI advice from it (detection and sharing are not affected). Read the reason with `jq .ai /var/lib/hardshell-shared/version.json`. Runbook: docs/ops/monitoring.md#hardshellaiunavailable'
+# The daily cap spent every day for 3 days (10h a day) is a shortage; one day is not.
+- interval: 1h
+  input_series:
+  - series: 'hardshell_watch_ai_unavailable{job="hardshell_watch",provider="llm",reason="daily_budget_exhausted"}'
+    values: '_x13 1x9 _x13 1x9 _x13 1x9 _x13 1x9 _x13 1x9'
+  - series: 'hardshell_watch_ai_unavailable{job="hardshell_watch",provider="jev",reason="daily_budget_exhausted"}'
+    values: '_x13 1x9 _x100'
+  alert_rule_test:
+  - eval_time: 48h
+    alertname: HardshellAIDailyBudgetShort
+    exp_alerts: []
+  - eval_time: 110h
+    alertname: HardshellAIDailyBudgetShort
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: hardshell_watch
+        provider: llm
+        reason: daily_budget_exhausted
+      exp_annotations:
+        summary: 'hardshell AI provider llm has used up its daily budget for 3 days'
+        description: 'The llm daily cap was spent on each of the last 3 days, so new cases are waiting longer than a day for AI advice. Check `hardshell_watch_ai_deferred_cases` and `hardshell_watch_ai_calls_total`. Runbook: docs/ops/monitoring.md#hardshellaidailybudgetshort'
 - interval: 5m
   input_series:
   - series: hardshell_shared_file_timestamp{job="hardshell_share",file="early-warning.json"}

@@ -69,19 +69,56 @@ groups:
             20-discord.conf. Runbook: docs/ops/monitoring.md#hardshelldiscordnotifyfailing
 
       # AI is advice only: when it is down the watch exits 3 but detection output is still
-      # published. This alert is what makes the outage visible (the exit code alone is not).
+      # published. These alerts are what make the outage visible (the exit code alone is not).
+      # Spent budget caps are split off by reason: using up the daily cap is normal and resets
+      # at 00:00 UTC. The `unless` leaves the labels of HardshellAIUnavailable alone, so its
+      # 2h timer keeps running when the fault reason changes, and any reason it does not name
+      # (or a missing reason series) still fires.
       - alert: HardshellAIUnavailable
-        expr: hardshell_watch_ai_ready == 0
+        expr: >-
+          hardshell_watch_ai_ready == 0
+          unless on(job, provider)
+          hardshell_watch_ai_unavailable{reason=~"(daily|monthly)_budget_exhausted"}
         for: 2h
         labels:
           severity: warning
         annotations:
           summary: "hardshell AI provider {{ $labels.provider }} has been unavailable for 2 hours"
           description: >-
-            The {{ $labels.provider }} readiness check failed in every watch run for 2 hours, so
-            cases get no AI advice (detection and sharing are not affected). Read the reason
-            with `jq .ai /var/lib/hardshell-shared/version.json`.
+            The {{ $labels.provider }} readiness check failed for a reason other than a spent
+            budget cap in every watch run for 2 hours, so cases get no new AI advice from it
+            (detection and sharing are not affected). Read the reason with
+            `jq .ai /var/lib/hardshell-shared/version.json`.
             Runbook: docs/ops/monitoring.md#hardshellaiunavailable
+
+      - alert: HardshellAIMonthlyBudgetExhausted
+        expr: hardshell_watch_ai_unavailable{reason="monthly_budget_exhausted"} == 1
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "hardshell AI provider {{ $labels.provider }} has used up its monthly budget"
+          description: >-
+            No new {{ $labels.provider }} judgments until the 1st of next month (UTC); cached
+            answers are still replayed. Changing the caps in policy.json is the owner's decision.
+            Runbook: docs/ops/monitoring.md#hardshellaimonthlybudgetexhausted
+
+      # The daily cap spent on each of the last 3 days: every hourly point of the last 3 days
+      # has an exhausted run in the 24h before it, so one quiet day clears it.
+      - alert: HardshellAIDailyBudgetShort
+        expr: >-
+          count_over_time(
+            max_over_time(hardshell_watch_ai_unavailable{reason="daily_budget_exhausted"}[24h])[3d:1h]
+          ) >= 72
+        labels:
+          severity: warning
+        annotations:
+          summary: "hardshell AI provider {{ $labels.provider }} has used up its daily budget for 3 days"
+          description: >-
+            The {{ $labels.provider }} daily cap was spent on each of the last 3 days, so new
+            cases are waiting longer than a day for AI advice. Check
+            `hardshell_watch_ai_deferred_cases` and `hardshell_watch_ai_calls_total`.
+            Runbook: docs/ops/monitoring.md#hardshellaidailybudgetshort
 
       # Staleness of the copies orca-control and the bot read. The share step pushes the mtime
       # of each shared file (= the source report's mtime) after every watch run.

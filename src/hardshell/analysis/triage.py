@@ -580,6 +580,7 @@ async def triage_batch(
             and (
                 readiness[p].get("status") == "ready"
                 or str(readiness[p].get("reason", "")).endswith("_budget_exhausted")
+                or readiness[p].get("budget_reason")
             )
         )
     )

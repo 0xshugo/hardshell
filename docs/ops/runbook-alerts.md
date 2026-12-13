@@ -84,6 +84,8 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [HardshellActionableCase](#hardshellactionablecase) | critical | hardshell_alerts | Shugo sudo（プレイブック） | 0 / 2 |
 | [HardshellDiscordNotifyFailing](#hardshelldiscordnotifyfailing) | warning | hardshell_alerts | Shugo sudo | 0 / 2 |
 | [HardshellAIUnavailable](#hardshellaiunavailable) | warning | hardshell_alerts | Shugo sudo（認証・資金）/ 待つ | 0 / 0–2 |
+| [HardshellAIMonthlyBudgetExhausted](#hardshellaimonthlybudgetexhausted) | warning | hardshell_alerts | Shugo（上限の判断）/ 待つ | 0 / 0–2 |
+| [HardshellAIDailyBudgetShort](#hardshellaidailybudgetshort) | warning | hardshell_alerts | bot（調査）→ Shugo | 0 / 0–2 |
 | [HardshellSharedStale](#hardshellsharedstale) | warning | hardshell_alerts | Shugo sudo | 0 / 2 |
 | [HardshellFeedGaps](#hardshellfeedgaps) | warning | hardshell_alerts | bot（PR）→ あらもと | 0 / 0–1 |
 | [HardshellCoverageGapsGrowing](#hardshellcoveragegapsgrowing) | warning | hardshell_alerts | Shugo sudo（プレイブック） | 0 / 2 |
@@ -190,20 +192,48 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 
 ### HardshellAIUnavailable
 
-- **意味**: AI プロバイダ（`jev` / `llm`）の準備確認が 2 時間続けて失敗している。AI は助言のみ（ケースの追加・削除・格下げをしない）なので、検知・共有・Discord 通知は止まらない。止まるのはケースへの `ai_review` の付与だけで、それも準備できているプロバイダ（Jev 不可なら LLM のみ、LLM 不可なら Jev のみ）で続く。両方不可のときだけ全ケースが `ai_pipeline_unavailable` で `deferred` になる。watch は exit 3（AI degraded）で終わるが、`early-warning.json` と daily / weekly は公開され、unit は `SuccessExitStatus=2 3` なので failed にならない（exit 1 は failed）。
+- **意味**: AI プロバイダ（`jev` / `llm`）の準備確認が、予算上限の消化**以外**の理由で 2 時間続けて失敗している（日次・月次の消化は対象外。[`HardshellAIMonthlyBudgetExhausted`](#hardshellaimonthlybudgetexhausted) / [`HardshellAIDailyBudgetShort`](#hardshellaidailybudgetshort)）。AI は助言のみ（ケースの追加・削除・格下げをしない）なので、検知・共有・Discord 通知は止まらない。止まるのはケースへの `ai_review` の付与だけで、それも準備できているプロバイダ（Jev 不可なら LLM のみ、LLM 不可なら Jev のみ）で続く。両方不可のときだけ全ケースが `ai_pipeline_unavailable` で `deferred` になる。watch は exit 3（AI degraded）で終わるが、`early-warning.json` と daily / weekly は公開され、unit は `SuccessExitStatus=2 3` なので failed にならない（exit 1 は failed）。
 - **診断**:
   ```bash
   jq .ai /var/lib/hardshell-shared/version.json
-  pq 'hardshell_watch_ai_ready'
+  pq 'hardshell_watch_ai_unavailable == 1'
   docker inspect --format '{{.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' hardshell-llm
   ```
   `.ai.providers.<provider>.reason` が原因（`.ai.unavailable` は準備できていないプロバイダ、`.ai.call_failed` は準備はできたが呼び出しが失敗したケースがあるか）。`.ai` が `null` なら `build/early-warning.json` を読めていない（`watch.exit_status` も確認）。
 - **原因**:
-  - **Jev**（`jev`）: `provider_funding_credentials_missing`（`TYPESAFE_API_KEY` またはコンソール cookie が `provider.env` に無い）、`typesafe_login_missing`（資金確認ブリッジ側の Mac mini で TypeSafe にログインしていない）、`funding_authentication_required`（コンソールのセッション期限切れ。同じ認証情報では再試行しない）、`provider_funds_insufficient` / `provider_funds_expiring`（残高・クレジットが月額上限未満、または 24 時間以内に失効）、`funding_rate_limited` / `funding_provider_unavailable` / `funding_interface_unavailable`（コンソール側の障害・仕様変更。課金画面のスクレイピングなので変わると失敗する）、`price_quote_expired`（`policy.json` の `price_valid_until` が過ぎた）、`budget_not_configured` / `unpriced_or_unpinned_model`（policy が無効）、`daily_budget_exhausted` / `monthly_budget_exhausted`（上限消化。日次は翌日に戻る）、`usage_contract_violation`、`budget_store_unavailable`（台帳を開けない）。
-  - **LLM**（`llm`）: `local_model_unavailable`（`hardshell-llm` コンテナが停止・unhealthy、または指定モデルが無い）、`invalid_local_model_config`（`HARDSHELL_LLM_URL` が `http://127.0.0.1:<port>/v1` 形式でない、`HARDSHELL_LLM_MODEL` が policy の `model` と違う）、上限消化。
-- **修正**: bot ができること: 上限消化は待つ（Tier 0）、`jq .ai` で理由と各プロバイダの状態を報告する、Jev 不可の間は LLM が日次上限内で代わりに助言を出す（自動）。人が必要なこと（Shugo）: `typesafe_login_missing` は Mac mini 側で TypeSafe にログインし直す（bot は認証情報を扱わない）。Jev の認証・資金・価格の期限更新と `provider.env` / `policy.json` の修正（秘密情報なので bot は見ない）。LLM は Shugo が `hardshell-llm` を確認・再起動（`operations/compose.cpu-llm.yml`）。いずれも検知は動いているので急がない。
+  - **Jev**（`jev`）: `organization_binding_missing_or_mismatch`（Mac mini の資金確認ブリッジで、ブラウザの TypeSafe 組織 cookie が無いか保存した session と違う）、`funding_bridge_unavailable`（ブリッジに届かない・応答が検証できない）、`provider_funding_credentials_missing`（`TYPESAFE_API_KEY` またはコンソール cookie が `provider.env` に無い）、`typesafe_login_missing`（資金確認ブリッジ側の Mac mini で TypeSafe にログインしていない）、`funding_authentication_required`（コンソールのセッション期限切れ。同じ認証情報では再試行しない）、`provider_funds_insufficient` / `provider_funds_expiring`（残高・クレジットが月額上限未満、または 24 時間以内に失効）、`funding_rate_limited` / `funding_provider_unavailable` / `funding_interface_unavailable`（コンソール側の障害・仕様変更。課金画面のスクレイピングなので変わると失敗する）、`price_quote_expired`（`policy.json` の `price_valid_until` が過ぎた）、`budget_not_configured` / `unpriced_or_unpinned_model`（policy が無効）、`usage_contract_violation`、`budget_store_unavailable`（台帳を開けない）。
+  - **LLM**（`llm`）: `local_model_unavailable`（`hardshell-llm` コンテナが停止・unhealthy、または指定モデルが無い）、`invalid_local_model_config`（`HARDSHELL_LLM_URL` が `http://127.0.0.1:<port>/v1` 形式でない、`HARDSHELL_LLM_MODEL` が policy の `model` と違う）。LLM のモデル確認は上限を使い切っていても行うので、予算切れの間の停止もここに出る。
+- **修正**: bot ができること: `jq .ai` で理由と各プロバイダの状態を報告する、Jev 不可の間は LLM が日次上限内で代わりに助言を出す（自動）。人が必要なこと（Shugo）: `organization_binding_missing_or_mismatch` は Mac mini の Hermes Chrome で TypeSafe Console のログインと選択中の組織を確認し、API キーを発行した組織へ戻す。`typesafe_login_missing` は Mac mini 側で TypeSafe にログインし直す（bot は認証情報を扱わない）。Jev の認証・資金・価格の期限更新と `provider.env` / `policy.json` の修正（秘密情報なので bot は見ない）。LLM は Shugo が `hardshell-llm` を確認・再起動（`operations/compose.cpu-llm.yml`）。いずれも検知は動いているので急がない。
 - **Tier**: 0 / 0–2
-- **誤検知**: 日次上限の消化は毎日同じ時間帯に出得る（`*_budget_exhausted`）。どちらか 1 つでも不可なら exit 3 になり、`hardshell_watch_ai_ready{provider}` が 0 のプロバイダが不可の側。もう一方は動き続けるので、片方だけの不可で `ai_review` が全件消えることはない。
+- **誤検知**: 上限消化では鳴らない。どちらか 1 つでも不可なら exit 3 になり、`hardshell_watch_ai_ready{provider}` が 0 のプロバイダが不可の側（理由は `hardshell_watch_ai_unavailable{provider,reason}`）。もう一方は動き続けるので、片方だけの不可で `ai_review` が全件消えることはない。
+
+### HardshellAIMonthlyBudgetExhausted
+
+- **意味**: プロバイダの月次上限を使い切った。翌月 1 日（UTC）まで新しい判定はしない（台帳の回答の再生は続く）。検知・共有・通知は止まらない。
+- **診断**:
+  ```bash
+  jq .ai /var/lib/hardshell-shared/version.json
+  pq 'hardshell_watch_ai_calls_total'
+  pq 'hardshell_watch_ai_deferred_cases'
+  ```
+- **原因**: ケースの急増、判定済みケースの再判定（モデル・`cache_revision`・入力形式の変更）、上限が需要より小さい。
+- **修正**: bot は使用量の推移と原因を報告する。待てば翌月に戻る。`policy.json` の上限を変えるのは Shugo（`calls`・`input_tokens`・`output_tokens` を日次と月次でそろえる。bot は変えない）。
+- **Tier**: 0 / 0–2
+- **誤検知**: なし（月末まで鳴り続けるのは仕様）。月末に近ければ待つ判断でよい。
+
+### HardshellAIDailyBudgetShort
+
+- **意味**: プロバイダの日次上限を 3 日続けて使い切った。新しいケースの AI 助言が 1 日以上待たされている。1 日だけの消化では鳴らない。
+- **診断**:
+  ```bash
+  pq 'hardshell_watch_ai_unavailable{reason="daily_budget_exhausted"}'
+  pq 'hardshell_watch_ai_deferred_cases'
+  pq 'increase(hardshell_watch_ai_calls_total[3d])'
+  ```
+- **原因**: ケースの継続的な増加、キャッシュキーが変わる入力の揺れ（再判定）、日次上限が需要より小さい。
+- **修正**: bot は呼び出し数とキャッシュ再生数（`hardshell_watch_ai_run_events`）を見て原因を報告し、実装が原因なら PR。上限の変更は Shugo。
+- **Tier**: 0 / 0–2
+- **誤検知**: 大きなスキャン対象の追加直後は一時的に消化が続く。消化が 1 日でも無ければ解消する。
 
 ### HardshellSharedStale
 

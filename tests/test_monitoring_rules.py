@@ -55,7 +55,7 @@ REAPER_METRICS = {
 
 PROMQL_WORDS = {
     "absent", "and", "bool", "by", "increase", "label_replace", "offset", "or", "rate", "time",
-    "sum_over_time",
+    "count_over_time", "max_over_time", "sum_over_time",
     "unless",
     "without", "on", "ignoring", "group_left", "group_right", "max", "min", "sum", "d", "h",
     "m", "s",
