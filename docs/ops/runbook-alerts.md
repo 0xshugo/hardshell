@@ -65,6 +65,7 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [HardshellScanStale](#hardshellscanstale) | warning | hardshell_alerts | Shugo sudo | 0 / 2 |
 | [HardshellScannerFailed](#hardshellscannerfailed) | warning | hardshell_alerts | bot（調査）→ Shugo | 0 / 0–2 |
 | [HardshellNewCriticalFindings](#hardshellnewcriticalfindings) | warning | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 0–2 |
+| [HardshellDeltaBaselineMissing](#hardshelldeltabaselinemissing) | warning | hardshell_alerts | bot（調査）→ Shugo | 0 / 0–2 |
 | [HardshellNewKEV](#hardshellnewkev) | critical | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 2 |
 | [HardshellNewHighEPSS](#hardshellnewhighepss) | warning | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 0–2 |
 | [HostHealthPushStale](#hosthealthpushstale) | critical | host_health_alerts | Shugo sudo / あらもと | 0 / 1–2 |
@@ -249,17 +250,31 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 
 ### HardshellNewCriticalFindings
 
-- **意味**: daily スキャンの critical が 24 時間前より 10 件を超えて増えた。
+- **意味**: daily スキャンに、前回の daily に無かった critical の指紋（`id | affected | version | 修復単位のルート | image`）がある。件数の純増ではないので、解消と新規が同数でも鳴る。値は次のスキャンまで保持され、翌日の daily で消える。
 - **診断**:
   ```bash
-  pq 'hardshell_findings_total{mode="daily",severity="critical"} - hardshell_findings_total{mode="daily",severity="critical"} offset 1d'
-  jq -r '.findings[] | select(.severity=="critical") | [.id, .affected, .scanner, .location] | @tsv' /var/lib/hardshell-shared/daily-latest.json | sort | head -50
-  jq '{timestamp, summary}' /var/lib/hardshell-shared/daily-latest.json
+  jq '{prev_report, baseline_ok, counts, new_clusters: .new_clusters[:10]}' /var/lib/hardshell-shared/daily-delta-latest.json
+  jq -r '.new_findings[] | select(.severity=="critical") | [.id, .affected, .current_version, .cluster] | @tsv' /var/lib/hardshell-shared/daily-delta-latest.json
+  pq 'hardshell_new_findings{mode="daily"}'
   ```
-- **原因**: 新しいイメージ・パッケージの導入、CVE の一括公開、スキャナ DB の更新。
-- **修正**: bot がトリアージし、Linear `AOI` に記録。修正（イメージ更新・パッケージ更新）はプレイブック経由で Shugo。
+- **原因**: 新しい CVE の公開・スキャナ DB の更新、パッケージやイメージの導入、既知の CVE を含む新しい場所（新しい worktree・runner の新しい externals など。`new_clusters` に出る）。
+- **修正**: bot が cluster 単位でトリアージし、Linear `AOI` に記録。修正（パッケージ更新・古いディレクトリの削除）はプレイブック経由で Shugo、他プロダクトの依存はオーナーへ依頼。
 - **Tier**: 0 / 0–2
-- **誤検知**: スキャナ DB の一括更新（実害の増加ではない）。前日がスキャナ部分失敗（`status=="partial"`）だと翌日に見かけ上増える。
+- **誤検知**: worktree の作成など、既知の脆弱性が新しい場所に複製されただけのとき（`new_clusters` を見れば分かる）。前回スキャンでスキャナが失敗していた場合は鳴らない（`HardshellDeltaBaselineMissing`）。
+
+### HardshellDeltaBaselineMissing
+
+- **意味**: daily の差分を前回レポートと比較できなかった（`hardshell_delta_baseline_ok == 0`）。新規 finding の検知が止まっている。
+- **診断**:
+  ```bash
+  jq '{current_report, prev_report, baseline_reason}' /var/lib/hardshell-shared/daily-delta-latest.json
+  ls -lt /home/shugo/hardshell/reports/ | head
+  jq '.scanner_status' /var/lib/hardshell-shared/daily-latest.json
+  ```
+- **原因**: 前回の daily が無い（初回・90 日の自動削除）、壊れている、前回はスキャナが失敗していた（`previous_report_partial:<scanner>`）、`hardshell delta` の失敗。
+- **修正**: 前回が部分失敗なら次の正常な daily で自然に消える。`hardshell delta` の失敗は bot が PR。スキャンの再実行は Shugo。
+- **Tier**: 0 / 0–2
+- **誤検知**: 前日がスキャナの一過性失敗だった翌日（意図どおり。全件が新規に見えるのを防いでいる）。
 
 ### HardshellNewKEV
 

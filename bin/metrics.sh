@@ -1,9 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Usage: metrics.sh <report.json> [daily|weekly] [<previous report.json>]
+# With a third argument (an empty one means "no previous report"), the delta against the
+# previous report of the same mode is pushed too (hardshell_new_findings and friends). It is
+# read from reports/delta/<report>.delta.json, which is created with `hardshell delta` when
+# missing or older than the report ($HARDSHELL_BIN, default `hardshell` on PATH).
 JSON_FILE="$1"
 MODE="${2:-daily}"
 PUSHGATEWAY="${HARDSHELL_PUSHGATEWAY_URL:-http://localhost:9091}"
+WITH_DELTA=0
+PREV_REPORT=""
+if [[ $# -ge 3 ]]; then
+  WITH_DELTA=1
+  PREV_REPORT="$3"
+fi
 
 if [[ ! -f "$JSON_FILE" ]]; then exit 1; fi
 
@@ -51,6 +62,50 @@ SCANNER_OK_METRICS=$(jq -r '
   | ((.value | if type == "object" then .status else . end) == "ok") as $ok
   | "hardshell_scanner_ok{scanner=\"\(.key)\"} \(if $ok then 1 else 0 end)"
 ' "$JSON_FILE" 2>/dev/null || true)
+
+# Delta against the previous report (fingerprints include the location root, see
+# src/hardshell/delta.py). A delta file that does not name this report and this previous
+# report is ignored, and then the baseline counts as missing: HardshellNewCriticalFindings
+# stays quiet and HardshellDeltaBaselineMissing fires instead.
+DELTA_METRICS=""
+if [[ "$WITH_DELTA" -eq 1 ]]; then
+  DELTA_FILE="$(dirname "$JSON_FILE")/delta/$(basename "$JSON_FILE" .json).delta.json"
+  delta_metrics() {
+    jq -r --arg cur "$(basename "$JSON_FILE")" --arg prev "${PREV_REPORT:+$(basename "$PREV_REPORT")}" '
+      select(.schema == "hardshell-delta/v1" and .current_report == $cur
+             and (.prev_report // "") == $prev)
+      | (if .baseline_ok == true then 1 else 0 end) as $ok
+      | "hardshell_delta_baseline_ok \($ok)",
+        (.counts.new | to_entries[] | "hardshell_new_findings{severity=\"\(.key)\"} \(.value)"),
+        (.counts.resolved | to_entries[] | "hardshell_resolved_findings{severity=\"\(.key)\"} \(.value)"),
+        "hardshell_new_kev_findings \(.counts.new_kev)",
+        (.counts.new_clusters | to_entries[] | "hardshell_new_clusters{severity=\"\(.key)\"} \(.value)")
+    ' "$DELTA_FILE" 2>/dev/null || true
+  }
+  # Reuse a delta file written for this report and this previous report; otherwise make it.
+  if [[ -s "$DELTA_FILE" && ! "$DELTA_FILE" -ot "$JSON_FILE" ]]; then
+    DELTA_METRICS=$(delta_metrics)
+  fi
+  if [[ -z "$DELTA_METRICS" ]]; then
+    # Read the file back only if this run wrote it: after a failed regeneration the old file
+    # (e.g. from before a same-day rescan) would still name this report and look valid.
+    if "${HARDSHELL_BIN:-hardshell}" delta "$JSON_FILE" ${PREV_REPORT:+--prev "$PREV_REPORT"} \
+         -o "$DELTA_FILE" >/dev/null 2>&1; then
+      DELTA_METRICS=$(delta_metrics)
+    else
+      echo "WARN: hardshell delta failed; pushing baseline_ok=0" >&2
+    fi
+  fi
+  if [[ -z "$DELTA_METRICS" ]]; then
+    DELTA_METRICS="hardshell_delta_baseline_ok 0"
+    for sev in critical high medium low info; do
+      DELTA_METRICS+=$'\n'"hardshell_new_findings{severity=\"$sev\"} 0"
+      DELTA_METRICS+=$'\n'"hardshell_resolved_findings{severity=\"$sev\"} 0"
+      DELTA_METRICS+=$'\n'"hardshell_new_clusters{severity=\"$sev\"} 0"
+    done
+    DELTA_METRICS+=$'\n'"hardshell_new_kev_findings 0"
+  fi
+fi
 
 SCAN_TS=$(jq -r '.timestamp' "$JSON_FILE" | xargs -I{} date -d {} +%s 2>/dev/null || date +%s)
 
@@ -110,6 +165,25 @@ fi
     echo "# HELP hardshell_trivy_image_images Running-container images by trivy-image scan state"
     echo "# TYPE hardshell_trivy_image_images gauge"
     echo "$IMAGE_METRICS"
+  fi
+
+  if [[ -n "$DELTA_METRICS" ]]; then
+    # One TYPE line per family, then the samples (grep keeps each family together).
+    echo "# HELP hardshell_delta_baseline_ok 1 if the previous report of this mode was read and complete"
+    echo "# TYPE hardshell_delta_baseline_ok gauge"
+    grep '^hardshell_delta_baseline_ok ' <<<"$DELTA_METRICS" || true
+    echo "# HELP hardshell_new_findings Finding fingerprints not in the previous report"
+    echo "# TYPE hardshell_new_findings gauge"
+    grep '^hardshell_new_findings{' <<<"$DELTA_METRICS" || true
+    echo "# HELP hardshell_resolved_findings Finding fingerprints of the previous report that are gone"
+    echo "# TYPE hardshell_resolved_findings gauge"
+    grep '^hardshell_resolved_findings{' <<<"$DELTA_METRICS" || true
+    echo "# HELP hardshell_new_kev_findings Findings in CISA KEV now that were not in KEV before"
+    echo "# TYPE hardshell_new_kev_findings gauge"
+    grep '^hardshell_new_kev_findings ' <<<"$DELTA_METRICS" || true
+    echo "# HELP hardshell_new_clusters Remediation clusters (location roots) not in the previous report"
+    echo "# TYPE hardshell_new_clusters gauge"
+    grep '^hardshell_new_clusters{' <<<"$DELTA_METRICS" || true
   fi
 
   # Scan timestamp

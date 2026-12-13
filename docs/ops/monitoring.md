@@ -43,7 +43,7 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 | 対象 | メトリクス | 出どころ |
 |---|---|---|
 | hardshell watch（25 分ごと） | `hardshell_watch_last_run_timestamp`, `hardshell_watch_cases_total{status}`（`actionable` / `potentially_affected` / `needs_evidence` / `not_affected`。`not_affected` はディストリ版 nginx で trivy-image が修正済みと示した case: `weekly-ops.md` の `embedded_distro` 判定）, `hardshell_watch_feed_gaps_total`, `hardshell_watch_coverage_gaps_total`, `hardshell_watch_discord_failures` | `src/hardshell/watch_metrics.py`（job `hardshell_watch`） |
-| スキャン（daily 06:00 / weekly 日曜 07:00） | `hardshell_findings_total{severity}`, `hardshell_kev_count`, `hardshell_epss_high_count`, `hardshell_scanner_findings_total{scanner}`（実行したスキャナは 0 件でも出る。`scanner="trivy"` はホスト rootfs、`scanner="trivy-image"` は稼働コンテナのイメージ、weekly のみ。`grype` は 2026-11-29 から定期スキャンでは回さないので系列も出ない）, `hardshell_trivy_image_images{state="total\|scanned\|skipped\|failed"}`（weekly のみ）, `hardshell_scan_timestamp`（すべて `mode` ラベル付き） | `bin/metrics.sh`（job `hardshell`） |
+| スキャン（daily 06:00 / weekly 日曜 07:00） | `hardshell_findings_total{severity}`, `hardshell_kev_count`, `hardshell_epss_high_count`, `hardshell_scanner_findings_total{scanner}`（実行したスキャナは 0 件でも出る。`scanner="trivy"` はホスト rootfs、`scanner="trivy-image"` は稼働コンテナのイメージ、weekly のみ。`grype` は 2026-11-29 から定期スキャンでは回さないので系列も出ない）, `hardshell_trivy_image_images{state="total\|scanned\|skipped\|failed"}`（weekly のみ）, `hardshell_scan_timestamp`, 前回レポートとの差分 `hardshell_new_findings{severity}` / `hardshell_resolved_findings{severity}` / `hardshell_new_kev_findings` / `hardshell_new_clusters{severity}` / `hardshell_delta_baseline_ok`（`reports/delta/<report>.delta.json` から）（すべて `mode` ラベル付き） | `bin/metrics.sh`（job `hardshell`） |
 | orca-server.service | `orca_server_pids_{current,max}`, `orca_server_pids_events_max_total`, `orca_server_memory_{current,anon,max}_bytes`, `orca_server_memory_events_{max,oom_kill}_total`, `host_health_orca_server_cgroup_readable` | `host-health-push.sh`（`/sys/fs/cgroup/system.slice/orca-server.service`） |
 | ホスト | `host_rootfs_used_ratio`, `host_memory_available_ratio`, `host_load1` | `host-health-push.sh`（`df`, `/proc`） |
 | systemd unit | `systemd_unit_active{unit}`（`hardshell-watch.timer`, `secfeed-monitor.timer`, `orca-server.service`, `docker.service`） | `host-health-push.sh`（`systemctl is-active`。timer は待機中も `active`） |
@@ -127,7 +127,8 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | HardshellCoverageGapsGrowing | coverage gaps が 24h 前より多い 30m | warning |
 | HardshellScanStale | daily > 26h / weekly > 8d（mode ごとに判定） | warning |
 | HardshellScannerFailed | `hardshell_scanner_ok == 0`（最新スキャンで失敗したスキャナ。mode / scanner ごと） | warning |
-| HardshellNewCriticalFindings | daily critical が 24h 前より 10 件超増加 | warning |
+| HardshellNewCriticalFindings | daily に前回レポートに無い critical の指紋がある（baseline あり） | warning |
+| HardshellDeltaBaselineMissing | daily の前回レポートを比較に使えなかった（`hardshell_delta_baseline_ok == 0`） | warning |
 | HardshellNewKEV | daily KEV 件数が 24h 前より多い | critical |
 | HardshellNewHighEPSS | daily EPSS-high 件数が 24h 前より多い | warning |
 | HostHealthPushStale | `push_time_seconds{job="host_health"}` が 300s 超古い（または系列なし）2m | critical |
@@ -252,9 +253,27 @@ trivy の rootfs で実行中に消えるファイル（SQLite の `-shm` など
 
 ### HardshellNewCriticalFindings
 
-daily スキャンの critical が前日より 10 件を超えて増えた（新イメージや CVE の一括公開が多い）。
-今日と昨日の `reports/daily-*.json` を比較して新規分をトリアージする。閾値 10 は
-`rules/hardshell-alerts.yml` で調整する。
+daily スキャンに、前回の daily レポートに無かった critical の finding がある。比較は件数ではなく
+**指紋**で行う（2026-12-13 から）。指紋は `id | affected | current_version | 修復単位のルート | image`
+の sha1 で、ルートは `node_modules` より前の場所（runner の `externals.<版>`、nvm の版、worktree、
+アプリのディレクトリなど。`src/hardshell/clusters.py`）。同じ CVE でも新しい worktree に出れば新規に
+なり、同じルートの中で場所が変わっただけなら新規にならない。
+
+以前は「critical の件数が 24h 前より 10 件超増えた」で判定していたため、10 件解消して 10 件増えると
+0 になって見逃し、Pushgateway の再起動で `offset 1d` の値が欠けると判定できなかった。
+
+`bin/scan.sh` が前回の daily を `bin/metrics.sh` の第 3 引数に渡し、metrics.sh が
+`hardshell delta`（`reports/delta/daily-<date>.delta.json`）の件数を push する。値は次のスキャンまで
+変わらないので、アラートは新規がある日のあいだ鳴り、次の daily で消える。一覧は
+`/var/lib/hardshell-shared/daily-delta-latest.json`（`new_findings` と `new_clusters`）。
+`hardshell_new_clusters` は前回に 1 件も無かったルートの数（新しい worktree など）。
+
+### HardshellDeltaBaselineMissing
+
+daily の差分が計算できなかった（`hardshell_delta_baseline_ok == 0`）。前回のレポートが無い、
+読めない、または今回 ok だったスキャナが前回は失敗していた（全件が新規に見えてしまう）。この間は
+`HardshellNewCriticalFindings` を鳴らさない。理由は `daily-delta-latest.json` の `baseline_reason`。
+次の正常な daily で消える。
 
 ### HardshellNewKEV
 

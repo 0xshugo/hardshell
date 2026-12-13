@@ -141,6 +141,58 @@ def notify(
     asyncio.run(_run_notify(report, prev, webhook, config))
 
 
+@app.command(name="delta")
+def delta_command(
+    report: Annotated[Path, typer.Argument(help="Current scan report JSON")],
+    prev: Annotated[
+        Path | None, typer.Option("--prev", help="Previous report of the same mode")
+    ] = None,
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Write the delta JSON here")
+    ] = None,
+    max_listed: Annotated[
+        int, typer.Option("--max-listed", min=0, help="Most new findings to list")
+    ] = 2000,
+) -> None:
+    """Compare two reports by finding fingerprint (new / resolved / new clusters).
+
+    Writes hardshell-delta/v1 JSON (stdout without --output). bin/metrics.sh pushes its
+    counts; a missing or partial previous report sets baseline_ok=false.
+    """
+    import os
+    import tempfile
+
+    from hardshell.delta import summarize_delta
+
+    prev_path = prev if prev and str(prev) else None
+    try:
+        summary = summarize_delta(report, prev_path, max_listed=max_listed)
+    except (OSError, ValueError) as exc:
+        console.print(f"[red]cannot read {report}: {exc}[/red]")
+        raise typer.Exit(1) from exc
+    text = json.dumps(summary, ensure_ascii=False, indent=1) + "\n"
+    if output is None:
+        typer.echo(text, nl=False)
+        return
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{output.name}.", dir=output.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, output)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    counts = summary["counts"]
+    assert isinstance(counts, dict)
+    console.print(
+        f"delta: baseline_ok={summary['baseline_ok']} new_critical={counts['new']['critical']} "
+        f"new_high={counts['new']['high']} new_clusters_critical="
+        f"{counts['new_clusters']['critical']} -> {output}"
+    )
+
+
 def _guardian_root() -> Path:
     """Prefer HARDSHELL_HOME, then cwd with build/, then package checkout root."""
     import os

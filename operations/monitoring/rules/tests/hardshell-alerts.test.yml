@@ -114,21 +114,6 @@ tests:
           reverted nginx). List them with `jq ''.coverage_gaps'' build/early-warning.json` and see docs/ops/weekly-ops.md.
           Runbook: docs/ops/monitoring.md#hardshellcoveragegapsgrowing'
   - eval_time: 1440m
-    alertname: HardshellNewCriticalFindings
-    exp_alerts: []
-  - eval_time: 1560m
-    alertname: HardshellNewCriticalFindings
-    exp_alerts:
-    - exp_labels:
-        severity: warning
-        job: hardshell
-        mode: daily
-      exp_annotations:
-        summary: daily scan found more than 10 new critical findings vs 24h ago
-        description: 'The critical count rose by more than 10 since yesterday''s daily scan (usually a
-          new image or a new CVE batch). Diff today''s and yesterday''s reports/daily-*.json and triage
-          the new items. Runbook: docs/ops/monitoring.md#hardshellnewcriticalfindings'
-  - eval_time: 1440m
     alertname: HardshellNewKEV
     exp_alerts: []
   - eval_time: 1560m
@@ -165,9 +150,6 @@ tests:
   - series: hardshell_watch_coverage_gaps_total{job="hardshell_watch"}
     values: 5x300 4x30
   alert_rule_test:
-  - eval_time: 1560m
-    alertname: HardshellNewCriticalFindings
-    exp_alerts: []
   - eval_time: 1560m
     alertname: HardshellNewKEV
     exp_alerts: []
@@ -346,3 +328,68 @@ tests:
   - eval_time: 25m
     alertname: HardshellScannerFailed
     exp_alerts: []
+
+# HardshellNewCriticalFindings keys on new fingerprints, not on the net count. The critical
+# total stays at 376 (3 fixed, 3 new: the old `> 10 vs offset 1d` rule saw 0) and the delta
+# reports 3 new: fires. A weekly delta never fires it. The value is held until the next scan.
+- interval: 5m
+  input_series:
+  - series: hardshell_findings_total{job="hardshell",mode="daily",severity="critical"}
+    values: 376x330
+  - series: hardshell_new_findings{job="hardshell",mode="daily",severity="critical"}
+    values: 0x300 3x30
+  - series: hardshell_delta_baseline_ok{job="hardshell",mode="daily"}
+    values: 1x330
+  - series: hardshell_new_findings{job="hardshell",mode="weekly",severity="critical"}
+    values: 9x330
+  - series: hardshell_delta_baseline_ok{job="hardshell",mode="weekly"}
+    values: 1x330
+  alert_rule_test:
+  - eval_time: 1440m
+    alertname: HardshellNewCriticalFindings
+    exp_alerts: []
+  - eval_time: 1560m
+    alertname: HardshellNewCriticalFindings
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: hardshell
+        mode: daily
+      exp_annotations:
+        summary: daily scan found critical findings that were not in the previous report
+        description: 'New critical fingerprints appeared since the previous daily scan (a new CVE, a new
+          package version, or a known CVE in a new place such as a new worktree). The list with each
+          finding''s cluster is in /var/lib/hardshell-shared/daily-delta-latest.json (`jq ''.new_clusters,
+          [.new_findings[] | select(.severity == "critical")]''`). Runbook: docs/ops/monitoring.md#hardshellnewcriticalfindings'
+  - eval_time: 1560m
+    alertname: HardshellDeltaBaselineMissing
+    exp_alerts: []
+
+# Baseline missing (no previous report, unreadable, or a scanner failed in it): every finding
+# would look new, so HardshellNewCriticalFindings is suppressed and the gap itself alerts.
+- interval: 5m
+  input_series:
+  - series: hardshell_new_findings{job="hardshell",mode="daily",severity="critical"}
+    values: 0x300 500x30
+  - series: hardshell_delta_baseline_ok{job="hardshell",mode="daily"}
+    values: 1x300 0x30
+  alert_rule_test:
+  - eval_time: 1440m
+    alertname: HardshellDeltaBaselineMissing
+    exp_alerts: []
+  - eval_time: 1560m
+    alertname: HardshellNewCriticalFindings
+    exp_alerts: []
+  - eval_time: 1560m
+    alertname: HardshellDeltaBaselineMissing
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: hardshell
+        mode: daily
+      exp_annotations:
+        summary: daily scan could not be compared with the previous report
+        description: 'There was no previous daily report, it could not be read, or a scanner that finished
+          now had failed in it, so new findings are not being detected (HardshellNewCriticalFindings
+          stays quiet). Read `.baseline_reason` in /var/lib/hardshell-shared/daily-delta-latest.json.
+          Runbook: docs/ops/monitoring.md#hardshelldeltabaselinemissing'
