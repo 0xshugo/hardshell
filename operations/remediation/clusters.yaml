@@ -1,0 +1,177 @@
+# Remediation clusters: who owns each location root and how it is fixed.
+#
+# `hardshell cluster <report>` groups findings by cluster id (src/hardshell/clusters.py:
+# runner:…, nvm:…, brew:…, apt:nodejs, ide:…, worktree:…, app:<path>, os:…, image:…) and
+# annotates each cluster with the first entry below whose `pattern` (a Python regex, matched
+# against the whole cluster id with re.search) matches. `{1}`, `{2}` in owner / fix / verify /
+# rollback are replaced with the pattern's capture groups.
+#
+# Initial data: SOC report soc-autoremediation-20261213 §2-1 (host daily, 2026-12-12 scan).
+# tier (§3-1):
+#   auto      SOC-A: may run without asking and report afterwards (reversible, verified,
+#             allowlisted). Nothing runs from this file today; an executor needs its own
+#             approved opsd verb (§3-5 item 6, owner approval required).
+#   approve   SOC-B: one-click approval in Orca `Needs you`, then run.
+#   delegate  SOC-C: never automated here; file an issue with the owner.
+# A cluster that matches no entry is reported with tier delegate and owner unknown.
+version: 1
+clusters:
+  # --- GitHub Actions runner (owner: runner-user) -------------------------------------------
+  - key: runner-stale-externals          # R1 (and R5 once the runner has self-updated)
+    pattern: '^runner:externals\.(.+)$'
+    owner: runner
+    tier: auto
+    fix: >-
+      Delete actions-runner/externals.{1} unless the `externals` symlink points to it (that one
+      is the running version) and only while the runner is idle.
+    verify: >-
+      readlink actions-runner/externals is not externals.{1}; the runner service is active and
+      `run.sh --check` passes; the next daily has no runner:externals.{1} cluster.
+    rollback: >-
+      None needed (the runner's self-update recreates it); keep a 7-day tarball under
+      /var/backups/hardshell/ before deleting.
+  - key: runner-stale-bin
+    pattern: '^runner:bin\.(.+)$'
+    owner: runner
+    tier: auto
+    fix: >-
+      Delete actions-runner/bin.{1} unless the `bin` symlink points to it, while the runner is
+      idle.
+    verify: readlink actions-runner/bin is not bin.{1}; the runner service is active.
+    rollback: None needed (self-update recreates it); 7-day tarball before deleting.
+  - key: runner-update-workdir           # R2
+    pattern: '^runner:_work/_update$'
+    owner: runner
+    tier: auto
+    fix: Delete actions-runner/_work/_update while the runner is idle (self-update work area).
+    verify: The runner service is active; the next daily has no runner:_work/_update cluster.
+    rollback: None needed (recreated on the next self-update).
+  - key: runner-container-node           # R3 / R4
+    pattern: '^runner:_work/__externals__/(node\d+)$'
+    owner: runner
+    tier: auto
+    fix: >-
+      Delete actions-runner/_work/__externals__/{1} while the runner is idle (copied in for
+      container jobs; node16 is gone from current runners, node20 from v2.339.0).
+    verify: The runner service is active; the next container job recreates what it needs.
+    rollback: None needed (the runner copies it again for the next container job).
+  - key: runner-current-externals        # R5 (the running version, while it is current)
+    pattern: '^runner:externals$'
+    owner: runner
+    tier: approve
+    fix: >-
+      Let the runner self-update (v2.339.0 ships NODE24_VERSION=24.24.0 and no node20); update
+      by hand after approval if it has not self-updated within 72 hours.
+    verify: The runner reports the new version and the service is active.
+    rollback: Reinstall the previous runner release.
+  - key: runner-checkout                 # R6
+    pattern: '^runner:_work/([^/]+)/[^/]+$'
+    owner: product:{1}
+    tier: delegate
+    fix: >-
+      Ask the {1} owner to update the vulnerable dependencies (tar, cross-spawn, proxy-addr);
+      this is the CI checkout of that repository.
+    verify: The next CI run checks out the fixed lockfile; the next daily drops the cluster.
+    rollback: Revert the dependency PR in {1}.
+
+  # --- shugo's toolchains -------------------------------------------------------------------
+  - key: npm-global                      # N1
+    pattern: '^app:home/([^/]+)/\.npm-global(/|$)'
+    owner: user:{1}
+    tier: approve
+    fix: npm -g outdated, then npm -g update (as {1}).
+    verify: npm -g outdated is empty for the fixed packages; MCP / AI CLIs still start.
+    rollback: npm -g install <package>@<previous version>.
+  - key: nvm-node                        # N2
+    pattern: '^nvm:v?(\d+)\.(.+)$'
+    owner: user
+    tier: approve
+    fix: >-
+      nvm install {1} (latest {1}.x security release), nvm alias default to it, then
+      nvm uninstall v{1}.{2}.
+    verify: node --version under nvm shows the new {1}.x; the old version directory is gone.
+    rollback: nvm install v{1}.{2} && nvm alias default v{1}.{2}.
+  - key: apt-nodejs                      # N3
+    pattern: '^apt:nodejs$'
+    owner: apt
+    tier: approve
+    fix: >-
+      apt-get install --only-upgrade nodejs (NodeSource). Adding NodeSource to
+      unattended-upgrades would make later updates automatic.
+    verify: /usr/bin/node --version is the latest security release of its major line.
+    rollback: apt-get install nodejs=<previous version>.
+  - key: brew-formula                    # B1 / B2 (brew:node covers Cellar/node and lib/node_modules)
+    pattern: '^brew:(.+)$'
+    owner: brew
+    tier: approve
+    fix: brew upgrade {1}, then brew cleanup {1}.
+    verify: brew list --versions {1} shows only the new version.
+    rollback: brew install {1}@<previous major> or reinstall the previous bottle.
+  - key: ide-server                      # I1
+    pattern: '^ide:([^:]+):(.+)$'
+    owner: user
+    tier: approve
+    fix: >-
+      Delete the old {1} server build {2} (no running process uses it); the IDE downloads the
+      current build on the next connection.
+    verify: No process runs from the deleted directory; the next IDE connection works.
+    rollback: None needed (the IDE downloads it again).
+
+  # --- other products (orca-control workspaces, services) -----------------------------------
+  - key: news-origin-probe               # A1 (throw-away probe tree)
+    pattern: '^app:var/lib/orca-control/news-origin/work/probe(/|$)'
+    owner: product:aoifuture-web
+    tier: approve
+    fix: Delete the probe work tree (and its .vercel/output) if it is no longer used.
+    verify: The news build still runs from work/src.
+    rollback: Re-create the probe tree from aoifuture-web.
+  - key: news-origin-src                 # A1
+    pattern: '^app:var/lib/orca-control/news-origin/work/'
+    owner: product:aoifuture-web
+    tier: delegate
+    fix: >-
+      Ask the aoifuture-web owner to update dependencies (astro 6 -> 7 is a major update, tar).
+      One PR in aoifuture-web closes every tree that shares its lockfile.
+    verify: The next daily drops the cluster after the work tree is rebuilt.
+    rollback: Revert the dependency PR.
+  - key: stale-worktree                  # A2
+    pattern: '^worktree:([^/]+)/(.+)$'
+    owner: product:{1}
+    tier: approve
+    fix: >-
+      git worktree remove the {1} worktree {2} after checking it has no unpushed commits or
+      uncommitted changes.
+    verify: git worktree list no longer shows {2}; the branch still exists on the remote.
+    rollback: git worktree add again from the pushed branch.
+  - key: memory-os-mcp                   # A3
+    pattern: '^app:opt/mcp-servers/memory-os-mcp(/|$)'
+    owner: product:memory-os-mcp
+    tier: delegate
+    fix: Ask the owner to update dependencies (hono, fast-uri, cross-spawn, proxy-addr) and rebuild the image.
+    verify: The next daily and weekly drop the cluster.
+    rollback: Revert the dependency PR.
+  - key: nictia                          # A4
+    pattern: '^app:home/[^/]+/(services/nictia|nictia-site)(/|$)'
+    owner: product:nictia
+    tier: delegate
+    fix: Ask the nictia owner to update dependencies (next, brace-expansion, cross-spawn).
+    verify: The next daily drops the cluster.
+    rollback: Revert the dependency PR.
+
+  # --- broad fallbacks ------------------------------------------------------------------------
+  - key: container-image                 # §2-2 (weekly trivy-image)
+    pattern: '^image:(.+)$'
+    owner: image
+    tier: approve
+    fix: >-
+      Pull a fixed tag of {1} (or rebuild a self-built image) and recreate the container through
+      an approved playbook in operations/playbooks/.
+    verify: The container is healthy on the new image; the next weekly drops the cluster.
+    rollback: Recreate the container on the previous image digest.
+  - key: os-packages
+    pattern: '^os:(.+)$'
+    owner: apt
+    tier: approve
+    fix: apt-get upgrade of the listed packages ({1}); kernel packages need a reboot window.
+    verify: The next daily drops the fixed package versions.
+    rollback: apt-get install <package>=<previous version>.
