@@ -47,9 +47,9 @@ Discord に届く Prometheus アラートを受けたときに、誰が・何分
 - **読み取りは可**: `pm2 jlist` / `pm2 ls` / `pm2 logs --nostream` など状態を見るだけのコマンドは使ってよい。ただし
   `pm2 jlist` / `pm2 show` / `pm2 env` は env（秘密情報）を含むので、`jq` で必要なフィールドだけ抜き、生の出力を
   貼り付け・保存しない。
-- **検知（未実装）**: pm2 の再起動ループは `AppRestartLoop`（critical、10 分で 4 回以上）で鳴る**予定**。収集器とルールは
-  #107 で追加する。#107 のマージとホストへの適用（`apply-monitoring.sh`）が済むまで、このループを知らせるアラートは無い。
-  それまでは週次レビューで `restart_time` を `jq` で抜いて確認する。
+- **検知**: pm2 の再起動ループは [`AppRestartLoop`](#apprestartloop)（critical、10 分で 4 回以上）で鳴る。収集器は
+  `app-restarts-push.sh`（#107）。ホストに `apply-monitoring.sh` で適用するまでは鳴らないので、未適用の間は週次レビューで
+  `restart_time` を `jq` で抜いて確認する。
 - **共有**: このルールは各 Orca bot のワークスペース（`AGENTS.md`）にも載せる。このリポジトリの外にある bot には、
   オーナー経由で同じ文面を共有する。
 
