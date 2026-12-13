@@ -20,7 +20,7 @@ MemoryMax=128M
 TasksMax=32
 
 # Hardening: the collector only reads /sys/fs/cgroup, /proc, runs df,
-# `systemctl is-active`, `docker ps -q` and `docker inspect --format`, and PUTs to
+# `systemctl is-active` / `show`, `docker ps -q` and `docker inspect --format`, and PUTs to
 # 127.0.0.1:9091.
 NoNewPrivileges=true
 ProtectSystem=strict

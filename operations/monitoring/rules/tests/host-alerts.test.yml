@@ -528,3 +528,30 @@ tests:
         description: '収集器が Docker を読めない間、host_container_expected / host_container_health が出ないため
           ContainerDown と ContainerUnhealthy は盲目になる。収集器ユーザーで `id` と `docker ps` を確認し、
           `systemctl status hardshell-host-health` と journal の理由を見る。 Runbook: docs/ops/monitoring.md#hosthealthdockerunreadable'
+# Auto-sync: one abort between good runs stays quiet; repeated aborts warn after 30 minutes,
+# including the gaps while a run is in progress (no sample).
+- interval: 1m
+  input_series:
+  - series: host_auto_sync_failed{job="host_health"}
+    values: '0x10 1x9 0x100'
+  alert_rule_test:
+  - eval_time: 45m
+    alertname: HardshellAutoSyncAborting
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: host_auto_sync_failed{job="host_health"}
+    values: '1x9 _ 1x9 _ 1x9 _ 1x9'
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: HardshellAutoSyncAborting
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: HardshellAutoSyncAborting
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: host_health
+      exp_annotations:
+        summary: 'hardshell auto-sync has been aborting for 30 minutes'
+        description: 'hardshell-auto-sync.service keeps failing, so merged changes are not being deployed. Read the reason with `tail -n 5 /var/log/aoifuture/hardshell-ops.log`; for ABORT_DIRTY_WORKTREE the changed tracked files are listed by `jq .git_dirty_files /var/lib/hardshell-shared/version.json`. Runbook: docs/ops/monitoring.md#hardshellautosyncaborting'
