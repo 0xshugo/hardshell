@@ -266,9 +266,11 @@ class BudgetLedger:
             with self.connect() as db:
                 if db.execute("SELECT 1 FROM blocked WHERE provider=?", (provider,)).fetchone():
                     raise BudgetDeniedError("usage_contract_violation")
+                # Month first: with both caps spent, the one that does not reset tomorrow
+                # is the reason to report.
                 for column, period, value in (
-                    ("day", "daily", stamp.strftime("%Y-%m-%d")),
                     ("month", "monthly", stamp.strftime("%Y-%m")),
+                    ("day", "daily", stamp.strftime("%Y-%m-%d")),
                 ):
                     limits = config[period]
                     if any(

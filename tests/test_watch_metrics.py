@@ -219,3 +219,27 @@ def test_metrics_sh_omits_scanner_ok_for_reports_without_scanner_status(tmp_path
     res = subprocess.run(["bash", str(script), str(report), "daily"], env=env, capture_output=True)
     assert res.returncode == 0, res.stderr.decode()
     assert "hardshell_scanner_ok" not in out_file.read_text()
+
+
+def test_ai_unavailable_carries_the_reason_for_every_provider():
+    report = {
+        "ai_readiness": {
+            "jev": {"status": "unavailable", "reason": "organization_binding_missing_or_mismatch"},
+            "llm": {"status": "ready"},
+        }
+    }
+    lines = format_watch_metrics(report, now=0).splitlines()
+    assert "# TYPE hardshell_watch_ai_unavailable gauge" in lines
+    assert (
+        'hardshell_watch_ai_unavailable{provider="jev",'
+        'reason="organization_binding_missing_or_mismatch"} 1'
+    ) in lines
+    # Pushes are POSTs, so a recovered provider must overwrite its old reason series.
+    assert 'hardshell_watch_ai_unavailable{provider="llm",reason="none"} 0' in lines
+    assert "hardshell_watch_ai_unavailable" not in format_watch_metrics({}, now=0)
+
+
+def test_ai_unavailable_reason_is_sanitized():
+    report = {"ai_readiness": {"jev": {"status": "unavailable", "reason": 'x"} 9\nboom'}}}
+    text = format_watch_metrics(report, now=0)
+    assert 'hardshell_watch_ai_unavailable{provider="jev",reason="x___9_boom"} 1' in text

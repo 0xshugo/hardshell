@@ -10,9 +10,30 @@ import httpx
 
 
 async def local_readiness(budget, url, model, *, client=None):
+    """LLM budget capacity plus model availability; a model fault wins over a spent cap.
+
+    The model is checked even when a daily/monthly cap is spent, so a broken model is not
+    reported as ordinary budget use. ``budget_reason`` then keeps the cap, which is what lets
+    cached answers still be replayed (see ``triage_batch``).
+    """
     limits = budget.readiness("llm")
-    if limits["status"] != "ready":
+    exhausted = str(limits.get("reason", "")).endswith("_budget_exhausted")
+    if limits["status"] != "ready" and not exhausted:
         return limits
+    configured = budget.policy["providers"]["llm"]["model"]
+    fault = await _model_fault(url, model, configured, client)
+    if fault:
+        down = {"status": "unavailable", "reason": fault}
+        if exhausted:
+            down["budget_reason"] = limits["reason"]
+        return down
+    if not exhausted:
+        limits["verification"] = "model_available_not_inference_proof"
+    return limits
+
+
+async def _model_fault(url, model, configured, client):
+    """Reason the local model cannot serve ``model``, or None."""
     parsed = urlparse(url or "")
     if (
         parsed.scheme != "http"
@@ -22,12 +43,12 @@ async def local_readiness(budget, url, model, *, client=None):
         or parsed.query
         or parsed.fragment
         or parsed.path.rstrip("/") != "/v1"
-        or model != limits["model"]
+        or model != configured
     ):
-        return {"status": "unavailable", "reason": "invalid_local_model_config"}
+        return "invalid_local_model_config"
     if client is None:
         async with httpx.AsyncClient() as owned:
-            return await local_readiness(budget, url, model, client=owned)
+            return await _model_fault(url, model, configured, owned)
     try:
         async with asyncio.timeout(5):
             async with client.stream(
@@ -41,7 +62,6 @@ async def local_readiness(budget, url, model, *, client=None):
                         raise ValueError("response_limit")
         if model not in {entry["id"] for entry in json.loads(raw)["data"]}:
             raise ValueError("model_missing")
-        limits["verification"] = "model_available_not_inference_proof"
-        return limits
+        return None
     except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError):
-        return {"status": "unavailable", "reason": "local_model_unavailable"}
+        return "local_model_unavailable"

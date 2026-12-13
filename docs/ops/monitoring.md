@@ -122,7 +122,9 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | HardshellWatchStale | `time() - hardshell_watch_last_run_timestamp > 5400`（または系列なし）5m | critical |
 | HardshellActionableCase | `hardshell_watch_cases_total{status="actionable"} > 0` 1m | critical |
 | HardshellDiscordNotifyFailing | `hardshell_watch_discord_failures > 0` 1m | warning |
-| HardshellAIUnavailable | `hardshell_watch_ai_ready == 0` 2h（provider ごと） | warning |
+| HardshellAIUnavailable | `hardshell_watch_ai_ready == 0` 2h（provider ごと。理由が日次・月次の予算消化のときは除く） | warning |
+| HardshellAIMonthlyBudgetExhausted | `hardshell_watch_ai_unavailable{reason="monthly_budget_exhausted"} == 1` 2h | warning |
+| HardshellAIDailyBudgetShort | 同じ指標の `daily_budget_exhausted` が 3 日連続 | warning |
 | HardshellSharedStale | `hardshell_shared_file_timestamp` が `early-warning.json` で 2h 超、`daily-latest.json` で 30h 超（file ごと） | warning |
 | HardshellFeedGaps | `hardshell_watch_feed_gaps_total > 0` 1h | warning |
 | HardshellCoverageGapsGrowing | coverage gaps が 24h 前より多い 30m | warning |
@@ -189,7 +191,7 @@ watch 自身の Discord 通知（HIGH / digest）が失敗しているか webhoo
 
 ### HardshellAIUnavailable
 
-AI（Jev / ローカル LLM）の準備確認（`ai_readiness`）が 2 時間続けて失敗している。AI は助言のみで、
+AI（Jev / ローカル LLM）の準備確認（`ai_readiness`）が、予算消化以外の理由で 2 時間続けて失敗している。AI は助言のみで、
 検知・共有・通知には影響しない（watch は exit 3 で終わるが `early-warning.json` などは公開され、unit は
 `SuccessExitStatus=2 3` なので failed にならない）。準備できているプロバイダだけで AI は動く
 （Jev 不可なら LLM のみ、LLM 不可なら Jev のみ）。`ai_review` が付かないのは両方不可のときだけ。
@@ -200,9 +202,24 @@ jq .ai /var/lib/hardshell-shared/version.json
 ```
 
 `providers.<jev|llm>.reason` が原因。Jev の `funding_authentication_required` / `provider_funds_insufficient` /
-`provider_funds_expiring` / `price_quote_expired` / `*_budget_exhausted`、LLM の `local_model_unavailable` /
+`provider_funds_expiring` / `price_quote_expired` / `organization_binding_missing_or_mismatch`、LLM の `local_model_unavailable` /
 `invalid_local_model_config` が主な値。LLM は `docker ps` で `hardshell-llm` コンテナの状態を確認する。
 Tier とコマンドは [`runbook-alerts.md`](runbook-alerts.md#hardshellaiunavailable)。
+
+理由は `hardshell_watch_ai_unavailable{provider,reason}` にも出る（ready は `reason="none"` の 0。push は POST なので
+全プロバイダの系列を毎回出して古い理由を残さない）。
+
+### HardshellAIMonthlyBudgetExhausted
+
+月次上限を使い切り、翌月 1 日（UTC）まで新しい判定をしない（キャッシュの再生は続く）。上限の変更はオーナー判断。
+Tier とコマンドは [`runbook-alerts.md`](runbook-alerts.md#hardshellaimonthlybudgetexhausted)。
+
+### HardshellAIDailyBudgetShort
+
+日次上限の消化は通常の状態なので単独では通知しない（ダッシュボードの `hardshell_watch_ai_unavailable` で見る）。
+3 日連続で使い切ったときだけ鳴る。`severity: info` にしないのは、Alertmanager が `critical` / `warning` 以外を
+既定の receiver（`discord-critical`）へ送るため。
+Tier とコマンドは [`runbook-alerts.md`](runbook-alerts.md#hardshellaidailybudgetshort)。
 
 ### HardshellSharedStale
 
@@ -587,7 +604,8 @@ qwen3:1.7b を 1 CPU で動かすため最大 60 秒/回かかり関連性判定
 `ai_run_skips{provider="jev",reason="jev_unavailable"}` / `{provider="llm",reason="llm_unavailable"}`、
 両方不可は `ai_run_deferrals{reason="ai_pipeline_unavailable"}` と `ai_deferred_cases` に出る。
 
-準備確認の結果は `hardshell_watch_ai_ready{provider}`（1 = ready、0 = unavailable。`--ai` の実行のみ）、
+準備確認の結果は `hardshell_watch_ai_ready{provider}`（1 = ready、0 = unavailable。`--ai` の実行のみ）と
+`hardshell_watch_ai_unavailable{provider,reason}`（理由）、
 watch の終了コードは `hardshell_watch_exit_status`（0 / 2 / 3）として毎回 push する。
 
 ## 既知のギャップ
