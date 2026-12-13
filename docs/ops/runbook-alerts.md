@@ -47,9 +47,9 @@ Discord に届く Prometheus アラートを受けたときに、誰が・何分
 - **読み取りは可**: `pm2 jlist` / `pm2 ls` / `pm2 logs --nostream` など状態を見るだけのコマンドは使ってよい。ただし
   `pm2 jlist` / `pm2 show` / `pm2 env` は env（秘密情報）を含むので、`jq` で必要なフィールドだけ抜き、生の出力を
   貼り付け・保存しない。
-- **検知（未実装）**: pm2 の再起動ループは `AppRestartLoop`（critical、10 分で 4 回以上）で鳴る**予定**。収集器とルールは
-  #107 で追加する。#107 のマージとホストへの適用（`apply-monitoring.sh`）が済むまで、このループを知らせるアラートは無い。
-  それまでは週次レビューで `restart_time` を `jq` で抜いて確認する。
+- **検知**: pm2 の再起動ループは [`AppRestartLoop`](#apprestartloop)（critical、10 分で 4 回以上）で鳴る。収集器は
+  `app-restarts-push.sh`（#107）。ホストに `apply-monitoring.sh` で適用するまでは鳴らないので、未適用の間は週次レビューで
+  `restart_time` を `jq` で抜いて確認する。
 - **共有**: このルールは各 Orca bot のワークスペース（`AGENTS.md`）にも載せる。このリポジトリの外にある bot には、
   オーナー経由で同じ文面を共有する。
 
@@ -119,6 +119,9 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [HighErrorRate](#higherrorrate) | critical | app_alerts | あらもと（aoi-system）/ Shugo sudo | 0 / 1–2 |
 | [ContainerDown](#containerdown) | critical | container_alerts | あらもと（allowlist）/ Shugo sudo | 0 / 1–2 |
 | [ContainerUnhealthy](#containerunhealthy) | warning | container_alerts | あらもと（allowlist）/ Shugo sudo | 0 / 1–2 |
+| [AppRestartLoop](#apprestartloop) | critical | app_alerts | Shugo sudo（コンテナ再起動） | 0 / 2 |
+| [AppRestartProbeFailing](#apprestartprobefailing) | warning | app_alerts | Shugo sudo | 0 / 2 |
+| [AppRestartProbeStale](#apprestartprobestale) | warning | app_alerts | ops queue（`timer-start`）/ Shugo sudo | 0 / 1–2 |
 
 閾値・`for`・severity を変える修正は、どのアラートでも bot が PR（Tier 0）→ マージ後に
 `hardshell-ops sync-hardshell` と `reload-alerts`（あらもと、Tier 1）で反映できる。
@@ -700,6 +703,58 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **修正**: allowlist は `apply-compose`（あらもと）、他は Shugo。
 - **Tier**: 0 / 1–2
 - **誤検知**: healthcheck の `start_period` が短すぎるコンテナは起動直後に unhealthy になり得る（3 分以内に healthy に戻れば鳴らない）。収集器が docker を読めないと（`host_health_docker_readable == 0`）系列が消えてこのアラートは鳴らなくなる。収集器自体が止まった場合は `HostHealthPushStale` が鳴る。
+
+### AppRestartLoop
+
+- **意味**: コンテナ内の pm2 が同じアプリを直近 10 分で 4 回以上再起動した。ラベル `container` / `app` / `pm_id` を見る。
+  コンテナ自体は `running` / `healthy` のままなので、ContainerDown・ContainerUnhealthy は鳴らない。
+- **診断**（収集器の `--print` は app 名と回数だけを出す。pm2 の生出力 `pm2 jlist` / `pm2 env` / `pm2 show` は env＝秘密情報を含むので、表示・貼り付けしない）:
+  ```bash
+  pq 'increase(hardshell_app_restarts_total[10m])'
+  bash operations/monitoring/app-restarts-push.sh --print
+  docker logs --since 15m --tail 100 <container>
+  ```
+- **原因**: アプリのクラッシュ（依存先の停止、設定・シークレットの不整合、メモリ不足）。または pm2 単体の restart による
+  孤児プロセス: postiz のイメージには `ps` が無く、pm2 の TreeKill が子プロセスを殺せない。2026-12-05 に bot が
+  `pm2 restart orchestrator` を実行した結果、旧 node が :3002 を握ったまま残り、新しい orchestrator が `EADDRINUSE` で
+  約 30 秒ごとに落ち続けた（4.5 日で 13,137 回、CPU 上限に張り付き）。
+- **修正**: **pm2 単体（`pm2 restart` / `pm2 reload` / `pm2 kill`）は使わない。コンテナごと再起動する**
+  （`docker restart <container>` 相当を承認済みの経路で。postiz は ops キュー verb `restart-container`（#109）、それ以外は
+  `operations/playbooks/` のプレイブック。Coolify UI の Restart を独立した経路にしない）。再起動後 2 分、`restart_time` が増えないことを
+  `pq 'hardshell_app_restarts_total'` で確認する。コンテナ再起動で止まらなければアプリ側の修正（担当者）。
+- **Tier**: 0 / 2
+- **誤検知**: デプロイ直後に意図して pm2 を数回再起動した場合。10 分で 3 回までは鳴らない。
+
+### AppRestartProbeFailing
+
+- **意味**: allowlist のコンテナ（`app-restarts-push.sh` の `APP_RESTARTS_CONTAINERS`、現状 postiz のみ）は稼働中だが、
+  `pm2 jlist` が 15 分失敗し続けている。その間 AppRestartLoop は盲目。
+- **診断**:
+  ```bash
+  pq 'hardshell_app_restarts_probe_ok'
+  bash operations/monitoring/app-restarts-push.sh --print   # stderr に失敗理由
+  docker ps --filter name=<container> --format '{{.Names}}\t{{.Status}}'
+  ```
+- **原因**: pm2 デーモンの停止（アプリも止まっている可能性が高い）、イメージ更新で pm2 が無くなった、docker exec の timeout（高負荷）。
+- **修正**: pm2 デーモンが落ちているならコンテナごと再起動（AppRestartLoop と同じく pm2 単体は触らない）。
+  イメージが pm2 を使わなくなったなら allowlist から外す PR（Tier 0）。
+- **Tier**: 0 / 2
+- **誤検知**: ホストの高負荷で 15 秒の timeout を超え続けた場合。
+
+### AppRestartProbeStale
+
+- **意味**: `hardshell-app-restarts.timer` の収集器が 5 分以上 push していない。
+- **診断**:
+  ```bash
+  systemctl status hardshell-app-restarts.timer hardshell-app-restarts.service --no-pager
+  systemctl list-timers hardshell-app-restarts.timer --no-pager
+  pq 'time() - push_time_seconds{job="hardshell_app_restarts"}'
+  ```
+  `journalctl -u hardshell-app-restarts.service -n 20`（Shugo に依頼）
+- **原因**: timer 停止、未インストール（`apply-monitoring.sh --apply` 前）、Pushgateway 停止（ScrapeTargetDown も鳴る）。
+- **修正**: `apply-monitoring.sh --apply`（ops queue の `apply-monitoring` verb または Shugo sudo）で再導入・起動。
+- **Tier**: 0 / 1–2
+- **誤検知**: 導入前（系列なし）は `absent()` で鳴る。導入と同時にルールを反映すること。
 
 ## 3. エスカレーション
 

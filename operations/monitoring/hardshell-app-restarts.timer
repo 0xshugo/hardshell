@@ -1,0 +1,13 @@
+[Unit]
+Description=Push in-container process-manager (pm2) restart counters every 60s
+Documentation=file:///home/shugo/hardshell/docs/ops/monitoring.md
+
+[Timer]
+OnBootSec=90s
+# Schedules a run on a fresh enable or start without a reboot (see hardshell-auto-sync.timer).
+OnActiveSec=60s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

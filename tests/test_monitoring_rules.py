@@ -224,7 +224,14 @@ def test_app_rules_drop_dead_rules_and_keep_the_rest_unchanged() -> None:
     (group,) = _load(APP_RULES)["groups"]
     assert group["interval"] == "30s"
     rules = {r["alert"]: r for r in _alerts(APP_RULES)}
-    assert set(rules) == {"ScrapeTargetDown", "SlowAPIResponses", "HighErrorRate"}
+    assert set(rules) == {
+        "ScrapeTargetDown",
+        "SlowAPIResponses",
+        "HighErrorRate",
+        "AppRestartLoop",
+        "AppRestartProbeFailing",
+        "AppRestartProbeStale",
+    }
     for name in ("ScrapeTargetDown", "SlowAPIResponses"):
         assert rules[name] == LIVE_CARRIED[name], name
     used: set[str] = set()
@@ -778,7 +785,9 @@ def test_collector_uses_docker_read_only_and_unit_is_unprivileged() -> None:
     assert "OnUnitActiveSec=60s" in timer
 
 
-@pytest.mark.parametrize("script", [COLLECTOR, APPLY], ids=lambda p: p.name)
+@pytest.mark.parametrize(
+    "script", [COLLECTOR, APPLY, MON / "app-restarts-push.sh"], ids=lambda p: p.name
+)
 def test_shell_scripts_parse_and_are_executable(script: Path) -> None:
     subprocess.run(["bash", "-n", str(script)], check=True)
     assert script.stat().st_mode & stat.S_IXUSR

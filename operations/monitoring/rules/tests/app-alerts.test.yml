@@ -91,3 +91,86 @@ tests:
           task-api の 5xx エラー率 10%
           （job 単位で 5xx / 全リクエストを集約。0.1 req/s 未満の低トラフィックでは判定しない）。
           Runbook: docs/ops/monitoring.md#higherrorrate
+
+# AppRestartLoop: backend restarts 5 times between 10m and 15m (pm2 crash loop) and fires
+# with no `for`. frontend restarts once every 5 minutes (3 in 10m, at the threshold) and
+# orchestrator's counter resets when pm2 itself restarts (container restart): neither fires.
+- interval: 1m
+  input_series:
+  - series: hardshell_app_restarts_total{container="postiz",manager="pm2",app="backend",pm_id="2"}
+    values: 0x10 1 2 3 4 5 5x10
+  - series: hardshell_app_restarts_total{container="postiz",manager="pm2",app="frontend",pm_id="1"}
+    values: 0x4 1x4 2x4 3x4 4x4 5x4
+  - series: hardshell_app_restarts_total{container="postiz",manager="pm2",app="orchestrator",pm_id="0"}
+    values: 7x10 0x15
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AppRestartLoop
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: AppRestartLoop
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        container: postiz
+        manager: pm2
+        app: backend
+        pm_id: "2"
+      exp_annotations:
+        summary: 'アプリの再起動ループ: postiz / backend'
+        description: >-
+          pm2 が postiz 内の backend を
+          直近 10 分で 5 回再起動した（閾値 3 回）。
+          pm2 単体を restart しない。コンテナごと再起動する。
+          Runbook: docs/ops/monitoring.md#apprestartloop
+  - eval_time: 26m
+    alertname: AppRestartLoop
+    exp_alerts: []
+
+# AppRestartProbeFailing: pm2 does not answer for 15m+ in one container; a probe that
+# recovers within 15m does not fire.
+- interval: 1m
+  input_series:
+  - series: hardshell_app_restarts_probe_ok{container="postiz",manager="pm2"}
+    values: 0x20
+  - series: hardshell_app_restarts_probe_ok{container="flaky",manager="pm2"}
+    values: 0x10 1x10
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AppRestartProbeFailing
+    exp_alerts: []
+  - eval_time: 18m
+    alertname: AppRestartProbeFailing
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        container: postiz
+        manager: pm2
+      exp_annotations:
+        summary: 'pm2 の再起動回数を読めない: postiz'
+        description: >-
+          postiz は稼働中だが pm2 が応答しない（15 分継続）。
+          この間 AppRestartLoop は盲目。
+          Runbook: docs/ops/monitoring.md#apprestartprobefailing
+
+# AppRestartProbeStale: the last push is at 0s; once it is 300s+ old for 5m the alert fires.
+- interval: 1m
+  input_series:
+  - series: push_time_seconds{job="hardshell_app_restarts"}
+    values: 0x20
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: AppRestartProbeStale
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: AppRestartProbeStale
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: hardshell_app_restarts
+      exp_annotations:
+        summary: app-restarts collector has not pushed for more than 5 minutes
+        description: >-
+          AppRestartLoop and AppRestartProbeFailing are blind until this resolves. Check
+          `systemctl status hardshell-app-restarts.timer hardshell-app-restarts.service`.
+          Runbook: docs/ops/monitoring.md#apprestartprobestale

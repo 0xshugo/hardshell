@@ -55,3 +55,46 @@ groups:
             {{ $labels.job }} の 5xx エラー率 {{ $value | humanizePercentage }}
             （job 単位で 5xx / 全リクエストを集約。0.1 req/s 未満の低トラフィックでは判定しない）。
             Runbook: docs/ops/monitoring.md#higherrorrate
+
+      # --- in-container process managers (pm2) --------------------------------------------
+      # Docker sees only PID 1, so an app that pm2 restarts in a loop leaves the container
+      # "running"/"healthy" with RestartCount 0. hardshell_app_restarts_total is pm2's own
+      # restart_time, pushed every 60s by app-restarts-push.sh (job hardshell_app_restarts).
+      # increase() handles the reset when pm2 itself restarts (container restart).
+      - alert: AppRestartLoop
+        expr: increase(hardshell_app_restarts_total[10m]) > 3
+        labels:
+          severity: critical
+        annotations:
+          summary: 'アプリの再起動ループ: {{ $labels.container }} / {{ $labels.app }}'
+          description: >-
+            {{ $labels.manager }} が {{ $labels.container }} 内の {{ $labels.app }} を
+            直近 10 分で {{ $value | printf "%.0f" }} 回再起動した（閾値 3 回）。
+            pm2 単体を restart しない。コンテナごと再起動する。
+            Runbook: docs/ops/monitoring.md#apprestartloop
+
+      - alert: AppRestartProbeFailing
+        expr: hardshell_app_restarts_probe_ok == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'pm2 の再起動回数を読めない: {{ $labels.container }}'
+          description: >-
+            {{ $labels.container }} は稼働中だが {{ $labels.manager }} が応答しない（15 分継続）。
+            この間 AppRestartLoop は盲目。
+            Runbook: docs/ops/monitoring.md#apprestartprobefailing
+
+      - alert: AppRestartProbeStale
+        expr: >-
+          (time() - push_time_seconds{job="hardshell_app_restarts"} > 300)
+          or absent(push_time_seconds{job="hardshell_app_restarts"})
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: app-restarts collector has not pushed for more than 5 minutes
+          description: >-
+            AppRestartLoop and AppRestartProbeFailing are blind until this resolves. Check
+            `systemctl status hardshell-app-restarts.timer hardshell-app-restarts.service`.
+            Runbook: docs/ops/monitoring.md#apprestartprobestale
