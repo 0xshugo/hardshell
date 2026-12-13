@@ -1038,6 +1038,45 @@ def ops_result_command(
         raise typer.Exit(1)
 
 
+@ops_app.command(name="auto-remediate")
+def ops_auto_remediate_command(
+    state_dir: Annotated[
+        Path, typer.Option("--state-dir", help="Courtesy state and the rendered reports")
+    ] = Path("/var/lib/hardshell-autoremediate"),
+    report: Annotated[
+        Path, typer.Option("--report", help="Daily report (runner-prune trigger)")
+    ] = Path("/var/lib/hardshell-shared/daily-latest.json"),
+    prometheus: Annotated[
+        str, typer.Option("--prometheus", help="Prometheus API (AppRestartLoop trigger)")
+    ] = "http://127.0.0.1:9099",
+    spool: _SpoolOption = _OPS_SPOOL,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Show what would be requested; write nothing")
+    ] = False,
+) -> None:
+    """Request the owner-approved SOC-A verbs when their trigger fires; report results.
+
+    AppRestartLoop firing for an allow-listed container -> restart-container; stale runner
+    directories in the daily report -> runner-prune. hardshell-opsd enforces every guard.
+    """
+    import os
+
+    from hardshell.opsq.autoremediate import WEBHOOK_ENV, AutoRemediator, discord_notifier
+
+    webhook = os.environ.get(WEBHOOK_ENV)
+    remediator = AutoRemediator(
+        state_dir=state_dir,
+        spool_dir=spool,
+        report=report,
+        prometheus=prometheus,
+        dry_run=dry_run,
+        notify=discord_notifier(webhook) if webhook else None,
+        out=typer.echo,
+    )
+    summary = remediator.run()
+    typer.echo(json.dumps(summary, ensure_ascii=False), err=True)
+
+
 def _load_opsd(config: Path):
     from hardshell.opsq.runner import OpsDaemon, OpsdRefused, load_opsd_config
 

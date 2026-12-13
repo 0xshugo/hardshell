@@ -11,7 +11,7 @@ bot（`orca-control`、`NoNewPrivileges`）は sudo できないため、委任�
 ルーチン root 操作でも、Shugo かあらもと（Mac から SSH。一度切れた）を待っていた。
 
 このキューは **Tier 1 の既存 5 種類だけ** を bot が自力で依頼できるようにする細い扉であり、権限の新設ではなく
-「待ち時間の除去」。Tier 2（ファイアウォール、sshd、ユーザー/グループ、sudoers、パッケージ、HardShell ツリー外のパス）は
+「待ち時間の除去」。2026-12-13 にオーナー承認の自動修復 2 種類（`runner-prune` / `restart-container`、4.7）を追加した。Tier 2（ファイアウォール、sshd、ユーザー/グループ、sudoers、パッケージ、HardShell ツリー外のパス）は
 **表現すらできない**。
 
 ## 2. 流れ
@@ -57,11 +57,16 @@ bidi 制御文字は不可。`requested_by` は自己申告で、監査上の主
 | `apply-monitoring` | なし | `/home/shugo/hardshell/operations/monitoring/apply-monitoring.sh --apply --merge` | スクリプトと**`/` までの全親ディレクトリ**が root か `shugo` 所有・symlink 不可・group/other 書き込み不可であることを実行前に検査（4.2）。結果の `output_tail` は 500 文字まで |
 | `timer-start` / `timer-restart` | `hardshell-watch.timer` \| `hardshell-host-health.timer` | `/usr/bin/systemctl start\|restart <timer>` | |
 | `service-start` / `service-restart` | `hardshell-watch.service` \| `hardshell-host-health.service` | `/usr/bin/systemctl start\|restart <service>` | oneshot は完了まで待つ（最大 10 分） |
+| `runner-prune` | なし | `/usr/local/libexec/hardshell/opsd-runner-prune` | **SOC-A（2026-12-13 オーナー承認）**。GitHub Actions runner（`/home/runner-user/actions-runner`）の古いディレクトリだけを削除: 現行 `externals` symlink の参照先以外の `externals.*`、`_work/_update`、`_work/__externals__/node16`、現行 externals に node20 が無いときの `_work/__externals__/node20`。runner がアイドル（`Runner.Worker` と自己更新なし、最大 10 分待つ）のときだけ。削除は `setpriv` で **runner-user として**行い、root はバックアップ（`/var/backups/hardshell/runner-prune-*.tar.gz`、0600、7 日保持）だけを作る。事後に runner サービスが active のままか検証。24 時間に 1 回・負荷時は延期 |
+| `restart-container` | `postiz-nklfpjy8ssp6du6itxinr4jd` のみ | `/usr/local/libexec/hardshell/opsd-restart-container <container>` | **SOC-A（2026-12-13 オーナー承認、§1-1 P3）**。`docker restart --time 30` のみ（recreate・pull・イメージ変更なし）。60 秒後と 120 秒後に health と pm2 の `restart_time` を見て、healthy かつ増えていなければ成功。24 時間に 1 回・負荷時は延期 |
 
 - `hardshell ops verbs` で現在の allowlist と enum を JSON で確認できる。
+- helper verb（`runner-prune` / `restart-container`）の実行ファイルは `install-hardshell-opsd.sh` が置く root 所有のコピーで、
+  runner は root 所有・通常ファイル・symlink なし・group/other 書込不可でなければ実行しない（`executable_untrusted`）。
+  コンテナ名の allowlist（`RESTART_CONTAINERS`）はコードとヘルパーの両方に固定され、テストが一致を確認する。
 - キュー自身（`hardshell-opsd.*`）、broker、executor のユニットは **enum に含めない**（自分の門番を再起動できない）。
 - **永久に対象外（Tier 2・オーナー専任）**: firewall/ufw/iptables/nft、sshd、ユーザー・グループ、sudoers、パッケージの
-  導入/削除、HardShell ツリー外のパス、任意コマンド、`docker` 直接実行。`verbs.self_check()` が禁止語と enum の閉じ方を
+  導入/削除、HardShell ツリー外のパス、任意コマンド、`docker` の任意実行（`restart-container` の allowlist 1 件への `docker restart` だけが例外）。`verbs.self_check()` が禁止語と enum の閉じ方を
   検査し、テストと `--verify`（`verb_table`）で毎回確認する。
 
 ## 4. 脅威モデル
@@ -75,11 +80,13 @@ Tier 1 として事前承認された操作に一致し、それ以上ではな�
 
 | できること | 上限 |
 |---|---|
-| 上表 8 verb のいずれかを依頼する | **1 時間あたり 10 件**（永続スライディングウィンドウ。設定上限 60）。1 度に 1 件ずつ・1 run 最大 10 件 |
+| 上表 10 verb のいずれかを依頼する | **1 時間あたり 10 件**（永続スライディングウィンドウ。設定上限 60）。1 度に 1 件ずつ・1 run 最大 10 件 |
 | `apply-compose` で 4 つの allowlist サービスを再作成する | すでに Tier 1。イメージ・compose 定義は PR レビュー/マージ済みの内容（bot はそれを変えられない: `/home/shugo` は読めない） |
 | `sync-hardshell` で本番ツリーを `origin/main` の fast-forward に進める | main のみ・ff のみ・自動ロールバック。**信頼の根は main への merge（ブランチ保護とレビュー）** であり、bot が merge できないことが前提 |
 | `apply-monitoring` で、merge 済みのスクリプトを root で再実行する | 上と同じ。merge 済みコードしか動かない。スクリプトと `/` までの全親ディレクトリが root/shugo 所有・非 symlink・非 group/other 書込でなければ実行しない（下の **shugo ツリー依存**） |
 | hardshell-* タイマー/サービスの start/restart | 2 つのタイマーと 2 つのサービスのみ。多数回の restart による負荷は 10 件/時間で頭打ち |
+| `restart-container` で postiz を再起動する | allowlist の 1 コンテナ・**24 時間に 1 回**（`cooldowns.json`、失敗しても消費）。最悪でも 1 日 1 回、投稿処理が 1〜2 分止まる（Temporal が再試行） |
+| `runner-prune` で runner の古いディレクトリを消す | 固定の 4 種類のパスだけ・24 時間に 1 回・runner アイドル時のみ・削除は runner-user 権限（root では消さない）・7 日分のバックアップあり。現行 externals・`bin.*`・`_work/<repo>` は対象外 |
 | 結果ファイル（redact 済み・末尾）の読み取り | wrapper 出力の末尾のみ（`sync-hardshell`/`apply-monitoring` は 500 文字、他は 2000 文字）。全文は root 専用の監査ログ。結果には `log_ref` だけ返す。秘密は best-effort で伏字化（4.4） |
 
 **shugo ツリー依存（信頼の前提）**: `apply-monitoring.sh` は `shugo` 所有のツリー（`/home/shugo/hardshell`）にあり、root が実行する。
@@ -159,6 +166,40 @@ symlink なし」であることを検査し、満たさなければ実行せず
 - ユニットのネットワークを広げる（`sync-hardshell` が外向き通信必須と判明した場合）。`--verify` の露出スコアが 2.0 を超えるので、閾値を上げる判断も Shugo。
 - verb の追加。コード変更と本ドキュメントの脅威モデル更新が必須。
 - `orca-control` 以外を許可 owner に追加する。
+
+### 4.7 自動修復（SOC-A）: helper verb とトリガー
+
+2026-12-13 にオーナーが 2 つの操作を「自動実行 + 完了報告」として承認した（SOC 設計 §3-1 A①②、item 107）。
+`runner-prune` と `restart-container` がその verb で、依頼するのは bot ではなく **トリガー**
+`hardshell-autoremediate.timer`（2 分ごと、`orca-control`、`hardshell ops auto-remediate`）:
+
+| トリガー | 依頼 | 条件 |
+|---|---|---|
+| Prometheus の `AppRestartLoop` が firing（`container` ラベルが allowlist） | `restart-container <container>` | 同じコンテナは 24 時間に 1 回 |
+| 最新の daily レポートに runner の残骸の finding（`_work/_update`、`_work/__externals__/node16`、または 2 つ以上の `externals.<v>`） | `runner-prune` | 24 時間に 1 回、同じレポートは 1 度だけ見る。node20 だけでは依頼しない（現行が使っている可能性がある） |
+
+ガード（すべて root 側の runner が強制する。トリガー側の 24 時間は礼儀で、外しても root 側で止まる）:
+
+- **Stop Switch**: どちらかの STOP ファイルで claim 自体が止まる（5 章）。トリガーを止めるだけなら
+  `sudo systemctl disable --now hardshell-autoremediate.timer`。
+- **1 時間あたりの上限**: 既存の 10 件/時間を全 verb で共有。
+- **同一クラスタは 24 時間に 1 回**: verb + 引数ごとに `state_dir/cooldowns.json` に開始時刻を記録（`cooldown`）。
+  実行した時点で記録するので、失敗したものを繰り返さない。延期・レート超過・Stop では記録しない。
+- **負荷時は延期**: `load1 > CPU 数 × 1.5` または `MemAvailable < 2 GiB`（bot の `resource-guard.sh` と同じ基準。
+  config `resource_guard_load_factor` / `resource_guard_min_mem_mb`）なら `deferred_resource_guard` で拒否し、何も消費しない。
+  トリガーは次の周期で再依頼する。runner の内側からは他ユーザーのプロセスが見えない（`ProtectProc=invisible`）ので、
+  `resource-guard.sh` の「重いジョブが動いている」判定は使わない。
+- **監査**: 既存の `opsd.jsonl`（実行意図 → 結果、ハッシュチェーン）。延期の理由（`resource_guard`）も記録する。
+
+**完了報告（§3-4）**: トリガーは次の周期で結果を読み、helper が最後に出す `REPORT {json}` 行から
+`CompletionReport`（成功）または失敗通知を作る。出力先は `/var/lib/hardshell-autoremediate/reports/<id>.md`、
+journal（`journalctl -u hardshell-autoremediate.service`）、`/etc/hardshell-opsd/autoremediate.env` に
+`HARDSHELL_AUTOREMEDIATE_DISCORD_WEBHOOK=<url>` があれば Discord。Linear・Orca Item・`scratch-log` への転記は
+security-check-vps bot が reports/ から行う。`runner-prune` が「消すものなし」だった場合は報告しない。
+
+**ユニット側の追加権限**（`hardshell-opsd.service`）: `ReadWritePaths` に `/home/runner-user/actions-runner` と
+`/var/backups/hardshell`（tmpfiles で root 0700、7 日で掃除）。capability は増やしていない（runner-user への切り替えは
+既存の `CAP_SETUID/SETGID`、docker.sock は既存の AF_UNIX）。
 
 ## 5. Stop Switch（Shugo が止める方法）
 

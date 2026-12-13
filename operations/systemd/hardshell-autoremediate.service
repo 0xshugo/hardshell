@@ -1,0 +1,50 @@
+# Auto-remediation trigger (SOC design §3-1, SOC-A, owner-approved 2026-12-13).
+# Runs as orca-control, the ops queue's only requester. It only WRITES REQUESTS
+# (restart-container when AppRestartLoop fires for an allow-listed container,
+# runner-prune when the daily report still has stale runner directories) and turns
+# their results into §3-4 completion reports. hardshell-opsd validates and runs them
+# as root with every guard (Stop Switch, 10/h, 24 h per cluster, resource guard).
+# Installed by operations/install-hardshell-opsd.sh; enabled only with --enable-queue.
+[Unit]
+Description=Hardshell auto-remediation trigger (requests owner-approved SOC-A verbs)
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/ops-request-queue.md
+ConditionPathIsDirectory=/var/spool/hardshell-ops/requests
+
+[Service]
+Type=oneshot
+User=orca-control
+Group=orca-control
+SupplementaryGroups=hardshell-ops-req
+ExecStart=/opt/hardshell-executor/venv/bin/hardshell ops auto-remediate
+# Optional, root-owned: HARDSHELL_AUTOREMEDIATE_DISCORD_WEBHOOK=<url> to post reports.
+EnvironmentFile=-/etc/hardshell-opsd/autoremediate.env
+StateDirectory=hardshell-autoremediate
+StateDirectoryMode=0750
+TimeoutStartSec=120
+Nice=10
+CPUQuota=20%
+MemoryMax=256M
+TasksMax=32
+UMask=0027
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/spool/hardshell-ops/requests
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Prometheus on 127.0.0.1 and, only if a webhook is configured, Discord over HTTPS.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
