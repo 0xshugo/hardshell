@@ -210,6 +210,31 @@ def test_share_status_writes_version_json(prod_tree):
     assert json.loads((shared / "version.json").read_text())["git_dirty"] is True
 
 
+def test_version_json_lists_dirty_tracked_file_names_only(prod_tree):
+    home, shared = prod_tree
+    _git(home, "init", "-q")
+    odd = home / "reports" / 'we"ird name\n.txt'
+    moved = home / "reports" / "old.txt"
+    odd.write_text("one\n")
+    moved.write_text("renamed file body\n")
+    _git(home, "add", "reports")
+    _git(home, "commit", "-q", "-m", "init")
+    version = _version(home, shared)
+    assert version["git_dirty"] is False and version["git_dirty_files"] == []
+
+    odd.write_text("SECRET-CONTENT\n")
+    _git(home, "mv", "reports/old.txt", "reports/new.txt")
+    (home / "reports" / "untracked.txt").write_text("x\n")
+    version = _version(home, shared)
+    assert version["git_dirty"] is True
+    assert sorted(version["git_dirty_files"]) == [
+        "reports/new.txt",
+        "reports/old.txt",
+        'reports/we"ird name\n.txt',
+    ]
+    assert "SECRET-CONTENT" not in (shared / "version.json").read_text()
+
+
 def test_share_status_without_git_is_null(prod_tree):
     home, shared = prod_tree
     res = _share(home, shared, "status", EXIT_STATUS="1", SERVICE_RESULT="exit-code")
@@ -217,6 +242,7 @@ def test_share_status_without_git_is_null(prod_tree):
     version = json.loads((shared / "version.json").read_text())
     assert version["git_commit"] is None
     assert version["git_dirty"] is None
+    assert version["git_dirty_files"] is None
     assert version["watch"]["exit_status"] == 1
 
 

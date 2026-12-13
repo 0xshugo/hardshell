@@ -4,7 +4,7 @@
 # Fills the blind spots of the current monitoring stack (no node_exporter, and cadvisor
 # runs with docker_only=true so systemd services are invisible). Runs every 60s from
 # hardshell-host-health.timer as an unprivileged user. Reads only world-readable files
-# (/sys/fs/cgroup, /proc/meminfo, /proc/loadavg), `df`, `systemctl is-active` and, for
+# (/sys/fs/cgroup, /proc/meminfo, /proc/loadavg), `df`, `systemctl is-active`/`show` and, for
 # listener drift, `ss -ltnHp` (names only for sockets the user may read) and, for
 # container health, the read-only Docker CLI calls `docker ps -q[a]` and `docker inspect
 # --format` (the user is in the docker group; no exec/run/stop, bounded by timeout and
@@ -223,6 +223,36 @@ collect_units() {
   done
 }
 
+# --- pull-based auto-sync: did the last run of the oneshot abort? ------------------------
+# On 2026-12-13 a dirty production tree made every run abort for a day with no alert, so
+# merged PRs stopped being deployed. `systemctl show` keeps the last run's outcome, including
+# successful no-op runs (which hardshell-ops does not log). Exit 78 (kill switch) is in the
+# unit's SuccessExitStatus, so a deliberate stop counts as success.
+collect_auto_sync() {
+  local out key value load="" active="" result="" status=""
+  out="$("$SYSTEMCTL" show hardshell-auto-sync.service \
+    --property=LoadState,ActiveState,Result,ExecMainStatus 2>/dev/null)" || return 0
+  while IFS='=' read -r key value; do
+    case "$key" in
+      LoadState) load="$value" ;;
+      ActiveState) active="$value" ;;
+      Result) result="$value" ;;
+      ExecMainStatus) status="$value" ;;
+    esac
+  done <<<"$out"
+  # A run in progress reports Result=success before it has done anything: skip the sample.
+  [[ "$load" == loaded && "$active" != activating && -n "$result" ]] || return 0
+  is_uint "$status" || return 0
+  meta host_auto_sync_failed gauge "1 if the last finished hardshell-auto-sync run aborted or failed"
+  if [[ "$result" == success ]]; then
+    emit "host_auto_sync_failed 0"
+  else
+    emit "host_auto_sync_failed 1"
+  fi
+  meta host_auto_sync_exit_status gauge "Exit status of the last finished hardshell-auto-sync run"
+  emit "host_auto_sync_exit_status $status"
+}
+
 # --- planned unit stops --------------------------------------------------------------------
 # $PAUSED_UNITS_FILE (root-owned, one unit name per line, "#" starts a comment, may be absent)
 # lists units that were stopped on purpose. Each valid line becomes systemd_unit_paused{unit} 1,
@@ -438,6 +468,7 @@ collect_rootfs
 collect_memory
 collect_load
 collect_units
+collect_auto_sync
 collect_paused_units
 collect_containers
 docker_ok=$?

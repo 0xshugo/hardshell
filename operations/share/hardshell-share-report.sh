@@ -11,7 +11,8 @@
 #   publish  copy build/early-warning.json and the latest reports/{daily,weekly}-*.json,
 #            plus reports/delta/<that daily>.delta.json as daily-delta-latest.json and
 #            reports/clusters/<that daily>.clusters.json as daily-clusters-latest.json
-#   status   write version.json (git commit, dirty flag, last watch result, AI readiness)
+#   status   write version.json (git commit, dirty flag and file names, last watch result,
+#            AI readiness)
 #            and push hardshell_shared_file_timestamp{file} to the Pushgateway
 #
 # Share decision (share_decision): the watch report is complete and valid on exit 0
@@ -289,6 +290,33 @@ ai_state_json() {
   fi
 }
 
+# Names (never contents or diffs) of the tracked files that differ from HEAD, so a reader
+# without access to the tree can tell what stopped the auto-sync. Capped; untracked files
+# are not listed.
+DIRTY_FILES_PY='
+import json, sys
+fields = iter(sys.stdin.buffer.read(1 << 20).split(b"\0"))
+names = []
+for entry in fields:
+    if len(entry) < 4:
+        continue
+    names.append(entry[3:])
+    if b"R" in entry[:2] or b"C" in entry[:2]:
+        names.append(next(fields, b""))  # the original path of a rename or copy
+print(json.dumps([n.decode("utf-8", "replace")[:200] for n in names if n][:50]))
+'
+
+dirty_files_json() {
+  local out
+  if out="$(set -o pipefail
+    as_owner env GIT_OPTIONAL_LOCKS=0 git -C "$HARDSHELL_HOME" status --porcelain -z --untracked-files=no 2>/dev/null |
+      python3 -I -c "$DIRTY_FILES_PY" 2>/dev/null)" && [[ -n "$out" ]]; then
+    printf '%s' "$out"
+  else
+    printf 'null'
+  fi
+}
+
 # push_shared_metrics: PUT hardshell_shared_file_timestamp{file} (the shared copy's mtime,
 # which is the source report's mtime) to the Pushgateway job hardshell_share. Runs after every
 # watch run, publish or skip, so a copy that stops advancing becomes visible as growing age
@@ -330,13 +358,14 @@ cmd_finish() {
 }
 
 cmd_status() {
-  local commit="" branch="" dirty="null" porcelain now tmp
+  local commit="" branch="" dirty="null" dirty_files="null" porcelain now tmp
   commit="$(as_owner git -C "$HARDSHELL_HOME" rev-parse HEAD 2>/dev/null)" || commit=""
   [[ "$commit" =~ ^[0-9a-f]{40,64}$ ]] || commit=""
   branch="$(as_owner git -C "$HARDSHELL_HOME" rev-parse --abbrev-ref HEAD 2>/dev/null)" || branch=""
   if [[ -n "$commit" ]]; then
     if porcelain="$(as_owner env GIT_OPTIONAL_LOCKS=0 git -C "$HARDSHELL_HOME" status --porcelain --untracked-files=no 2>/dev/null)"; then
       if [[ -n "$porcelain" ]]; then dirty=true; else dirty=false; fi
+      dirty_files="$(dirty_files_json)"
     fi
   fi
   now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -349,6 +378,7 @@ cmd_status() {
     printf '  "git_commit": %s,\n' "$(json_str_or_null "$commit")"
     printf '  "git_branch": %s,\n' "$(json_str_or_null "$branch")"
     printf '  "git_dirty": %s,\n' "$dirty"
+    printf '  "git_dirty_files": %s,\n' "$dirty_files"
     printf '  "watch": {\n'
     printf '    "finished_at": "%s",\n' "$now"
     printf '    "service_result": %s,\n' "$(json_str_or_null "${SERVICE_RESULT:-}")"

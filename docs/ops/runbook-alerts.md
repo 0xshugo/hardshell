@@ -97,6 +97,7 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [HardshellNewHighEPSS](#hardshellnewhighepss) | warning | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 0–2 |
 | [HostHealthPushStale](#hosthealthpushstale) | critical | host_health_alerts | Shugo sudo / あらもと | 0 / 1–2 |
 | [HostHealthDockerUnreadable](#hosthealthdockerunreadable) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
+| [HardshellAutoSyncAborting](#hardshellautosyncaborting) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
 | [OrcaServerCgroupUnreadable](#orcaservercgroupunreadable) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
 | [OrcaServerTasksNearLimit](#orcaservertasksnearlimit) | warning / critical | host_health_alerts | Shugo sudo | 0 / 2 |
 | [OrcaServerTasksLimitHit](#orcaservertaskslimithit) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
@@ -389,6 +390,20 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **修正**: docker.service が止まっていれば復旧（`SystemdUnitInactive` も出る）。権限は収集器ユーザーを docker グループへ戻す（Shugo）。復旧後は次の 60 秒サイクルで解消する。
 - **Tier**: 0 / 2
 - **誤検知**: Docker 再起動直後の一時的な失敗（`for: 15m` で吸収）。
+
+### HardshellAutoSyncAborting
+
+- **意味**: `hardshell-auto-sync.service`（10 分ごと）の失敗が 30 分以上続いている。本番ツリーが古いコミットに固定され、マージ済みの修正が配備されない。検知は動き続ける。
+- **診断**:
+  ```bash
+  systemctl show hardshell-auto-sync.service -p Result -p ExecMainStatus
+  tail -n 5 /var/log/aoifuture/hardshell-ops.log
+  jq '{git_commit, git_dirty, git_dirty_files}' /var/lib/hardshell-shared/version.json
+  ```
+- **原因**: exit 2 `ABORT_DIRTY_WORKTREE`（本番ツリーに未コミットの変更。未追跡ファイルだけでも中断するが `git_dirty_files` には出ない）、exit 3 `ABORT_UNMERGED_BRANCH`、exit 4 配備後の確認失敗でロールバック、その他は `git fetch` の失敗やタイムアウト。Stop Switch（exit 78）は成功扱いで鳴らない。
+- **修正**: bot は中断理由とファイル名を報告する（中身は読まない・変えない）。Shugo が `sudo -u shugo git -C /home/shugo/hardshell status` と `diff --stat` で確認し、必要なものは PR にしてから片付ける。確認前に破棄しない。
+- **Tier**: 0 / 2
+- **誤検知**: 本番ツリーで意図的に作業している間は鳴る。作業後に tree が戻れば次の実行で解消する。
 
 ### OrcaServerCgroupUnreadable
 

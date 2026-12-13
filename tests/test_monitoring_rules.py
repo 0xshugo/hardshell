@@ -425,6 +425,10 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
     systemctl = _write(
         tmp_path / "bin" / "systemctl",
         "#!/usr/bin/env bash\n"
+        'if [[ "$1" == show ]]; then\n'
+        "  printf '%s\\n' LoadState=loaded ActiveState=inactive Result=success ExecMainStatus=0\n"
+        "  exit 0\n"
+        "fi\n"
         'case "$2" in\n'
         "  orca-server.service|docker.service) echo active ;;\n"
         "  hardshell-watch.timer) echo inactive; exit 3 ;;\n"
@@ -977,3 +981,26 @@ def test_apply_script_never_preserves_ownership() -> None:
         assert "--preserve " not in call and not call.rstrip().endswith("--preserve"), call
     assert 'run cp --preserve=mode,timestamps "$ALERTS_FILE" "$BACKUP"' in code
     assert 'run cp "$CANDIDATE" "$ALERTS_FILE"' in code
+
+
+@pytest.mark.parametrize(
+    ("show", "failed", "status"),
+    [
+        ("LoadState=loaded\nActiveState=failed\nResult=exit-code\nExecMainStatus=2", 1, 2),
+        ("LoadState=loaded\nActiveState=inactive\nResult=success\nExecMainStatus=0", 0, 0),
+        # Kill switch: exit 78 is a success status of the unit.
+        ("LoadState=loaded\nActiveState=inactive\nResult=success\nExecMainStatus=78", 0, 78),
+        ("LoadState=loaded\nActiveState=activating\nResult=success\nExecMainStatus=0", None, None),
+        ("LoadState=not-found\nActiveState=inactive\nResult=success\nExecMainStatus=0", None, None),
+    ],
+)
+def test_collector_reports_the_last_auto_sync_run(
+    fixture_env: dict[str, str], tmp_path: Path, show: str, failed: int | None, status: int | None
+) -> None:
+    fake = "#!/usr/bin/env bash\n[[ $1 == show ]] && cat <<'EOF'\n" + show + "\nEOF\n"
+    systemctl = _write(tmp_path / "bin" / "systemctl-show", fake, 0o755)
+    result = _run_collector({**fixture_env, "HOST_HEALTH_SYSTEMCTL": str(systemctl)}, "--print")
+    assert result.returncode == 0, result.stderr
+    samples = _samples(result.stdout)
+    assert samples.get("host_auto_sync_failed") == failed
+    assert samples.get("host_auto_sync_exit_status") == status

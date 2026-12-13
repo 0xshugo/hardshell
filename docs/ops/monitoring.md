@@ -136,6 +136,7 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | HardshellNewHighEPSS | daily EPSS-high 件数が 24h 前より多い | warning |
 | HostHealthPushStale | `push_time_seconds{job="host_health"}` が 300s 超古い（または系列なし）2m | critical |
 | HostHealthDockerUnreadable | `host_health_docker_readable == 0` 15m（ContainerDown / ContainerUnhealthy が盲目） | warning |
+| HardshellAutoSyncAborting | `sum_over_time(host_auto_sync_failed[15m]) > 0` 30m（自動同期の中断が続く） | warning |
 | OrcaServerCgroupUnreadable | cgroup ファイルを読めない 10m | warning |
 | OrcaServerTasksNearLimit | pids / TasksMax > 0.8 5m（warning）、> 0.95 1m（critical） | warning / critical |
 | OrcaServerTasksLimitHit | `increase(orca_server_pids_events_max_total[10m]) > 0` | warning |
@@ -330,6 +331,16 @@ journalctl -u hardshell-host-health.service -n 20
 収集器が Docker を読めない（`host_health_docker_readable == 0` が 15 分）。この間 `host_container_expected` /
 `host_container_health` が出ないので、`ContainerDown` と `ContainerUnhealthy` は盲目になる（鳴らないだけで、
 コンテナが落ちていないとは限らない）。対応は [`runbook-alerts.md`](runbook-alerts.md#hosthealthdockerunreadable)。
+
+### HardshellAutoSyncAborting
+
+`hardshell-auto-sync.service` の失敗が 30 分以上続き、マージ済みの変更が配備されていない。収集器
+（`host-health-push`）が `systemctl show` で直近の実行結果を `host_auto_sync_failed`（0 / 1）と
+`host_auto_sync_exit_status` にする。1 回だけの失敗は次の実行（10 分後）で消えるので鳴らない。
+
+`ABORT_DIRTY_WORKTREE` のときは `version.json` の `git_dirty_files` に変更された追跡ファイルの**名前だけ**が
+出る（最大 50 件。中身と差分は出さない。未追跡ファイルは出ない）。Tier とコマンドは
+[`runbook-alerts.md`](runbook-alerts.md#hardshellautosyncaborting)。
 
 ### OrcaServerCgroupUnreadable
 

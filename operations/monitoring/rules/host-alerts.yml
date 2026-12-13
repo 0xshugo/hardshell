@@ -242,6 +242,22 @@ groups:
       # both rules (tests/test_monitoring_rules.py fails if the two copies differ). Changing it
       # is an owner (Shugo) decision: docs/ops/runbook-alerts.md#publiclistenerunexpected.
       # Prometheus anchors regexes, so "22" never matches 2222.
+      # One abort does not alert: the next run (10 min later) clears it. sum_over_time bridges
+      # the samples skipped while a run is in progress.
+      - alert: HardshellAutoSyncAborting
+        expr: sum_over_time(host_auto_sync_failed[15m]) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: hardshell auto-sync has been aborting for 30 minutes
+          description: >-
+            hardshell-auto-sync.service keeps failing, so merged changes are not being deployed.
+            Read the reason with `tail -n 5 /var/log/aoifuture/hardshell-ops.log`; for
+            ABORT_DIRTY_WORKTREE the changed tracked files are listed by
+            `jq .git_dirty_files /var/lib/hardshell-shared/version.json`.
+            Runbook: docs/ops/monitoring.md#hardshellautosyncaborting
+
       - alert: PublicListenerNew
         expr: >-
           host_public_listener{port!~"22|80|443"}
