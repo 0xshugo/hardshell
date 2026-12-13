@@ -286,6 +286,37 @@ async def metered_json(client, url, *, budget, provider, stats=None, run=None, *
     return body
 
 
+def _apply_jev_answer(decision, stats, body):
+    """Record Jev's validated answer (fresh or replayed), or "failed" when it is malformed."""
+    try:
+        answer = body["answers"]["relevance"]
+        choice, confidence = answer["choice"], answer["confidence"]
+        probs = answer["probabilities"]
+        if (
+            answer["type"] != "choice"
+            or choice not in ("review", "unrelated", "uncertain")
+            or type(confidence) not in (int, float)
+            or not math.isfinite(confidence)
+            or not 0 <= confidence <= 1
+            or set(probs) != {"review", "unrelated", "uncertain"}
+            or any(
+                type(p) not in (int, float) or not math.isfinite(p) or not 0 <= p <= 1
+                for p in probs.values()
+            )
+            or abs(sum(probs.values()) - 1) > 0.02
+        ):
+            raise ValueError("invalid_model_answer")
+        decision["jev"] = {
+            "choice": choice,
+            "confidence": confidence,
+            "model": body.get("model"),
+            "usage": body.get("usage", {}),
+        }
+    except (KeyError, TypeError, ValueError) as exc:
+        decision["jev"] = "failed"
+        _record_failure(decision, stats, "jev", exc)
+
+
 async def review(
     case,
     *,
@@ -302,7 +333,8 @@ async def review(
     """Judge one case. ``unavailable`` lists providers whose readiness check failed.
 
     An unavailable provider is not called; the case records ``skipped`` for it so the
-    remaining provider can still produce advice (see ``triage_batch``).
+    remaining provider can still produce advice (see ``triage_batch``). An unavailable Jev
+    still replays its stored answer for a case it already judged.
     """
     if client is None:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False) as owned:
@@ -327,65 +359,55 @@ async def review(
         "requires_approval": True,
     }
     label = "PHP" if state["product"] == "php" else state["product"]
-    if "jev" in unavailable:
-        decision["jev"] = {"status": "skipped", "reason": "jev_unavailable"}
-        _count(stats, "jev_skips", "jev_unavailable")
-    elif jev_key:
-        try:
-            body = await metered_json(
-                client,
-                "https://api.typesafe.ai/v1/systemone",
-                budget=budget,
-                provider="jev",
-                stats=stats,
-                run=run,
-                headers={"Authorization": "Bearer " + jev_key},
-                json={
-                    "model": jev_model,
-                    "state": state,
-                    "questions": {
-                        "relevance": {
-                            "type": "choice",
-                            "instructions": f"Does this {label} advisory require runtime review? "
-                            "Version evidence does not establish vendor patch status.",
-                            "criteria": {
-                                "review": f"An older or uncertain {label} runtime needs review",
-                                "unrelated": "Evidence explicitly excludes this product",
-                                "uncertain": "Evidence is incomplete or ambiguous",
-                            },
-                        }
+    jev_down = "jev" in unavailable
+    if jev_down or jev_key:
+        url = "https://api.typesafe.ai/v1/systemone"
+        request = {
+            "model": jev_model,
+            "state": state,
+            "questions": {
+                "relevance": {
+                    "type": "choice",
+                    "instructions": f"Does this {label} advisory require runtime review? "
+                    "Version evidence does not establish vendor patch status.",
+                    "criteria": {
+                        "review": f"An older or uncertain {label} runtime needs review",
+                        "unrelated": "Evidence explicitly excludes this product",
+                        "uncertain": "Evidence is incomplete or ambiguous",
                     },
-                },
-            )
-            answer = body["answers"]["relevance"]
-            choice, confidence = answer["choice"], answer["confidence"]
-            probs = answer["probabilities"]
-            if (
-                answer["type"] != "choice"
-                or choice not in ("review", "unrelated", "uncertain")
-                or type(confidence) not in (int, float)
-                or not math.isfinite(confidence)
-                or not 0 <= confidence <= 1
-                or set(probs) != {"review", "unrelated", "uncertain"}
-                or any(
-                    type(p) not in (int, float) or not math.isfinite(p) or not 0 <= p <= 1
-                    for p in probs.values()
+                }
+            },
+        }
+        try:
+            if jev_down:
+                # Jev's answer is part of the LLM request, so an already judged case keeps
+                # it: dropping it would change the LLM cache key and re-run the LLM.
+                body = budget.replay("jev", jev_model, request, url) if budget else None
+                if body is not None:
+                    _bump(stats, "jev_cache_hits")
+            else:
+                body = await metered_json(
+                    client,
+                    url,
+                    budget=budget,
+                    provider="jev",
+                    stats=stats,
+                    run=run,
+                    headers={"Authorization": "Bearer " + jev_key},
+                    json=request,
                 )
-                or abs(sum(probs.values()) - 1) > 0.02
-            ):
-                raise ValueError("invalid_model_answer")
-            decision["jev"] = {
-                "choice": choice,
-                "confidence": confidence,
-                "model": body.get("model"),
-                "usage": body.get("usage", {}),
-            }
         except BudgetDeniedError as exc:
             decision["jev"] = {"status": "deferred", "reason": exc.code}
             _count(stats, "deferrals", "jev:" + exc.code)
         except (httpx.HTTPError, TimeoutError, KeyError, TypeError, ValueError) as exc:
             decision["jev"] = "failed"
             _record_failure(decision, stats, "jev", exc)
+        else:
+            if jev_down and body is None:
+                decision["jev"] = {"status": "skipped", "reason": "jev_unavailable"}
+                _count(stats, "jev_skips", "jev_unavailable")
+            else:
+                _apply_jev_answer(decision, stats, body)
     else:
         _count(stats, "jev_skips", "not_configured")
     # Jev is the cheap relevance filter: the slow local LLM runs only when Jev says
@@ -550,7 +572,9 @@ async def triage_batch(
     Readiness is per provider: with one provider unavailable the other still runs (the
     unavailable one is recorded as ``skipped``); ``ai_pipeline_unavailable`` is only for a
     run where no provider is ready. The LLM-only path is bounded by the LLM's own ledger
-    caps and by its per-run allowance (``RunLimits``), in the same priority order.
+    caps and by its per-run allowance (``RunLimits``), in the same priority order. Jev answers
+    already in the ledger are replayed while Jev is down, so those cases keep the same LLM
+    request and cache key.
 
     The allowance is per provider: a call starts only if its full timeout fits in that
     provider's remaining run budget, and the local LLM gets ``max_calls_per_run`` (default 1)

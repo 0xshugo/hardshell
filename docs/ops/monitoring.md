@@ -541,7 +541,11 @@ qwen3:1.7b を 1 CPU で動かすため最大 60 秒/回かかり関連性判定
   キャッシュ再生のため ready 扱い）。
   - Jev だけ不可（例: `typesafe_login_missing`）→ LLM だけで実行する。Jev は呼ばず `jev: {"status": "skipped",
     "reason": "jev_unavailable"}` を記録し、LLM は自身の日次・月次上限と 1 回の実行あたりの上限
-    （下記）の範囲で、公開露出 → severity → priority の順に処理する。
+    （下記）の範囲で、公開露出 → severity → priority の順に処理する。ただし **Jev が停止前に判定済みの
+    ケースは台帳の回答を再生する**（`ai_run_events{provider="jev",event="cache_hit"}`。送信・予約・価格期限の
+    確認はしない）。Jev の回答は LLM への入力に含まれるので、外すと LLM のキャッシュキーが変わり、停止と復帰の
+    たびに判定済みケースで LLM の日次・月次上限を使い直すことになるため。停止中に初めて現れた入力は Jev なしで
+    判定し、復帰後にもう一度だけ判定し直す。
   - LLM だけ不可 → Jev だけで実行する。Jev が `review` / `uncertain` のケースには
     `llm: {"status": "skipped", "reason": "llm_unavailable"}` を記録する（`unrelated` は従来どおり
     `jev_not_relevant`）。
