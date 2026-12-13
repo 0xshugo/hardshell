@@ -554,7 +554,10 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
   docker top <name> -o pid,etime,pcpu,args
   ```
 - **原因**: コンテナ内の再起動ループ（2026-12 の postiz: pm2 の orchestrator が `EADDRINUSE` で 30 秒ごとに再起動し、4.5 日張り付いた）、暴走プロセス、上限が実需に対して小さい。
-- **修正**: ループや孤児プロセスなら**コンテナ単位**で再起動する（Coolify またはプレイブック経由、Shugo）。コンテナ内の pm2 などを単体で restart しない。上限不足ならオーナーと上限の見直しを相談する。
+- **修正**: ループや孤児プロセスなら**コンテナ単位**で再起動する。コンテナ内の pm2 などを単体で restart しない。
+  postiz はオーナー承認済みの ops queue verb `restart-container`（AppRestartLoop で自動実行、#109）が受け持つ。
+  それ以外のコンテナは承認済みプレイブック（`operations/playbooks/`）の手順に従って Shugo が行う。Coolify UI を
+  プレイブック外の独立した復旧経路として使わない。上限不足ならオーナーと上限の見直しを相談する。
 - **Tier**: 0 / 1–2
 - **誤検知**: 上限の小さいコンテナでの長いバッチ（15 分超）。15 分未満のバースト（secfeed のフィード取得 約 8 分）は鳴らない。
 
