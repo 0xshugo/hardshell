@@ -719,7 +719,8 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
   `pm2 restart orchestrator` を実行した結果、旧 node が :3002 を握ったまま残り、新しい orchestrator が `EADDRINUSE` で
   約 30 秒ごとに落ち続けた（4.5 日で 13,137 回、CPU 上限に張り付き）。
 - **修正**: **pm2 単体（`pm2 restart` / `pm2 reload` / `pm2 kill`）は使わない。コンテナごと再起動する**
-  （`docker restart <container>`、Coolify 管理なら Coolify の Restart）。再起動後 2 分、`restart_time` が増えないことを
+  （`docker restart <container>` 相当を承認済みの経路で。postiz は ops キュー verb `restart-container`（#109）、それ以外は
+  `operations/playbooks/` のプレイブック。Coolify UI の Restart を独立した経路にしない）。再起動後 2 分、`restart_time` が増えないことを
   `pq 'hardshell_app_restarts_total'` で確認する。コンテナ再起動で止まらなければアプリ側の修正（担当者）。
 - **Tier**: 0 / 2
 - **誤検知**: デプロイ直後に意図して pm2 を数回再起動した場合。10 分で 3 回までは鳴らない。
