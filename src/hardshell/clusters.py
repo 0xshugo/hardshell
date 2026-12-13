@@ -10,7 +10,7 @@ image for container findings and a fallback for findings without a path. The rul
 in order and the first match wins; the table in §3-3 is the source.
 
 :func:`summarize_clusters` groups a report by cluster, largest first, and annotates each
-cluster with owner, tier, fix, verify and rollback from ``operations/remediation/clusters.yaml``
+cluster with owner, tier, fix, verify and rollback from ``src/hardshell/clusters.yaml``
 (:class:`ClusterMap`). Nothing here executes a fix.
 """
 
@@ -162,10 +162,11 @@ def cluster_id(finding: Finding | Mapping[str, object]) -> str:
     return f"{_text(f.get('scanner')) or 'unknown'}:{_text(f.get('affected'))}"
 
 
-# --- cluster map (operations/remediation/clusters.yaml) and report summary -------------------
+# --- cluster map (src/hardshell/clusters.yaml) and report summary -------------------
 
 CLUSTER_SCHEMA = "hardshell-clusters/v1"
-DEFAULT_CLUSTER_MAP = Path(__file__).resolve().parents[2] / "operations/remediation/clusters.yaml"
+# Shipped inside the package so a wheel / non-editable install has it (Codex review on #104).
+DEFAULT_CLUSTER_MAP = Path(__file__).with_name("clusters.yaml")
 _SEVERITIES = ("critical", "high", "medium", "low", "info")
 _GROUP_REF = re.compile(r"\{(\d+)\}")
 
