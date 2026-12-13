@@ -714,8 +714,10 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
   docker exec <container> pm2 jlist | jq -r '.[] | [.name, .pm2_env.restart_time, .pm2_env.status, .pm2_env.pm_uptime] | @tsv'
   docker logs --since 15m --tail 100 <container>
   ```
-- **原因**: アプリのクラッシュ（依存先の停止、設定・シークレットの不整合、メモリ不足）。pm2 だけを再起動しても
-  コンテナの状態（nginx、env、ボリューム）と食い違うことがあり、2026-12 の postiz ではこれでループが続いた。
+- **原因**: アプリのクラッシュ（依存先の停止、設定・シークレットの不整合、メモリ不足）。または pm2 単体の restart による
+  孤児プロセス: postiz のイメージには `ps` が無く、pm2 の TreeKill が子プロセスを殺せない。2026-12-05 に bot が
+  `pm2 restart orchestrator` を実行した結果、旧 node が :3002 を握ったまま残り、新しい orchestrator が `EADDRINUSE` で
+  約 30 秒ごとに落ち続けた（4.5 日で 13,137 回、CPU 上限に張り付き）。
 - **修正**: **pm2 単体（`pm2 restart` / `pm2 reload` / `pm2 kill`）は使わない。コンテナごと再起動する**
   （`docker restart <container>`、Coolify 管理なら Coolify の Restart）。再起動後 2 分、`restart_time` が増えないことを
   `pq 'hardshell_app_restarts_total'` で確認する。コンテナ再起動で止まらなければアプリ側の修正（担当者）。

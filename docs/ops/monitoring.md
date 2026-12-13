@@ -484,7 +484,8 @@ live から引き継いだ式は同じラベル（`status_code` を含む）の�
 
 コンテナ内のプロセスマネージャ（pm2）が、同じアプリを直近 10 分で 4 回以上再起動した。Docker からは
 PID 1 しか見えないので、pm2 配下のアプリがクラッシュループしてもコンテナは `running` / `healthy` のまま、
-`RestartCount` も 0 で、ContainerDown・ContainerUnhealthy は鳴らない（2026-12 の postiz で発生）。
+`RestartCount` も 0 で、ContainerDown・ContainerUnhealthy は鳴らない（2026-12-05〜09 の postiz で 13,137 回、
+pm2 単体の restart が残した孤児プロセスが原因）。
 `hardshell_app_restarts_total` は pm2 自身の `restart_time` で、`app-restarts-push.sh` が 60 秒ごとに push する。
 コンテナが再起動すると pm2 の値は 0 に戻るが、`increase()` は counter のリセットとして扱うので誤発火しない。
 `for` を付けないのは、ループ中は 1 回の評価で十分に確定しているため（10 分で 3 回までの散発的な再起動は鳴らない）。
