@@ -190,7 +190,14 @@ fi
 
 # メトリクスを Pushgateway に送信
 if is_enabled "${HARDSHELL_METRICS:-auto}" "$DEFAULT_CURRENT_RUN_MUTATIONS"; then
-  "$BIN_DIR/metrics.sh" "$OUTFILE" "$MODE" || echo "[$(date)] WARN: metrics push failed"
+  # The previous report of this mode is the delta baseline (hardshell_new_findings etc.).
+  # An empty PREV_REPORT still enables the delta and pushes hardshell_delta_baseline_ok=0.
+  HARDSHELL_BIN="$HARDSHELL" "$BIN_DIR/metrics.sh" "$OUTFILE" "$MODE" "${PREV_REPORT:-}" || \
+    echo "[$(date)] WARN: metrics push failed"
+  DELTA_FILE="$REPORT_DIR/delta/$(basename "$OUTFILE" .json).delta.json"
+  if [[ -f "$DELTA_FILE" && "${EUID:-$(id -u)}" -eq 0 && -n "$HARDSHELL_USER" && "$HARDSHELL_USER" != "root" ]]; then
+    chown "$HARDSHELL_USER:" "$REPORT_DIR/delta" "$DELTA_FILE" 2>/dev/null || true
+  fi
 else
   echo "[$(date)] Skipping metrics push for non-current/backfill report"
 fi

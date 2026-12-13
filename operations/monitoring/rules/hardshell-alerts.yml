@@ -10,7 +10,8 @@
 #   (Alertmanager routes nothing else).
 # - No alert on absolute finding counts: production permanently carries hundreds of
 #   critical findings, so those alerts were always firing and carried no information.
-#   Scan results alert only when they get worse than 24h earlier.
+#   Scan results alert only when they get worse than 24h earlier, or (critical) when a
+#   finding fingerprint is new compared with the previous report.
 # - Annotations use only $labels (no $value) so promtool unit tests stay exact.
 #
 # Metric sources (names are checked by tests/test_monitoring_rules.py):
@@ -18,7 +19,10 @@
 #   hardshell_shared_file_timestamp        operations/share/hardshell-share-report.sh (job hardshell_share)
 #   hardshell_findings_total, *_count,
 #   hardshell_scan_timestamp,
-#   hardshell_scanner_ok                   bin/metrics.sh (job hardshell, label mode=daily|weekly)
+#   hardshell_scanner_ok,
+#   hardshell_new_findings, hardshell_resolved_findings, hardshell_new_kev_findings,
+#   hardshell_new_clusters, hardshell_delta_baseline_ok
+#                                          bin/metrics.sh (job hardshell, label mode=daily|weekly)
 groups:
   - name: hardshell_alerts
     rules:
@@ -156,19 +160,38 @@ groups:
             Runbook: docs/ops/monitoring.md#hardshellscannerfailed
 
       # Change-based replacements for the old always-firing absolute-count alerts.
+      # New fingerprints (id, package, version, location root, image) vs the previous daily
+      # report, pushed by bin/metrics.sh from reports/delta/. The count is held until the next
+      # scan, so the alert lasts for the day of the new findings and clears on the next scan.
+      # Before 2026-12-13 this compared the critical count with 24h earlier (> 10), so 10
+      # fixed + 10 new read as 0 and a missing `offset 1d` sample hid everything.
       - alert: HardshellNewCriticalFindings
         expr: >-
-          hardshell_findings_total{mode="daily",severity="critical"}
-          - hardshell_findings_total{mode="daily",severity="critical"} offset 1d
-          > 10
+          hardshell_new_findings{mode="daily",severity="critical"} > 0
+          and on(mode) hardshell_delta_baseline_ok{mode="daily"} == 1
         labels:
           severity: warning
         annotations:
-          summary: daily scan found more than 10 new critical findings vs 24h ago
+          summary: daily scan found critical findings that were not in the previous report
           description: >-
-            The critical count rose by more than 10 since yesterday's daily scan (usually a
-            new image or a new CVE batch). Diff today's and yesterday's reports/daily-*.json
-            and triage the new items. Runbook: docs/ops/monitoring.md#hardshellnewcriticalfindings
+            New critical fingerprints appeared since the previous daily scan (a new CVE, a new
+            package version, or a known CVE in a new place such as a new worktree). The list
+            with each finding's cluster is in /var/lib/hardshell-shared/daily-delta-latest.json
+            (`jq '.new_clusters, [.new_findings[] | select(.severity == "critical")]'`).
+            Runbook: docs/ops/monitoring.md#hardshellnewcriticalfindings
+
+      - alert: HardshellDeltaBaselineMissing
+        expr: hardshell_delta_baseline_ok{mode="daily"} == 0
+        labels:
+          severity: warning
+        annotations:
+          summary: daily scan could not be compared with the previous report
+          description: >-
+            There was no previous daily report, it could not be read, or a scanner that
+            finished now had failed in it, so new findings are not being detected
+            (HardshellNewCriticalFindings stays quiet). Read `.baseline_reason` in
+            /var/lib/hardshell-shared/daily-delta-latest.json.
+            Runbook: docs/ops/monitoring.md#hardshelldeltabaselinemissing
 
       - alert: HardshellNewKEV
         expr: hardshell_kev_count{mode="daily"} > hardshell_kev_count{mode="daily"} offset 1d

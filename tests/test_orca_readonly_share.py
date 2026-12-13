@@ -234,6 +234,33 @@ def test_share_results_ok_for_every_published_file(prod_tree):
         "early-warning.json": {"status": "ok"},
         "daily-latest.json": {"status": "ok"},
         "weekly-latest.json": {"status": "ok"},
+        # The fixture has no reports/delta/: nothing to share, and that is recorded.
+        "daily-delta-latest.json": {"status": "missing"},
+    }
+
+
+def test_share_publishes_the_delta_of_the_shared_daily_report(prod_tree):
+    home, shared = prod_tree
+    delta = home / "reports" / "delta"
+    delta.mkdir()
+    (delta / "daily-2026-11-19.delta.json").write_text('{"day": 19}')
+    (delta / "daily-2026-11-20.delta.json").write_text('{"day": 20}')
+    res = _share(home, shared, "publish")
+    assert res.returncode == 0, res.stderr
+    assert json.loads((shared / "daily-delta-latest.json").read_text()) == {"day": 20}
+    assert oct((shared / "daily-delta-latest.json").stat().st_mode & 0o777) == "0o640"
+    version = _version(home, shared)
+    assert version["share_results"]["daily-delta-latest.json"] == {"status": "ok"}
+    assert version["shared_files"]["daily-delta-latest.json"]
+
+    # A newer daily without its delta: the old delta describes another day, so it is removed.
+    (home / "reports" / "daily-2026-11-21.json").write_text('{"day": 21}')
+    res = _share(home, shared, "publish")
+    assert res.returncode == 0, res.stderr
+    assert json.loads((shared / "daily-latest.json").read_text()) == {"day": 21}
+    assert not (shared / "daily-delta-latest.json").exists()
+    assert _version(home, shared)["share_results"]["daily-delta-latest.json"] == {
+        "status": "missing"
     }
 
 
@@ -359,6 +386,7 @@ def test_share_results_null_before_first_publish(prod_tree):
         "early-warning.json": None,
         "daily-latest.json": None,
         "weekly-latest.json": None,
+        "daily-delta-latest.json": None,
     }
 
 
