@@ -240,6 +240,20 @@ sudo operations/install-hardshell-opsd.sh --enable-queue   # 無効状態のレ�
 sudo operations/install-hardshell-opsd.sh --enable-queue --verify
 ```
 
+**順序（再インストール時も）**: 依頼を実行させたまま unit と helper を入れ替えない。インストーラは次の順で動く。
+
+1. `hardshell-opsd.path`・`hardshell-opsd.timer`・`hardshell-autoremediate.timer`（あるもの）を stop する。
+2. 実行中の `hardshell-opsd.service` があれば終了を待つ（stop はしない。960 秒で終わらなければ何も書き換えずに中止し、止めたものを戻す）。
+3. unit と helper を書き換え、`systemctl daemon-reload` の完了を待つ。
+4. 止めた時点で active か enabled だったものを start する（`--enable-queue` では `enable --now`）。
+   待っていたリクエストは start した timer が拾う（起動後 5 分を過ぎていれば `OnBootSec=` によりすぐ）。
+
+途中で失敗した場合、トリガーは止めたままになる（インストーラが表示する）。原因を直して再実行すれば、enabled のものは戻る。
+enabled のまま手で `stop` していたトリガーも再インストールで start されるので、止め続けるときは STOP ファイル（5 節）か
+`disable --now` を使う。2026-12-13 はこの順序が無く、unit を 15:30:12、helper を 15:30:13 に入れ、待っていたリクエストが
+15:30:27 に**古い unit**（`ProtectHome=tmpfs`、runner の `ReadWritePaths` 無し）で動き、`daemon-reload` の完了は 15:30:36 だった
+（`runner-prune` は `runner_not_found` で失敗）。
+
 インストールが行うこと（冪等）: sysusers でグループ `hardshell-ops-req`（空）→ tmpfiles で spool/state/log →
 config（無ければ example）→ 監査ログ（`chattr +a`）→ ユニット 3 つ＋ `daemon-reload`（enable/start しない）→
 `usermod -aG hardshell-ops-req orca-control`。しないこと: リクエスト作成、verb 実行、`shugo` などログインユーザーのグループ追加、

@@ -19,6 +19,10 @@
 #   sudo operations/install-hardshell-opsd.sh --requester-unit orca-server.service
 #
 # What it does (idempotent):
+#   0b. stops hardshell-opsd.path, .timer and hardshell-autoremediate.timer (those present)
+#      before anything is rewritten, then waits for a run of hardshell-opsd.service to
+#      finish (it is never stopped; after 960 s the install aborts, nothing rewritten).
+#      A queued request must not run new helpers under the old unit.
 #   1. sysusers: write-only requester group hardshell-ops-req (created EMPTY)
 #   2. tmpfiles: /etc/hardshell-opsd (root), spool (requests 1730 root:req,
 #      results 2750 root:req, work/done/rejected/quarantine 0700 root), state dir
@@ -31,6 +35,8 @@
 #      hardshell-autoremediate.service/.timer (installed, NOT enabled)
 #   6. adds orca-control (and only orca-control) to hardshell-ops-req. Running
 #      processes keep their old groups: restart the Orca bot service afterwards.
+#      After the last daemon-reload, starts again the triggers from 0b that were active
+#      or enabled. If the install fails in between they stay stopped (it says so); rerun.
 #   6b. with --requester-unit UNIT only: drop-in /etc/systemd/system/UNIT.d/50-hardshell-ops-queue.conf
 #      (ReadWritePaths=/var/spool/hardshell-ops/requests) + daemon-reload. Never restarts UNIT.
 #   With --enable-queue only: systemctl enable --now hardshell-opsd.path .timer, after
@@ -75,6 +81,11 @@ TIMER_NAME=hardshell-opsd.timer
 UNIT=/etc/systemd/system/$UNIT_NAME
 PATH_UNIT=/etc/systemd/system/$PATH_NAME
 TIMER_UNIT=/etc/systemd/system/$TIMER_NAME
+# Everything that can start a run, or queue one on its own.
+TRIGGER_NAMES=("$PATH_NAME" "$TIMER_NAME" "$TRIGGER_TIMER_NAME")
+RESTORE_UNITS=()
+RUNNER_WAIT_SECONDS=960 # longest verb timeout (900 s) and a 60 s margin
+RUNNER_POLL_SECONDS=5
 SYSUSERS=/etc/sysusers.d/hardshell-opsd.conf
 TMPFILES=/etc/tmpfiles.d/hardshell-opsd.conf
 ETC_DIR=/etc/hardshell-opsd
@@ -211,6 +222,59 @@ check_requester_rw() {
   fi
 }
 
+# Stop the triggers and remember which to start again. An enabled one is restored even
+# if it is not active, so a rerun after a failed install brings the queue back.
+# The state queries are read-only, so --dry-run runs them too.
+stop_triggers() {
+  local unit
+  for unit in "${TRIGGER_NAMES[@]}"; do
+    systemctl cat "$unit" >/dev/null 2>&1 || continue
+    if systemctl is-active --quiet "$unit" 2>/dev/null \
+      || systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+      RESTORE_UNITS+=("$unit")
+    fi
+    run systemctl stop "$unit"
+  done
+}
+
+# A run already in progress is left to finish: stopping it would cut a verb in half.
+wait_for_runner() {
+  local state waited=0
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] wait: until %s is not running (at most %ss; it is not stopped)\n' \
+      "$UNIT_NAME" "$RUNNER_WAIT_SECONDS"
+    return 0
+  fi
+  while :; do
+    state="$(systemctl is-active "$UNIT_NAME" 2>/dev/null || true)"
+    case "$state" in
+      active | activating | deactivating | reloading) ;;
+      *) return 0 ;;
+    esac
+    if ((waited >= RUNNER_WAIT_SECONDS)); then
+      echo "$UNIT_NAME is still $state after ${waited}s: nothing rewritten; rerun when it has finished" >&2
+      return 1
+    fi
+    sleep "$RUNNER_POLL_SECONDS"
+    waited=$((waited + RUNNER_POLL_SECONDS))
+  done
+}
+
+start_triggers() {
+  if ((${#RESTORE_UNITS[@]})); then
+    run systemctl start "${RESTORE_UNITS[@]}"
+  fi
+  RESTORE_UNITS=()
+}
+
+warn_left_stopped() {
+  local rc=$?
+  if [[ "$rc" -ne 0 && "$DRY_RUN" -eq 0 ]] && ((${#RESTORE_UNITS[@]})); then
+    echo "warning: install failed; left stopped: ${RESTORE_UNITS[*]}" >&2
+    echo "  fix the cause and rerun, or: sudo systemctl start ${RESTORE_UNITS[*]}" >&2
+  fi
+}
+
 # ----------------------------------------------------------------- --verify
 if [[ "$VERIFY" -eq 1 ]]; then
   if [[ ! "$THRESHOLD" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
@@ -274,6 +338,15 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   [[ -x /usr/local/sbin/hardshell-ops ]] || {
     echo "warning: /usr/local/sbin/hardshell-ops not found; wrapper verbs will fail until it is installed" >&2
   }
+fi
+
+# 0b. Nothing may start a run while units and helpers are being replaced.
+step "0b. quiesce: stop ${TRIGGER_NAMES[*]} (those installed), let a running $UNIT_NAME finish"
+trap warn_left_stopped EXIT
+stop_triggers
+if ! wait_for_runner; then
+  start_triggers
+  exit 1
 fi
 
 # 1. Identity: the requester group only (created empty).
@@ -340,30 +413,44 @@ if [[ -n "$REQUESTER_UNIT" ]]; then
   sudo systemctl restart $REQUESTER_UNIT   # after the drop-in is removed"
 fi
 
-# 7. Enable, only on explicit request and only if the inert install verifies.
+# 7. Enable, only on explicit request and only if the inert install verifies. Every unit
+# file is in place and daemon-reload has returned, so triggers can be started again.
+QUEUE_RESTORED=0
 if [[ "$ENABLE_QUEUE" -eq 1 ]]; then
-  if [[ "$DRY_RUN" -eq 0 ]] && systemctl is-enabled --quiet "$PATH_NAME" \
-    && systemctl is-enabled --quiet "$TIMER_NAME"; then
-    step "7. queue: $PATH_NAME and $TIMER_NAME already enabled"
-    step "7. triggers: enable and start $TRIGGER_TIMER_NAME"
-    run systemctl enable --now "$TRIGGER_TIMER_NAME"
+  if systemctl is-enabled --quiet "$PATH_NAME" 2>/dev/null \
+    && systemctl is-enabled --quiet "$TIMER_NAME" 2>/dev/null; then
+    step "7. queue: $PATH_NAME and $TIMER_NAME already enabled; start them again"
   else
     step "7. queue: inert receipt must pass before enabling"
     run_receipt --disabled
     step "7. queue: enable and start $PATH_NAME and $TIMER_NAME"
-    run systemctl enable --now "$PATH_NAME" "$TIMER_NAME"
-    step "7. triggers: enable and start $TRIGGER_TIMER_NAME"
-    run systemctl enable --now "$TRIGGER_TIMER_NAME"
   fi
+  run systemctl enable --now "$PATH_NAME" "$TIMER_NAME"
+  step "7. triggers: enable and start $TRIGGER_TIMER_NAME"
+  run systemctl enable --now "$TRIGGER_TIMER_NAME"
+  RESTORE_UNITS=()
 else
-  step "7. queue: NOT enabled (pass --enable-queue; nothing will run requests yet)"
+  step "7. queue: enable state unchanged (pass --enable-queue to turn the queue on)"
+  if [[ " ${RESTORE_UNITS[*]} " == *" $PATH_NAME "* || " ${RESTORE_UNITS[*]} " == *" $TIMER_NAME "* ]]; then
+    QUEUE_RESTORED=1
+  fi
+  if ((${#RESTORE_UNITS[@]})); then
+    step "7. triggers: start again what was active or enabled: ${RESTORE_UNITS[*]}"
+  fi
+  start_triggers
 fi
 
 cat <<EOF
 
 Done$([[ "$DRY_RUN" -eq 1 ]] && echo " (dry-run: nothing changed)").
-$([[ "$ENABLE_QUEUE" -eq 1 ]] && echo "The queue is ENABLED (--enable-queue): requests are now run." || echo "The units are installed but NOT enabled or started: requests can be written into
-the spool, but nothing reads them until the queue is enabled.")
+$(if [[ "$ENABLE_QUEUE" -eq 1 ]]; then
+  echo "The queue is ENABLED (--enable-queue): requests are now run."
+elif [[ "$QUEUE_RESTORED" -eq 1 ]]; then
+  echo "The queue was on before this install and its triggers were started again: requests are run."
+else
+  echo "The units are installed but NOT enabled or started: requests can be written into
+the spool, but nothing reads them until the queue is enabled."
+fi)
 
 $REQUESTER_NOTE
 
