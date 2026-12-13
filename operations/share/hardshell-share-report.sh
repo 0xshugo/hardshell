@@ -9,7 +9,8 @@
 # Subcommands
 #   finish   decide from $EXIT_CODE/$EXIT_STATUS whether to publish, then run status
 #   publish  copy build/early-warning.json and the latest reports/{daily,weekly}-*.json,
-#            plus reports/delta/<that daily>.delta.json as daily-delta-latest.json
+#            plus reports/delta/<that daily>.delta.json as daily-delta-latest.json and
+#            reports/clusters/<that daily>.clusters.json as daily-clusters-latest.json
 #   status   write version.json (git commit, dirty flag, last watch result, AI readiness)
 #            and push hardshell_shared_file_timestamp{file} to the Pushgateway
 #
@@ -56,7 +57,7 @@ OWNER="${HARDSHELL_OWNER:-$(stat -c %U "$HARDSHELL_HOME" 2>/dev/null || echo shu
 SHARED_GROUP="${HARDSHELL_SHARED_GROUP:-orca-control}"
 MAX_BYTES="${HARDSHELL_SHARE_MAX_BYTES:-268435456}"
 [[ "$MAX_BYTES" =~ ^[0-9]+$ ]] || MAX_BYTES=268435456
-SHARED_NAMES=(early-warning.json daily-latest.json weekly-latest.json daily-delta-latest.json)
+SHARED_NAMES=(early-warning.json daily-latest.json weekly-latest.json daily-delta-latest.json daily-clusters-latest.json)
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 log() { echo "hardshell-share-report: $*" >&2; }
@@ -144,6 +145,18 @@ install_shared() {
   record_result "$name" ok
 }
 
+# install_companion <daily report> <kind> <name>: share reports/<kind>/<report>.<kind>.json,
+# written by bin/scan.sh for exactly that report. Without one, an older copy would describe a
+# different day, so the shared copy is removed instead (a skipped one stays, as elsewhere).
+install_companion() {
+  local src="$1" kind="$2" name="$3"
+  if ! install_shared "$REPORT_DIR/$kind/$(basename -- "$src" .json).$kind.json" "$name"; then
+    if [[ "$(cut -d' ' -f1 "$SHARED_DIR/.result-$name" 2>/dev/null)" == missing ]]; then
+      rm -f -- "$SHARED_DIR/$name"
+    fi
+  fi
+}
+
 latest_report() {
   # Report names are <mode>-YYYY-MM-DD.json, so lexical order is date order.
   local mode="$1" f latest=""
@@ -167,14 +180,9 @@ cmd_publish() {
     printf '%s\n' "$(basename -- "$src")" >"$SHARED_DIR/.${mode}-source"
     chmod 0640 "$SHARED_DIR/.${mode}-source"
     if is_root; then chown "root:$SHARED_GROUP" "$SHARED_DIR/.${mode}-source"; fi
-    # The delta written by bin/metrics.sh for exactly this daily report. Without one, an
-    # older delta would describe a different day, so the shared copy is removed instead.
     if [[ "$mode" == daily ]]; then
-      if ! install_shared "$REPORT_DIR/delta/$(basename -- "$src" .json).delta.json" daily-delta-latest.json; then
-        if [[ "$(cut -d' ' -f1 "$SHARED_DIR/.result-daily-delta-latest.json" 2>/dev/null)" == missing ]]; then
-          rm -f -- "$SHARED_DIR/daily-delta-latest.json"
-        fi
-      fi
+      install_companion "$src" delta daily-delta-latest.json
+      install_companion "$src" clusters daily-clusters-latest.json
     fi
   done
 }
@@ -355,7 +363,8 @@ cmd_status() {
     printf '    "early-warning.json": %s,\n' "$(json_str_or_null "$(file_mtime "$SHARED_DIR/early-warning.json")")"
     printf '    "daily-latest.json": %s,\n' "$(json_str_or_null "$(file_mtime "$SHARED_DIR/daily-latest.json")")"
     printf '    "weekly-latest.json": %s,\n' "$(json_str_or_null "$(file_mtime "$SHARED_DIR/weekly-latest.json")")"
-    printf '    "daily-delta-latest.json": %s\n' "$(json_str_or_null "$(file_mtime "$SHARED_DIR/daily-delta-latest.json")")"
+    printf '    "daily-delta-latest.json": %s,\n' "$(json_str_or_null "$(file_mtime "$SHARED_DIR/daily-delta-latest.json")")"
+    printf '    "daily-clusters-latest.json": %s\n' "$(json_str_or_null "$(file_mtime "$SHARED_DIR/daily-clusters-latest.json")")"
     printf '  },\n'
     printf '  "report_sources": {\n'
     printf '    "daily": %s,\n' "$(json_str_or_null "$(cat "$SHARED_DIR/.daily-source" 2>/dev/null)")"

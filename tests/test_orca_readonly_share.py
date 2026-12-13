@@ -236,32 +236,33 @@ def test_share_results_ok_for_every_published_file(prod_tree):
         "weekly-latest.json": {"status": "ok"},
         # The fixture has no reports/delta/: nothing to share, and that is recorded.
         "daily-delta-latest.json": {"status": "missing"},
+        "daily-clusters-latest.json": {"status": "missing"},
     }
 
 
-def test_share_publishes_the_delta_of_the_shared_daily_report(prod_tree):
+@pytest.mark.parametrize("kind", ["delta", "clusters"])
+def test_share_publishes_the_companion_of_the_shared_daily_report(prod_tree, kind):
     home, shared = prod_tree
-    delta = home / "reports" / "delta"
-    delta.mkdir()
-    (delta / "daily-2026-11-19.delta.json").write_text('{"day": 19}')
-    (delta / "daily-2026-11-20.delta.json").write_text('{"day": 20}')
+    name = f"daily-{kind}-latest.json"
+    companion = home / "reports" / kind
+    companion.mkdir()
+    (companion / f"daily-2026-11-19.{kind}.json").write_text('{"day": 19}')
+    (companion / f"daily-2026-11-20.{kind}.json").write_text('{"day": 20}')
     res = _share(home, shared, "publish")
     assert res.returncode == 0, res.stderr
-    assert json.loads((shared / "daily-delta-latest.json").read_text()) == {"day": 20}
-    assert oct((shared / "daily-delta-latest.json").stat().st_mode & 0o777) == "0o640"
+    assert json.loads((shared / name).read_text()) == {"day": 20}
+    assert oct((shared / name).stat().st_mode & 0o777) == "0o640"
     version = _version(home, shared)
-    assert version["share_results"]["daily-delta-latest.json"] == {"status": "ok"}
-    assert version["shared_files"]["daily-delta-latest.json"]
+    assert version["share_results"][name] == {"status": "ok"}
+    assert version["shared_files"][name]
 
-    # A newer daily without its delta: the old delta describes another day, so it is removed.
+    # A newer daily without its companion: the old one describes another day, so it is removed.
     (home / "reports" / "daily-2026-11-21.json").write_text('{"day": 21}')
     res = _share(home, shared, "publish")
     assert res.returncode == 0, res.stderr
     assert json.loads((shared / "daily-latest.json").read_text()) == {"day": 21}
-    assert not (shared / "daily-delta-latest.json").exists()
-    assert _version(home, shared)["share_results"]["daily-delta-latest.json"] == {
-        "status": "missing"
-    }
+    assert not (shared / name).exists()
+    assert _version(home, shared)["share_results"][name] == {"status": "missing"}
 
 
 def test_default_cap_shares_production_sized_daily_report(prod_tree):
@@ -387,6 +388,7 @@ def test_share_results_null_before_first_publish(prod_tree):
         "daily-latest.json": None,
         "weekly-latest.json": None,
         "daily-delta-latest.json": None,
+        "daily-clusters-latest.json": None,
     }
 
 

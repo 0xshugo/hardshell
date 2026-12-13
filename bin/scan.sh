@@ -204,6 +204,19 @@ else
   echo "[$(date)] Skipping metrics push for non-current/backfill report"
 fi
 
+# 修復単位（場所のルート）ごとの集計。src/hardshell/clusters.yaml の owner / tier / 修正を付ける。
+# 読み取りのみで何も実行しない。share-report が daily 分を daily-clusters-latest.json として共有する。
+if [[ "$DEFAULT_CURRENT_RUN_MUTATIONS" == "true" ]]; then
+  CLUSTERS_FILE="$REPORT_DIR/clusters/$(basename "$OUTFILE" .json).clusters.json"
+  if "$HARDSHELL" cluster "$OUTFILE" -f json -o "$CLUSTERS_FILE" >/dev/null; then
+    if [[ "${EUID:-$(id -u)}" -eq 0 && -n "$HARDSHELL_USER" && "$HARDSHELL_USER" != "root" ]]; then
+      chown "$HARDSHELL_USER:" "$REPORT_DIR/clusters" "$CLUSTERS_FILE" 2>/dev/null || true
+    fi
+  else
+    echo "[$(date)] WARN: cluster summary failed"
+  fi
+fi
+
 # project-scratch にサマリ反映
 if is_enabled "${HARDSHELL_SCRATCH_SYNC:-auto}" "$DEFAULT_CURRENT_RUN_MUTATIONS"; then
   "$BIN_DIR/scratch-sync.sh" "$OUTFILE" "$MODE" || echo "[$(date)] WARN: scratch sync failed"
