@@ -12,6 +12,7 @@ from hardshell.scanners.agent_registry import (
 from hardshell.scanners.grype import GrypeScanner
 from hardshell.scanners.lynis import LynisScanner
 from hardshell.scanners.nuclei import NucleiScanner
+from hardshell.scanners.runtime_eol import RuntimeEolScanner
 from hardshell.scanners.ssl import SslScanner
 from hardshell.scanners.system import SystemScanner
 from hardshell.scanners.trivy import TrivyScanner
@@ -28,6 +29,7 @@ SCANNER_CLASSES: dict[str, type] = {
     "secret-config": SecretConfigScanner,
     "trivy": TrivyScanner,
     "trivy-image": TrivyImageScanner,
+    "runtime-eol": RuntimeEolScanner,
     "grype": GrypeScanner,
     "lynis": LynisScanner,
     "nuclei": NucleiScanner,

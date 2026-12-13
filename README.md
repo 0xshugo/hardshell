@@ -28,6 +28,7 @@ Third-party Python packages can register adapters through the `hardshell.adapter
 - **MCP/tool posture scanner** — Network egress allowlists and audit logging for MCP servers
 - **Secret config scanner** — Plaintext and unscoped credential metadata checks
 - **External scanner wrappers** — Trivy, Grype, Lynis, Nuclei (auto-detected, graceful skip if missing)
+- **Node.js runtime check** — `runtime-eol` finds `node` binaries on the host (runner, nvm, brew, apt, IDE servers), reads their version without running them and reports `RUNTIME-NODE-OUTDATED` (high, behind the newest security release of its major line) or `RUNTIME-NODE-EOL` (critical). Release data from nodejs.org and endoflife.date is cached for a day; offline it fails open
 - **Container image CVE scan** — `trivy-image` scans the images of running containers (read-only, local Docker daemon only, de-duplicated by image ID, per-image timeout + overall budget); findings carry image ref/ID, container names and the in-image path
 - **Traceable findings** — trivy findings keep the package path / Target (`location`) so a host or image CVE can be traced to the file or venv it lives in
 - **Safer scanner execution** — Argument-based subprocess execution to reduce command injection risk from scan targets
@@ -185,6 +186,7 @@ docker run --rm -v /var/run/docker.sock:/var/run/docker.sock hardshell scan
 | tool-mcp | Built-in | JSON registry path in config |
 | secret-config | Built-in | JSON registry path in config |
 | trivy | Wrapper | `trivy` binary (host rootfs; skips `/var/lib/docker`) |
+| runtime-eol | Built-in | `find`; network to nodejs.org / endoflife.date (cached 24h, fails open offline) |
 | trivy-image | Wrapper | `trivy` + `docker` CLI with daemon access (images of running containers) |
 | grype | Wrapper | `grype` binary (manual cross-check only; not in the scheduled daily/weekly scans) |
 | lynis | Wrapper | `lynis` binary |

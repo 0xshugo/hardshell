@@ -79,16 +79,18 @@ fi
 
 case "$MODE" in
   daily)
-    SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy"
+    SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy,runtime-eol"
     OUTFILE="$REPORT_DIR/daily-${REPORT_DATE}.json"
     ANALYZE_ARGS=()
     ;;
   weekly)
+    # runtime-eol reads node binaries (never runs them) and judges them against cached
+    # Node.js release data; offline it fails open (src/hardshell/scanners/runtime_eol.py).
     # trivy-image (running container images) is weekly-only: ~50 images take
     # minutes even with a warm layer cache, and images change only on deploys.
     # grype is not run on schedule (Trivy only, 2026-11-29); `hardshell scan -s grype`
     # remains available for manual cross-checks.
-    SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy,trivy-image,lynis"
+    SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy,runtime-eol,trivy-image,lynis"
     OUTFILE="$REPORT_DIR/weekly-${REPORT_DATE}.json"
     ANALYZE_ARGS=(-a)
     ;;

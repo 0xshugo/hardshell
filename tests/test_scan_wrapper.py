@@ -24,14 +24,14 @@ def run_scan_dry_run(*args: str, **env_overrides: str) -> str:
 def test_daily_wrapper_runs_agent_posture_scanners() -> None:
     script = SCAN_WRAPPER.read_text()
 
-    assert 'SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy"' in script
+    assert 'SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy,runtime-eol"' in script
 
 
 def test_weekly_wrapper_runs_agent_posture_scanners() -> None:
     script = SCAN_WRAPPER.read_text()
 
     assert (
-        'SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy,trivy-image,lynis"'
+        'SCANNERS="system,ssl,agent-registry,tool-mcp,secret-config,trivy,runtime-eol,trivy-image,lynis"'
     ) in script
 
 
