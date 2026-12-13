@@ -911,3 +911,79 @@ async def test_watch_metrics_expose_partial_readiness_skips_and_none_ready_defer
     lines = format_watch_metrics({"cases": cases, "ai_triage": nothing}, now=0).splitlines()
     assert 'hardshell_watch_ai_run_deferrals{reason="ai_pipeline_unavailable"} 1' in lines
     assert "hardshell_watch_ai_deferred_cases 1" in lines
+
+
+# --- Jev outage: stored answers are replayed, so the LLM is not re-run ---------------------
+
+
+async def batch(cases, budget, fakes, readiness):
+    async with client_for(fakes) as client:
+        return await triage_batch(
+            cases, readiness=readiness, budget=budget, jev_key="k", client=client, **llm()
+        )
+
+
+@pytest.mark.asyncio
+async def test_jev_outage_and_recovery_replay_judged_cases_without_new_calls(tmp_path):
+    budget, fakes = ledger(tmp_path), Fakes()
+    before, during, after = backlog(), backlog(), backlog()
+    await batch(before, budget, fakes, READY)
+    sent = len(fakes.log)
+    assert sent == 10  # five cases, Jev + LLM each
+
+    # An expired price quote is one of the reasons Jev goes unavailable: replay ignores it.
+    valid_until = budget.policy["providers"]["jev"]["price_valid_until"]
+    budget.policy["providers"]["jev"]["price_valid_until"] = "2000-01-01T00:00:00Z"
+    report = await batch(during, budget, fakes, JEV_DOWN)
+    assert len(fakes.log) == sent
+    assert [c["ai_review"] for c in during] == [c["ai_review"] for c in before]
+    stats = report["stats"]
+    assert stats["jev_cache_hits"] == 5 and stats["llm_cache_hits"] == 5
+    assert stats["jev_calls"] == stats["llm_runs"] == 0 and stats["jev_skips"] == {}
+
+    budget.policy["providers"]["jev"]["price_valid_until"] = valid_until
+    await batch(after, budget, fakes, READY)
+    assert len(fakes.log) == sent  # recovery costs nothing either
+
+
+@pytest.mark.asyncio
+async def test_jev_outage_only_new_evidence_is_judged_without_jev(tmp_path):
+    budget, fakes = ledger(tmp_path), Fakes()
+    await batch([nginx_case(1)], budget, fakes, READY)
+    cases = [nginx_case(1), nginx_case(2)]
+    report = await batch(cases, budget, fakes, JEV_DOWN)
+    assert cases[0]["ai_review"]["jev"]["choice"] == "review"
+    assert cases[1]["ai_review"]["jev"] == {"status": "skipped", "reason": "jev_unavailable"}
+    assert fakes.hosts("CVE-2026-100001") == ["jev", "llm"]
+    assert fakes.hosts("CVE-2026-100002") == ["llm"]
+    assert report["stats"]["jev_skips"] == {"jev_unavailable": 1}
+
+
+@pytest.mark.asyncio
+async def test_jev_outage_keeps_a_replayed_not_relevant_answer(tmp_path):
+    budget, fakes, cases = ledger(tmp_path), Fakes("unrelated"), [nginx_case(1)]
+    await batch([nginx_case(1)], budget, fakes, READY)
+    await batch(cases, budget, fakes, JEV_DOWN)
+    assert fakes.hosts() == ["jev"]
+    assert cases[0]["ai_review"]["llm"] == {"status": "skipped", "reason": "jev_not_relevant"}
+
+
+@pytest.mark.asyncio
+async def test_jev_outage_keeps_the_llm_key_of_a_failed_jev_attempt(tmp_path):
+    class JevError(Fakes):
+        def __call__(self, request):
+            if request.url.host == "api.typesafe.ai":
+                return httpx.Response(500)
+            return super().__call__(request)
+
+    budget, fakes = ledger(tmp_path), JevError()
+    await batch([nginx_case(1)], budget, fakes, READY)  # Jev attempt fails, LLM judges
+    await batch([nginx_case(1)], budget, fakes, READY)  # LLM judges the "deferred" variant
+    sent = len(fakes.log)
+    cases = [nginx_case(1)]
+    await batch(cases, budget, fakes, JEV_DOWN)
+    assert cases[0]["ai_review"]["jev"] == {
+        "status": "deferred",
+        "reason": "previous_attempt_requires_review",
+    }
+    assert len(fakes.log) == sent

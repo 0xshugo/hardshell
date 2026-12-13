@@ -1,3 +1,5 @@
+import hashlib
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
@@ -336,3 +338,23 @@ async def test_legacy_long_next_at_is_capped_by_feed_interval(tmp_path):
         at[0] += 3601
         assert await source.text(url) == "advisories"
     assert len(seen) == 2
+
+
+def test_replay_reads_the_existing_cache_key_and_writes_nothing(tmp_path):
+    ledger = funded_ledger(tmp_path, policy(), clock=clock)
+    payload, url = {"model": "jev-1.13.0", "q": "é"}, "https://api.typesafe.ai/v1/systemone"
+    assert ledger.replay("jev", "jev-1.13.0", payload, url) is None
+    assert ledger.totals() == []
+    ticket = ledger.admit("jev", "jev-1.13.0", payload, url)
+    with pytest.raises(BudgetDeniedError, match="previous_attempt_requires_review"):
+        ledger.replay("jev", "jev-1.13.0", payload, url)
+    ledger.finish(ticket, {"answers": 1})
+    assert ledger.replay("jev", "jev-1.13.0", payload, url) == {"answers": 1}
+    assert ledger.replay("jev", "jev-1.14.0", payload, url) is None
+    # The key format is unchanged: rows written before this method existed still match.
+    data = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    expected = hashlib.sha256(json.dumps(["jev", "jev-1.13.0", url, data, 1]).encode()).hexdigest()
+    with ledger.connect() as db:
+        assert db.execute("SELECT key FROM requests").fetchone()[0] == expected
+    ledger.policy["providers"]["jev"]["cache_revision"] = 2
+    assert ledger.replay("jev", "jev-1.13.0", payload, url) is None

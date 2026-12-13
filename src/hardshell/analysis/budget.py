@@ -71,6 +71,41 @@ class BudgetLedger:
         except (sqlite3.Error, KeyError, TypeError, AttributeError, ArithmeticError, ValueError):
             raise BudgetDeniedError("invalid_or_unavailable_budget") from None
 
+    @staticmethod
+    def _cache_key(provider, model, endpoint, data, config):
+        return hashlib.sha256(
+            json.dumps([provider, model, endpoint, data, config.get("cache_revision", 1)]).encode()
+        ).hexdigest()
+
+    def replay(self, provider, model, payload, endpoint):
+        """Stored answer to this exact request, for a provider that is currently unavailable.
+
+        Read-only: nothing is reserved or sent, and price and funds are not checked. Returns
+        None when there is nothing to replay; an unfinished or failed attempt raises, as
+        ``admit`` would, so the caller sees the same state as while the provider was up.
+        """
+        try:
+            config = self.policy.get("providers", {}).get(provider, {})
+            if config.get("enabled") is not True or config.get("model") != model:
+                return None
+            data = json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False)
+            key = self._cache_key(provider, model, endpoint, data, config)
+            with self.connect() as db:
+                if db.execute("SELECT 1 FROM blocked WHERE provider=?", (provider,)).fetchone():
+                    return None
+                old = db.execute(
+                    "SELECT status,response FROM requests WHERE provider=? AND key=? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (provider, key),
+                ).fetchone()
+            if old is None:
+                return None
+            if old["status"] == "complete":
+                return json.loads(old["response"])
+        except (sqlite3.Error, TypeError, AttributeError, ValueError):
+            return None
+        raise BudgetDeniedError("previous_attempt_requires_review")
+
     def _admit(self, provider, model, payload, endpoint):
         config = self.policy.get("providers", {}).get(provider, {})
         if config.get("enabled") is not True or config.get("model") != model:
@@ -94,9 +129,7 @@ class BudgetLedger:
                 raise BudgetDeniedError("output_limit_missing")
         else:
             raise BudgetDeniedError("unpriced_provider")
-        key = hashlib.sha256(
-            json.dumps([provider, model, endpoint, data, config.get("cache_revision", 1)]).encode()
-        ).hexdigest()
+        key = self._cache_key(provider, model, endpoint, data, config)
         now = self.clock()
         stamp = datetime.fromtimestamp(now, UTC)
         day, month = stamp.strftime("%Y-%m-%d"), stamp.strftime("%Y-%m")
