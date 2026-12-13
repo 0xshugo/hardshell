@@ -4,6 +4,8 @@ Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/ops-reques
 
 [Timer]
 OnBootSec=5min
+# Schedules a run on a fresh enable or start without a reboot (see hardshell-auto-sync.timer).
+OnActiveSec=2min
 OnUnitActiveSec=2min
 AccuracySec=15s
 
