@@ -8,6 +8,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Reinstalling hardshell-opsd no longer lets a queued request run mid-install** (2026-12-13):
+  `install-hardshell-opsd.sh` wrote new helpers before `daemon-reload` had finished, and a queued
+  `runner-prune` ran them under the old unit and failed with `runner_not_found`. The installer now
+  stops `hardshell-opsd.path`, `.timer` and `hardshell-autoremediate.timer`, waits for a running
+  `hardshell-opsd.service` to finish, rewrites units and helpers, reloads, and only then starts
+  the triggers that were active or enabled.
 - **A larger weekly report is still shared with orca-control** (2026-12-10): the share step skips a
   file over its cap, the weekly report was already 116 MB against 128 MiB, and a skipped weekly
   copy raised no alert. The default cap is now 256 MiB (`HARDSHELL_SHARE_MAX_BYTES`, the bound the

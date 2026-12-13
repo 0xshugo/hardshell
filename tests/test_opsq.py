@@ -12,6 +12,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -1696,14 +1697,115 @@ def test_group_and_spool_modes_match_the_design():
     assert rules["/var/lib/hardshell-opsd"][2] == "0700"
 
 
-def _install(*flags: str) -> subprocess.CompletedProcess:
-    # Always --dry-run: it only prints; it cannot touch this host.
-    return subprocess.run(
-        ["bash", str(INSTALL), "--dry-run", *flags],
-        capture_output=True,
-        text=True,
-        check=False,
+TRIGGERS = ("hardshell-opsd.path", "hardshell-opsd.timer", "hardshell-autoremediate.timer")
+
+
+def _fake_systemctl(
+    bin_dir: Path, installed: tuple = (), active: tuple = (), enabled: tuple = ()
+) -> str:
+    """A read-only stand-in so the installer never sees this host's units. Returns a PATH."""
+    bin_dir.mkdir(exist_ok=True)
+    fake = bin_dir / "systemctl"
+    fake.write_text(
+        "#!/usr/bin/env bash\n"
+        'verb="$1"; unit="${@: -1}"\n'
+        'case "$verb" in\n'
+        f'  cat) [[ " {" ".join(installed)} " == *" $unit "* ]] ;;\n'
+        f'  is-active) [[ " {" ".join(active)} " == *" $unit "* ]] ;;\n'
+        f'  is-enabled) [[ " {" ".join(enabled)} " == *" $unit "* ]] ;;\n'
+        "  *) exit 99 ;;\n"
+        "esac\n"
     )
+    fake.chmod(0o755)
+    return f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+
+
+def _install(*flags: str, **units: tuple) -> subprocess.CompletedProcess:
+    # Always --dry-run: it only prints; it cannot touch this host.
+    with tempfile.TemporaryDirectory(prefix="ho-bin-") as tmp:
+        return subprocess.run(
+            ["bash", str(INSTALL), "--dry-run", *flags],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "PATH": _fake_systemctl(Path(tmp) / "bin", **units)},
+        )
+
+
+def _commands(out: subprocess.CompletedProcess) -> list[str]:
+    assert out.returncode == 0, out.stderr
+    return [
+        line.removeprefix("[dry-run] ")
+        for line in out.stdout.splitlines()
+        if line.startswith("[dry-run] ")
+    ]
+
+
+@pytest.mark.parametrize("flags", [(), ("--enable-queue",)])
+def test_installer_stops_the_triggers_before_rewriting_and_starts_them_after_reload(flags):
+    cmds = _commands(_install(*flags, installed=TRIGGERS, active=TRIGGERS, enabled=TRIGGERS))
+    stops = [cmds.index(f"systemctl stop {unit}") for unit in TRIGGERS]
+    writes = [i for i, c in enumerate(cmds) if c.startswith(("install ", "systemd-"))]
+    wait = next(i for i, c in enumerate(cmds) if c.startswith("wait: until hardshell-opsd.service"))
+    assert max(stops) < wait < min(writes)
+    last_reload = max(i for i, c in enumerate(cmds) if c == "systemctl daemon-reload")
+    assert max(writes) < last_reload
+    if flags:
+        starts = [
+            cmds.index("systemctl enable --now hardshell-opsd.path hardshell-opsd.timer"),
+            cmds.index("systemctl enable --now hardshell-autoremediate.timer"),
+        ]
+    else:
+        starts = [cmds.index("systemctl start " + " ".join(TRIGGERS))]
+        assert not any(c.startswith("systemctl enable") for c in cmds)
+    assert last_reload < min(starts)
+    assert not any("stop hardshell-opsd.service" in c for c in cmds)  # never cut a run
+
+
+def test_installer_restores_only_what_was_active_or_enabled():
+    out = _install(
+        installed=TRIGGERS,
+        active=("hardshell-opsd.path",),
+        enabled=("hardshell-opsd.timer",),
+    )
+    cmds = _commands(out)
+    assert "systemctl stop hardshell-autoremediate.timer" in cmds
+    assert "systemctl start hardshell-opsd.path hardshell-opsd.timer" in cmds
+    assert "triggers were started again" in out.stdout
+    stopped = _commands(_install(installed=TRIGGERS))
+    assert "systemctl stop hardshell-opsd.path" in stopped
+    assert not any(c.startswith("systemctl start") for c in stopped)
+
+
+def test_installer_skips_triggers_that_are_not_installed():
+    cmds = _commands(_install(installed=TRIGGERS[:2]))
+    assert "systemctl stop hardshell-opsd.timer" in cmds
+    assert "systemctl stop hardshell-autoremediate.timer" not in cmds
+    assert not any(c.startswith("systemctl stop") for c in _commands(_install()))
+
+
+@pytest.mark.parametrize(("busy_polls", "code"), [(2, 0), (10_000, 1)])
+def test_installer_waits_for_a_running_runner_and_gives_up_in_the_end(tmp_path, busy_polls, code):
+    function = re.search(r"^wait_for_runner\(\) \{$.*?^\}$", INSTALL.read_text(), re.M | re.S)
+    assert function
+    count = tmp_path / "count"
+    script = (
+        "set -euo pipefail\n"
+        "DRY_RUN=0 UNIT_NAME=hardshell-opsd.service\n"
+        "RUNNER_WAIT_SECONDS=20 RUNNER_POLL_SECONDS=5\n"
+        f"sleep() {{ echo >>{count}; }}\n"
+        "systemctl() {\n"
+        f"  if [[ -e {count} && $(wc -l <{count}) -ge {busy_polls} ]]; then\n"
+        "    echo inactive; return 3\n"
+        "  fi\n"
+        "  echo activating; return 3\n"
+        "}\n"
+        f"{function.group(0)}\nwait_for_runner\n"
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert out.returncode == code, out.stderr
+    assert len(count.read_text().splitlines()) == min(busy_polls, 4)
+    assert ("still activating after 20s" in out.stderr) is bool(code)
 
 
 def test_installer_ships_inert_and_enables_only_with_its_own_flag():
