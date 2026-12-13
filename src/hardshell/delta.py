@@ -149,6 +149,15 @@ def _read(path: Path, keep_details: bool) -> tuple[dict, _Index]:
     return header, index
 
 
+def _used_scanners(header: Mapping[str, object]) -> set[str]:
+    used = header.get("scanners_used")
+    names = {s for s in used if isinstance(s, str)} if isinstance(used, list) else set()
+    status = header.get("scanner_status")
+    if isinstance(status, Mapping):
+        names |= {str(k) for k in status}
+    return names
+
+
 def _ok_scanners(header: Mapping[str, object]) -> set[str]:
     status = header.get("scanner_status")
     if not isinstance(status, Mapping):
@@ -177,9 +186,10 @@ def summarize_delta(
     """Compare two ``scan -f json`` reports by fingerprint.
 
     ``baseline_ok`` is false when there is no previous report, it cannot be read, or a
-    scanner that finished ok now did not finish ok in it (a partial baseline would turn every
-    finding of that scanner into a "new" one). Counts are then zero and nothing is listed, so
-    a missing baseline never alerts as new findings (HardshellDeltaBaselineMissing does).
+    scanner that finished ok now ran in it but did not finish ok (a partial baseline would
+    turn every finding of that scanner into a "new" one). Counts are then zero and nothing is
+    listed, so a missing baseline never alerts as new findings (HardshellDeltaBaselineMissing
+    does). A scanner that did not run at all in the previous report is new coverage.
     A current report that cannot be read raises ``ValueError`` / ``OSError``.
     """
     header, current = _read(current_path, keep_details=True)
@@ -212,7 +222,12 @@ def summarize_delta(
         out["baseline_reason"] = "previous_report_unreadable"
         return out
     out["prev_timestamp"] = prev_header.get("timestamp")
-    missing = sorted(_ok_scanners(header) - _ok_scanners(prev_header))
+    # A scanner that ran in the previous report but did not finish ok there: its findings
+    # would all look new. A scanner that did not run at all then (newly added) is new coverage,
+    # and its findings are new findings.
+    missing = sorted(
+        (_ok_scanners(header) & _used_scanners(prev_header)) - _ok_scanners(prev_header)
+    )
     if missing:
         out["baseline_reason"] = "previous_report_partial:" + ",".join(missing)
         return out

@@ -265,6 +265,26 @@ def test_missing_baseline_reports_nothing_new(tmp_path: Path, prev_kind: str) ->
     assert out["new_findings"] == []
 
 
+def test_a_newly_added_scanner_keeps_the_baseline(tmp_path: Path) -> None:
+    # The previous report did not run trivy at all (e.g. the scanner was added today): its
+    # findings are new coverage, not a broken baseline.
+    prev = tmp_path / "prev.json"
+    prev.write_text(
+        json.dumps(
+            {
+                "timestamp": "x",
+                "scanners_used": ["system"],
+                "scanner_status": {"system": "ok"},
+                "findings": [],
+            }
+        )
+    )
+    cur = report(tmp_path / "cur.json", [pkg("CVE-1", "opt/app/node_modules/a/p.json")])
+    out = summarize_delta(cur, prev)
+    assert out["baseline_ok"] is True
+    assert out["counts"]["new"]["critical"] == 1
+
+
 def test_listing_is_capped_but_counts_are_complete(tmp_path: Path) -> None:
     prev = report(tmp_path / "prev.json", [])
     cur = report(
