@@ -43,7 +43,7 @@ from hardshell.opsq.runner import (
     unsafe_script_chain,
     untrusted_component,
 )
-from hardshell.opsq.verbs import self_check
+from hardshell.opsq.verbs import HELPERS, self_check
 
 RECEIPT_SCHEMA = "hardshell.opsd-hardening-receipt/v1"
 DEFAULT_UNIT = "hardshell-opsd.service"
@@ -251,7 +251,7 @@ def check_executables(
     *,
     script_ceiling: Path = Path("/"),
 ) -> Check:
-    """The three programs a verb can reach are root-controlled; so is the script's path.
+    """The programs a verb can reach are root-controlled; so is the script's path.
 
     ``apply-monitoring.sh`` lives in the shugo-owned tree and runs as root, so every
     parent directory up to ``/`` must be owned by root or the script owner and not
@@ -263,6 +263,9 @@ def check_executables(
         config.systemctl_path: set(trusted_uids),
         config.monitoring_script: script_uids,
     }
+    # Helper verbs (runner-prune, restart-container): root-owned only, like the wrapper.
+    for helper in sorted(HELPERS.values()):
+        wanted[f"{config.helper_dir.rstrip('/')}/{helper}"] = set(trusted_uids)
     problems = []
     observed: dict[str, Any] = {}
     for path, owners in wanted.items():
@@ -285,7 +288,8 @@ def check_executables(
         "executables",
         not problems,
         "; ".join(problems)
-        or "wrapper, systemctl, apply-monitoring.sh and its parent directories are root-controlled",
+        or "wrapper, systemctl, helpers, apply-monitoring.sh and its parent directories are"
+        " root-controlled",
         observed,
     )
 

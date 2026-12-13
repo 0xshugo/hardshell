@@ -21,3 +21,5 @@ d /var/spool/hardshell-ops/quarantine         0700 root root 90d
 d /var/lib/hardshell-opsd                     0700 root root -
 # Audit log directory; the file itself gets chattr +a from the install script.
 d /var/log/hardshell-opsd                     0750 root root -
+# runner-prune backups (tarballs of what it removed): root only, kept 7 days.
+d /var/backups/hardshell                      0700 root root 7d

@@ -26,12 +26,16 @@
 #   3. example config -> /etc/hardshell-opsd/opsd.json ONLY if absent
 #   4. audit log with the append-only inode flag (chattr +a)
 #   5. unit files (.service + .path + .timer) + systemctl daemon-reload
+#   5b. root-owned helpers for the helper verbs (runner-prune, restart-container) in
+#      /usr/local/libexec/hardshell/opsd-*, and the orca-control trigger units
+#      hardshell-autoremediate.service/.timer (installed, NOT enabled)
 #   6. adds orca-control (and only orca-control) to hardshell-ops-req. Running
 #      processes keep their old groups: restart the Orca bot service afterwards.
 #   6b. with --requester-unit UNIT only: drop-in /etc/systemd/system/UNIT.d/50-hardshell-ops-queue.conf
 #      (ReadWritePaths=/var/spool/hardshell-ops/requests) + daemon-reload. Never restarts UNIT.
 #   With --enable-queue only: systemctl enable --now hardshell-opsd.path .timer, after
-#   the inert receipt passes (it refuses to enable an install that does not verify).
+#   the inert receipt passes (it refuses to enable an install that does not verify), and
+#   enable --now hardshell-autoremediate.timer (the owner-approved SOC-A triggers).
 #   Preflight and --verify also refuse a venv (or any parent) that is not root-owned or
 #   is group/other-writable: the runner executes from it as root.
 #
@@ -57,6 +61,13 @@ SRC_TIMER="$SCRIPT_DIR/systemd/hardshell-opsd.timer"
 SRC_SYSUSERS="$SCRIPT_DIR/systemd/hardshell-opsd.sysusers"
 SRC_TMPFILES="$SCRIPT_DIR/systemd/hardshell-opsd.tmpfiles"
 SRC_CONFIG="$SCRIPT_DIR/systemd/hardshell-opsd.example.json"
+SRC_HELPERS=("$SCRIPT_DIR/opsd/opsd-runner-prune.sh" "$SCRIPT_DIR/opsd/opsd-restart-container.sh")
+SRC_TRIGGER_UNIT="$SCRIPT_DIR/systemd/hardshell-autoremediate.service"
+SRC_TRIGGER_TIMER="$SCRIPT_DIR/systemd/hardshell-autoremediate.timer"
+HELPER_DIR=/usr/local/libexec/hardshell
+TRIGGER_TIMER_NAME=hardshell-autoremediate.timer
+TRIGGER_UNIT=/etc/systemd/system/hardshell-autoremediate.service
+TRIGGER_TIMER=/etc/systemd/system/$TRIGGER_TIMER_NAME
 
 UNIT_NAME=hardshell-opsd.service
 PATH_NAME=hardshell-opsd.path
@@ -237,7 +248,8 @@ fi
 
 # ------------------------------------------------------------------ install
 step "0. preflight: source files present; $VENV provided by the executor install, root-owned and not group/other-writable"
-for f in "$SRC_UNIT" "$SRC_PATH" "$SRC_TIMER" "$SRC_SYSUSERS" "$SRC_TMPFILES" "$SRC_CONFIG" "$SRC_DROPIN"; do
+for f in "$SRC_UNIT" "$SRC_PATH" "$SRC_TIMER" "$SRC_SYSUSERS" "$SRC_TMPFILES" "$SRC_CONFIG" "$SRC_DROPIN" \
+  "${SRC_HELPERS[@]}" "$SRC_TRIGGER_UNIT" "$SRC_TRIGGER_TIMER"; do
   [[ -f "$f" ]] || { echo "missing source file: $f" >&2; exit 1; }
 done
 if [[ "$DRY_RUN" -eq 0 ]]; then
@@ -300,6 +312,17 @@ run install -m 0644 -o root -g root "$SRC_PATH" "$PATH_UNIT"
 run install -m 0644 -o root -g root "$SRC_TIMER" "$TIMER_UNIT"
 run systemctl daemon-reload
 
+# 5b. Helpers (root-owned, the runner refuses anything else) and the trigger units.
+step "5b. helpers $HELPER_DIR/opsd-{runner-prune,restart-container} + $TRIGGER_UNIT + $TRIGGER_TIMER (not enabled)"
+run install -d -m 0755 -o root -g root "$HELPER_DIR"
+for helper in "${SRC_HELPERS[@]}"; do
+  name="$(basename "$helper" .sh)"
+  run install -m 0755 -o root -g root "$helper" "$HELPER_DIR/$name"
+done
+run install -m 0644 -o root -g root "$SRC_TRIGGER_UNIT" "$TRIGGER_UNIT"
+run install -m 0644 -o root -g root "$SRC_TRIGGER_TIMER" "$TRIGGER_TIMER"
+run systemctl daemon-reload
+
 # 6. The requester. Only orca-control; never a login user.
 step "6. requester: add $REQUESTER_USER to $REQUESTER_GROUP (restart its service to pick it up)"
 run usermod -aG "$REQUESTER_GROUP" "$REQUESTER_USER"
@@ -322,11 +345,15 @@ if [[ "$ENABLE_QUEUE" -eq 1 ]]; then
   if [[ "$DRY_RUN" -eq 0 ]] && systemctl is-enabled --quiet "$PATH_NAME" \
     && systemctl is-enabled --quiet "$TIMER_NAME"; then
     step "7. queue: $PATH_NAME and $TIMER_NAME already enabled"
+    step "7. triggers: enable and start $TRIGGER_TIMER_NAME"
+    run systemctl enable --now "$TRIGGER_TIMER_NAME"
   else
     step "7. queue: inert receipt must pass before enabling"
     run_receipt --disabled
     step "7. queue: enable and start $PATH_NAME and $TIMER_NAME"
     run systemctl enable --now "$PATH_NAME" "$TIMER_NAME"
+    step "7. triggers: enable and start $TRIGGER_TIMER_NAME"
+    run systemctl enable --now "$TRIGGER_TIMER_NAME"
   fi
 else
   step "7. queue: NOT enabled (pass --enable-queue; nothing will run requests yet)"
@@ -349,11 +376,13 @@ Stop Switch (either file halts the runner before the next request; docs/ops/ops-
   sudo touch $ETC_DIR/STOP
 
 Rollback:
+  sudo systemctl disable --now $TRIGGER_TIMER_NAME   # stops new automatic requests only
   sudo systemctl disable --now $PATH_NAME $TIMER_NAME
   sudo systemctl stop $UNIT_NAME
   sudo systemctl reset-failed 'hardshell-opsd.*'
   sudo gpasswd -d $REQUESTER_USER $REQUESTER_GROUP
-  sudo rm -f $UNIT $PATH_UNIT $TIMER_UNIT && sudo systemctl daemon-reload
+  sudo rm -f $UNIT $PATH_UNIT $TIMER_UNIT $TRIGGER_UNIT $TRIGGER_TIMER && sudo systemctl daemon-reload
+  sudo rm -f $HELPER_DIR/opsd-runner-prune $HELPER_DIR/opsd-restart-container
   sudo rm -f $SYSUSERS $TMPFILES
 $REQUESTER_ROLLBACK
   # keep /var/spool/hardshell-ops (done/rejected/quarantine/results) and $OPSD_LOG as evidence

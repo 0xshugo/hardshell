@@ -64,3 +64,9 @@ Stop Switch が ON のときは `auto` もすべて承認待ちに格下げす�
 
 慢性アラート（例: CPU の張り付き）の報告は、**原因 / 証拠 / 修正案 / リスク / ティア / 次アクション**の
 6 項目で書く（レポート §1 の形式）。
+
+## 自動で出る完了報告
+
+`hardshell-autoremediate.timer`（`hardshell ops auto-remediate`）は、ops queue の `restart-container` と
+`runner-prune` の結果から `CompletionReport` を自動で作る。失敗時は「❌ 自動修復が完了しなかった」通知になる。
+出力先と転記の分担は [`ops-request-queue.md`](ops-request-queue.md) の 4.7 を参照。

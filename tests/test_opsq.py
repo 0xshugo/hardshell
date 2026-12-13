@@ -62,6 +62,8 @@ EXPECTED_VERBS = {
     "timer-restart",
     "service-start",
     "service-restart",
+    "runner-prune",
+    "restart-container",
 }
 
 
@@ -129,7 +131,13 @@ def env():
     for name, mode in (("state", 0o700), ("log", 0o750), ("etc", 0o755), ("bin", 0o755)):
         (root / name).mkdir()
         (root / name).chmod(mode)
-    for name in ("hardshell-ops", "systemctl", "apply-monitoring.sh"):
+    for name in (
+        "hardshell-ops",
+        "systemctl",
+        "apply-monitoring.sh",
+        "opsd-runner-prune",
+        "opsd-restart-container",
+    ):
         exe = root / "bin" / name
         exe.write_text("#!/bin/true\n")
         exe.chmod(0o755)
@@ -149,6 +157,7 @@ def make_config(root: Path, **overrides) -> OpsdConfig:
         "wrapper_path": str(root / "bin" / "hardshell-ops"),
         "systemctl_path": str(root / "bin" / "systemctl"),
         "monitoring_script": str(root / "bin" / "apply-monitoring.sh"),
+        "helper_dir": str(root / "bin"),
         "pushgateway_url": "http://127.0.0.1:9091",
     }
     values.update(overrides)
@@ -168,6 +177,8 @@ class Setup:
             "trusted_uids": frozenset({UID}),
             # /tmp (the test tree's parent) is world-writable; the real default is "/".
             "script_ceiling": root,
+            # The real probe reads this host's load; tests choose the answer.
+            "resource_probe": lambda: None,
         }
 
     def daemon(self, **overrides) -> OpsDaemon:
@@ -243,8 +254,11 @@ def test_verb_table_is_exactly_the_preapproved_tier1_set():
     )
 
 
-def test_every_expressible_command_is_one_of_three_fixed_programs():
-    paths = verbs.CommandPaths(wrapper="/W", systemctl="/S", monitoring_script="/M")
+def test_every_expressible_command_is_one_of_the_fixed_programs():
+    paths = verbs.CommandPaths(
+        wrapper="/W", systemctl="/S", monitoring_script="/M", helper_dir="/H"
+    )
+    programs = {"/W", "/S", "/M", "/H/opsd-runner-prune", "/H/opsd-restart-container"}
     seen = 0
     for spec in verbs.VERBS.values():
         for combo in itertools.product(*(a.choices for a in spec.args)):
@@ -252,12 +266,12 @@ def test_every_expressible_command_is_one_of_three_fixed_programs():
                 verbs.Request(spec.name, tuple(combo), "orca-control", "r", "ref"), paths
             )
             seen += 1
-            assert argv[0] in {"/W", "/S", "/M"}
+            assert argv[0] in programs
             assert all(isinstance(w, str) for w in argv)
             for word in argv[1:]:
                 assert word not in verbs.FORBIDDEN_TOKENS
                 assert not set(word) & set(" ;|&$`<>\\\"'*?\n/")
-    assert seen == 1 + 1 + 4 + 1 + 2 + 2 + 2 + 2
+    assert seen == 1 + 1 + 4 + 1 + 2 + 2 + 2 + 2 + 1 + 1
 
 
 @pytest.mark.parametrize(
@@ -750,6 +764,135 @@ def test_unreadable_rate_state_fails_closed(ops):
     assert ops.exec.calls == []
     result = ops.result(request_id)
     assert result["outcome"] == "rate_limited" and result["reason"] == "rate_state_unavailable"
+
+
+# ------------------------------------- helper verbs: cooldown and resource guard
+POSTIZ = verbs.RESTART_CONTAINERS[0]
+
+
+def test_helper_verbs_run_the_root_owned_helper_with_enum_args(ops):
+    first = ops.request("restart-container", (POSTIZ,), reason="AppRestartLoop firing")
+    second = ops.request("runner-prune", ())
+    ops.daemon().run_once()
+    assert sorted(ops.exec.calls) == [
+        ([str(ops.root / "bin" / "opsd-restart-container"), POSTIZ], 420.0),
+        ([str(ops.root / "bin" / "opsd-runner-prune")], 900.0),
+    ]
+    assert ops.result(first)["outcome"] == ops.result(second)["outcome"] == "ok"
+
+
+@pytest.mark.parametrize("container", ["task-api", "postiz", POSTIZ + ";x", "../" + POSTIZ])
+def test_restart_container_only_takes_the_allowlist(container):
+    with pytest.raises(verbs.RequestInvalid) as exc:
+        verbs.validate_request(good_body(verb="restart-container", args=[container]))
+    assert exc.value.code == "arg_not_allowed"
+    assert verbs.RESTART_CONTAINERS == ("postiz-nklfpjy8ssp6du6itxinr4jd",)
+
+
+def test_helper_must_be_root_owned_regular_file_not_a_symlink(ops):
+    helper = ops.root / "bin" / "opsd-runner-prune"
+    real = ops.root / "bin" / "real-prune"
+    helper.rename(real)
+    helper.symlink_to(real)
+    request_id = ops.request("runner-prune", ())
+    ops.daemon().run_once()
+    assert ops.exec.calls == []
+    assert ops.result(request_id)["reason"] == "executable_untrusted"
+
+
+def test_cooldown_allows_one_run_per_cluster_per_day(ops):
+    ops.config = make_config(ops.root, max_request_age_seconds=86_400)
+    ids = []
+    for _ in range(2):
+        ids.append(ops.request("restart-container", (POSTIZ,)))
+        ops.daemon().run_once()
+    other = ops.request("runner-prune", ())  # another cluster is not blocked
+    ops.daemon().run_once()
+    assert [ops.result(i)["reason"] for i in ids] == ["ok", "cooldown"]
+    assert ops.result(other)["outcome"] == "ok"
+    assert ops.where(ids[1]) == "rejected"
+    # A day later (moving the stamp back; request ages are measured on real file ctimes).
+    stamps = json.loads(ops.config.cooldown_path.read_text())
+    key = f"restart-container:{POSTIZ}"
+    stamps[key] -= 86_400 + 60
+    ops.config.cooldown_path.write_text(json.dumps(stamps))
+    again = ops.request("restart-container", (POSTIZ,))
+    ops.daemon().run_once()
+    assert ops.result(again)["outcome"] == "ok"
+    assert len(ops.exec.calls) == 3
+
+
+def test_a_failed_run_still_starts_the_cooldown(ops):
+    ops.exec.exit_code = 1
+    first = ops.request("restart-container", (POSTIZ,))
+    ops.daemon().run_once()
+    second = ops.request("restart-container", (POSTIZ,))
+    ops.daemon().run_once()
+    assert ops.result(first)["reason"] == "exit_1"
+    assert ops.result(second)["reason"] == "cooldown"
+
+
+def test_cooldown_is_not_consumed_by_a_rate_limited_request(ops):
+    ops.config = make_config(ops.root, rate_limit_per_hour=1, max_request_age_seconds=86_400)
+    ops.request()
+    ops.daemon().run_once()
+    limited = ops.request("restart-container", (POSTIZ,))
+    ops.daemon().run_once()
+    assert ops.result(limited)["outcome"] == "rate_limited"
+    ops.clock.offset = timedelta(minutes=61)
+    retry = ops.request("restart-container", (POSTIZ,))
+    ops.daemon().run_once()
+    assert ops.result(retry)["outcome"] == "ok"
+
+
+def test_unreadable_cooldown_state_fails_closed(ops):
+    ops.config.cooldown_path.write_text("[not a dict]")
+    request_id = ops.request("runner-prune", ())
+    ops.daemon().run_once()
+    assert ops.exec.calls == []
+    assert ops.result(request_id)["reason"] == "cooldown_state_unavailable"
+
+
+def test_loaded_host_defers_helper_verbs_without_consuming_anything(ops):
+    deferred = ops.request("restart-container", (POSTIZ,))
+    plain = ops.request()  # timer-restart has no resource guard
+    ops.daemon(resource_probe=lambda: "load 13.00 > 8x1.5").run_once()
+    assert ops.result(deferred)["outcome"] == "rejected"
+    assert ops.result(deferred)["reason"] == "deferred_resource_guard"
+    assert ops.result(plain)["outcome"] == "ok"
+    log = [json.loads(line) for line in ops.config.log_path.read_text().splitlines()]
+    assert any(r.get("resource_guard") == "load 13.00 > 8x1.5" for r in log)
+    retry = ops.request("restart-container", (POSTIZ,))
+    ops.daemon().run_once()
+    assert ops.result(retry)["outcome"] == "ok"
+
+
+def test_stop_switch_blocks_helper_verbs_too(ops):
+    ops.config.stop_files[0].write_text("")
+    request_id = ops.request("restart-container", (POSTIZ,))
+    ops.daemon().run_once()
+    assert ops.exec.calls == []
+    assert ops.where(request_id) == "requests"  # not even claimed while the switch is on
+
+
+@pytest.mark.parametrize(
+    ("loadavg", "meminfo", "expected"),
+    [
+        ("1.00 1 1 1/1 1", "MemAvailable:   8000000 kB\n", None),
+        ("99.0 1 1 1/1 1", "MemAvailable:   8000000 kB\n", "load"),
+        ("1.00 1 1 1/1 1", "MemAvailable:   1000 kB\n", "mem"),
+        ("garbage", "MemAvailable:   8000000 kB\n", "resource_state_unavailable"),
+        ("1.00 1 1 1/1 1", "MemTotal: 1 kB\n", "resource_state_unavailable"),
+    ],
+)
+def test_host_resource_guard(tmp_path, loadavg, meminfo, expected):
+    (tmp_path / "loadavg").write_text(loadavg)
+    (tmp_path / "meminfo").write_text(meminfo)
+    verdict = runner.host_resource_guard(1.5, 2048, proc_dir=tmp_path)
+    if expected is None:
+        assert verdict is None
+    else:
+        assert verdict is not None and verdict.startswith(expected)
 
 
 # ---------------------------------------------------- audit log and metrics

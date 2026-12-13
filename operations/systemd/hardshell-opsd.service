@@ -46,6 +46,10 @@ ReadWritePaths=-/usr/local/libexec/hardshell -/etc/systemd/system
 # (docs/ops/ops-request-queue.md 7).
 ProtectHome=read-only
 ReadWritePaths=-/home/shugo/hardshell -/home/shugo/services
+# runner-prune (owner-approved 2026-12-13): the runner tree, where only stale externals.*,
+# _work/_update and _work/__externals__/node16|20 are ever removed (as runner-user), and
+# the root-only backup directory for what it removed.
+ReadWritePaths=-/home/runner-user/actions-runner -/var/backups/hardshell
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
@@ -82,6 +86,8 @@ SystemCallFilter=~@resources @mount @debug @cpu-emulation @obsolete @raw-io @reb
 SystemCallErrorNumber=EPERM
 
 # --- network: AF_UNIX (systemd, docker.sock) and 127.0.0.1 (Pushgateway) only ---
+# docker.sock is used by the wrapper's apply-compose and by the restart-container helper
+# (`docker restart` of one allow-listed container, never recreate).
 # If a verb ever needs outbound network (e.g. the wrapper's `git fetch`), widening this
 # is an owner (Tier 2) decision; --verify will then report the new exposure score.
 RestrictAddressFamilies=AF_UNIX AF_INET

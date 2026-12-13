@@ -13,7 +13,9 @@ the HCAP broker's inbox discipline:
 4. intent is written to a hash-chained, append-only audit log *before* anything is
    executed; if the log cannot be written nothing is executed;
 5. a persistent sliding-window rate limit and the Stop Switch files bound the damage
-   of a compromised requester; one request runs at a time;
+   of a compromised requester; one request runs at a time. Verbs with a cooldown run at
+   most once per cooldown per verb + arguments, and verbs marked ``resource_guard`` are
+   deferred (rejected, nothing consumed) while the host is loaded;
 6. the outcome goes to ``results/<id>.json`` (group-readable by the requesters) and
    to the log. A request is never re-run: an interrupted one is quarantined.
 
@@ -55,6 +57,7 @@ from hardshell.executor.daemon import (
 )
 from hardshell.executor.verify import ExecutorDenied
 from hardshell.opsq.verbs import (
+    DEFAULT_HELPER_DIR,
     DEFAULT_MONITORING_SCRIPT,
     DEFAULT_SYSTEMCTL,
     DEFAULT_WRAPPER,
@@ -64,6 +67,7 @@ from hardshell.opsq.verbs import (
     Request,
     RequestInvalid,
     build_argv,
+    cooldown_key,
     parse_request,
     request_id_from_name,
 )
@@ -167,7 +171,12 @@ class OpsdConfig(BaseModel):
     wrapper_path: str = DEFAULT_WRAPPER
     systemctl_path: str = DEFAULT_SYSTEMCTL
     monitoring_script: str = DEFAULT_MONITORING_SCRIPT
+    helper_dir: str = DEFAULT_HELPER_DIR
     pushgateway_url: str | None = None
+    # Resource guard for verbs marked resource_guard (same limits as the bots'
+    # resource-guard.sh): defer when load1 > cpus x factor or MemAvailable < min.
+    resource_guard_load_factor: float = Field(default=1.5, ge=0.5, le=8.0)
+    resource_guard_min_mem_mb: int = Field(default=2048, ge=256, le=65_536)
 
     @field_validator("stop_files")
     @classmethod
@@ -196,7 +205,7 @@ class OpsdConfig(BaseModel):
             raise ValueError("owner uids must be positive (root is never accepted)")
         return value
 
-    @field_validator("wrapper_path", "systemctl_path", "monitoring_script")
+    @field_validator("wrapper_path", "systemctl_path", "monitoring_script", "helper_dir")
     @classmethod
     def absolute_path(cls, value: str) -> str:
         if not value.startswith("/") or any(ch in value for ch in " \t\n\0"):
@@ -222,6 +231,7 @@ class OpsdConfig(BaseModel):
             wrapper=self.wrapper_path,
             systemctl=self.systemctl_path,
             monitoring_script=self.monitoring_script,
+            helper_dir=self.helper_dir,
         )
 
     @property
@@ -239,6 +249,10 @@ class OpsdConfig(BaseModel):
     @property
     def lock_path(self) -> Path:
         return self.state_dir / LOCK_NAME
+
+    @property
+    def cooldown_path(self) -> Path:
+        return self.state_dir / "cooldowns.json"
 
 
 def load_opsd_config(
@@ -613,6 +627,80 @@ class SeenIds:
         return False
 
 
+class Cooldowns:
+    """Last start per cluster (verb + args) in ``state_dir/cooldowns.json``.
+
+    "Once per 24 h per cluster" (SOC design §3-1). A start is recorded when the request is
+    admitted, whatever its outcome, so a failing verb is not retried in a loop. Fails
+    closed like the rate limiter.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def _load(self) -> dict[str, float] | None:
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or not all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for v in data.values()
+        ):
+            return None
+        return {str(k): float(v) for k, v in data.items()}
+
+    def check(self, key: str, seconds: int, now: float) -> str | None:
+        """``None`` if the cluster may run now, else the refusal reason."""
+        data = self._load()
+        if data is None:
+            return "cooldown_state_unavailable"
+        last = data.get(key)
+        # A stamp in the future (clock moved back) still blocks: skew cannot reset it.
+        if last is not None and now - seconds < last:
+            return "cooldown"
+        return None
+
+    def record(self, key: str, seconds: int, now: float) -> str | None:
+        data = self._load()
+        if data is None:
+            return "cooldown_state_unavailable"
+        # Entries older than a week are dropped (the longest cooldown self_check allows).
+        live = {k: t for k, t in data.items() if now - 7 * 86_400.0 < t}
+        live[key] = now
+        try:
+            _write_json_atomic(self.path, live)
+        except OSError:
+            return "cooldown_state_unavailable"
+        return None
+
+
+def host_resource_guard(
+    load_factor: float, min_mem_mb: int, proc_dir: Path = Path("/proc")
+) -> str | None:
+    """``None`` when the host may take more work, else why not (resource-guard.sh rules).
+
+    Unreadable /proc counts as loaded: a verb that can wait is deferred rather than run blind.
+    """
+    try:
+        load1 = float((proc_dir / "loadavg").read_text().split()[0])
+        meminfo = (proc_dir / "meminfo").read_text()
+    except (OSError, ValueError, IndexError):
+        return "resource_state_unavailable"
+    match = re.search(r"^MemAvailable:\s+(\d+) kB", meminfo, re.M)
+    if match is None:
+        return "resource_state_unavailable"
+    cpus = os.cpu_count() or 1
+    if load1 > cpus * load_factor:
+        return f"load {load1:.2f} > {cpus}x{load_factor:g}"
+    avail_mb = int(match.group(1)) // 1024
+    if avail_mb < min_mem_mb:
+        return f"mem {avail_mb}M < {min_mem_mb}M"
+    return None
+
+
 def _counter_key(verb: str, outcome: str) -> str:
     return f"{verb}|{outcome}"
 
@@ -730,6 +818,7 @@ class OpsDaemon:
         push: Callable[[str, str], bool] = push_opsd_metrics,
         monotonic: Callable[[], float] = time.monotonic,
         script_ceiling: Path = Path("/"),
+        resource_probe: Callable[[], str | None] | None = None,
     ) -> None:
         check_spool_layout(config)
         self.config = config
@@ -756,6 +845,12 @@ class OpsDaemon:
         self.push = push
         self.limiter = RateLimiter(config.rate_path, config.rate_limit_per_hour)
         self.seen = SeenIds(config.seen_path)
+        self.cooldowns = Cooldowns(config.cooldown_path)
+        self.resource_probe = resource_probe or (
+            lambda: host_resource_guard(
+                config.resource_guard_load_factor, config.resource_guard_min_mem_mb
+            )
+        )
 
     # -- helpers
     def _record(self, event: str, **fields: Any) -> None:
@@ -919,6 +1014,9 @@ class OpsDaemon:
                     untrusted=untrusted,
                 )
                 return FAILED, "script_path_untrusted", None, untrusted
+        elif spec.kind == "helper":
+            # Root-owned only (never the tree owner) and no symlink anywhere in the path.
+            trusted = self._trusted_executable(argv[0], self.trusted_uids, strict=True)
         else:
             trusted = self._trusted_executable(argv[0], self.trusted_uids, strict=False)
         if not trusted:
@@ -983,7 +1081,12 @@ class OpsDaemon:
     def _admit(
         self, request: Request, request_id: str | None, meta: dict[str, Any], stored: str
     ) -> Verdict:
-        """Policy checks after the file parsed. Order: age, duplicate, stop, rate."""
+        """Policy checks after the file parsed.
+
+        Order: age, duplicate, stop, resource guard, cooldown, rate. A deferral or a
+        cooldown consumes nothing; the cooldown is recorded only once the rate limit
+        admitted the request.
+        """
         if meta.get("age_seconds", 0.0) > self.config.max_request_age_seconds:
             return Verdict(REJECTED, "expired", meta=meta)
         if request_id is not None and (
@@ -995,9 +1098,25 @@ class OpsDaemon:
             return Verdict(REJECTED, "seen_state_unavailable", meta=meta)
         if self.kill_switch.engaged() is not None:
             return Verdict(REJECTED, "stop_switch", meta=meta)
-        refusal = self.limiter.acquire(self.clock().timestamp())
+        spec = VERBS[request.verb]
+        if spec.resource_guard:
+            busy = self.resource_probe()
+            if busy is not None:
+                meta = {**meta, "resource_guard": busy}
+                return Verdict(REJECTED, "deferred_resource_guard", meta=meta)
+        now = self.clock().timestamp()
+        key = cooldown_key(request)
+        if spec.cooldown_seconds:
+            refusal = self.cooldowns.check(key, spec.cooldown_seconds, now)
+            if refusal is not None:
+                return Verdict(REJECTED, refusal, meta=meta)
+        refusal = self.limiter.acquire(now)
         if refusal is not None:
             return Verdict(RATE_LIMITED, refusal, meta=meta)
+        if spec.cooldown_seconds:
+            refusal = self.cooldowns.record(key, spec.cooldown_seconds, now)
+            if refusal is not None:
+                return Verdict(REJECTED, refusal, meta=meta)
         return Verdict("run", "ok", meta=meta)
 
     def _run_request(
@@ -1105,7 +1224,7 @@ class OpsDaemon:
             **{
                 k: v
                 for k, v in verdict.meta.items()
-                if k in ("owner_uid", "sha256", "size", "untrusted")
+                if k in ("owner_uid", "sha256", "size", "untrusted", "resource_guard")
             },
         )
 

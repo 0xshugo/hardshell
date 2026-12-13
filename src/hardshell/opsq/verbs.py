@@ -8,6 +8,12 @@ argument and no way to add a verb from a request file or from the root config.
 Never expressible here (Tier 2, owner-only): firewall/ufw/iptables/nft, sshd,
 users and groups, sudoers, package install or removal, and any path outside the
 HardShell tree. ``self_check`` asserts that, and the tests run it on every build.
+
+Two verbs run a root-owned helper (``kind="helper"``) instead of the wrapper. The owner
+approved them on 2026-12-13 (SOC design §3-1, SOC-A: run automatically, then report):
+``runner-prune`` (stale GitHub Actions runner directories, as the runner user, only when
+the runner is idle) and ``restart-container`` (one allow-listed container, only
+``docker restart``). Both carry a 24 h cooldown per target and defer under host load.
 """
 
 from __future__ import annotations
@@ -27,6 +33,18 @@ COMPOSE_SERVICES = ("secfeed-autonomous-shadow", "freshrss", "umwelt-mvp", "aoi-
 # the executor are deliberately absent: a request can never restart its own gatekeeper.
 TIMER_UNITS = ("hardshell-watch.timer", "hardshell-host-health.timer")
 SERVICE_UNITS = ("hardshell-watch.service", "hardshell-host-health.service")
+# Containers `restart-container` may restart (SOC design §1-1 P3, owner-approved 2026-12-13).
+# Only `docker restart` of one of these; never recreate, pull or exec a command that changes
+# anything. Adding one is a code change and an owner decision.
+RESTART_CONTAINERS = ("postiz-nklfpjy8ssp6du6itxinr4jd",)
+# Root-owned helper programs, installed by operations/install-hardshell-opsd.sh.
+HELPERS = {
+    "runner-prune": "opsd-runner-prune",
+    "restart-container": "opsd-restart-container",
+}
+DEFAULT_HELPER_DIR = "/usr/local/libexec/hardshell"
+# "Once per 24 h per cluster" (SOC design §3-1 guard): a verb + its arguments is one cluster.
+DAY_SECONDS = 86_400
 
 DEFAULT_WRAPPER = "/usr/local/sbin/hardshell-ops"
 DEFAULT_SYSTEMCTL = "/usr/bin/systemctl"
@@ -70,7 +88,7 @@ class ArgSpec:
 class VerbSpec:
     name: str
     summary: str
-    kind: Literal["wrapper", "systemctl", "script"]
+    kind: Literal["wrapper", "systemctl", "script", "helper"]
     # Fixed argv words placed before the validated arguments.
     fixed: tuple[str, ...]
     args: tuple[ArgSpec, ...] = ()
@@ -78,6 +96,10 @@ class VerbSpec:
     # Characters of redacted output the requester may read back in the result file.
     # Verbs that print tree or deployment detail keep less; the audit log keeps more.
     tail_chars: int = 2000
+    # Seconds before the same verb + args may run again (0 = only the hourly rate limit).
+    cooldown_seconds: int = 0
+    # Defer (reject with ``deferred_resource_guard``) while the host is loaded.
+    resource_guard: bool = False
 
 
 VERBS: dict[str, VerbSpec] = {
@@ -146,17 +168,37 @@ VERBS: dict[str, VerbSpec] = {
             (ArgSpec("service", SERVICE_UNITS),),
             timeout_seconds=600,
         ),
+        VerbSpec(
+            "runner-prune",
+            "remove stale GitHub Actions runner directories (idle runner only, backup kept 7 days)",
+            "helper",
+            (),
+            timeout_seconds=900,
+            cooldown_seconds=DAY_SECONDS,
+            resource_guard=True,
+        ),
+        VerbSpec(
+            "restart-container",
+            "docker restart one allow-listed container, then verify health and pm2 for 120 s",
+            "helper",
+            (),
+            (ArgSpec("container", RESTART_CONTAINERS),),
+            timeout_seconds=420,
+            cooldown_seconds=DAY_SECONDS,
+            resource_guard=True,
+        ),
     )
 }
 
 
 @dataclass(frozen=True)
 class CommandPaths:
-    """Absolute paths of the only three executables a verb can reach."""
+    """Absolute paths of the only executables a verb can reach (helpers: one dir, fixed names)."""
 
     wrapper: str = DEFAULT_WRAPPER
     systemctl: str = DEFAULT_SYSTEMCTL
     monitoring_script: str = DEFAULT_MONITORING_SCRIPT
+    helper_dir: str = DEFAULT_HELPER_DIR
 
 
 @dataclass(frozen=True)
@@ -181,12 +223,20 @@ def build_argv(request: Request, paths: CommandPaths | None = None) -> list[str]
     """The fixed argv for an already validated request. Never a shell string."""
     paths = paths or CommandPaths()
     spec = VERBS[request.verb]
-    exe = {
-        "wrapper": paths.wrapper,
-        "systemctl": paths.systemctl,
-        "script": paths.monitoring_script,
-    }[spec.kind]
+    if spec.kind == "helper":
+        exe = f"{paths.helper_dir.rstrip('/')}/{HELPERS[spec.name]}"
+    else:
+        exe = {
+            "wrapper": paths.wrapper,
+            "systemctl": paths.systemctl,
+            "script": paths.monitoring_script,
+        }[spec.kind]
     return [exe, *spec.fixed, *request.args]
+
+
+def cooldown_key(request: Request) -> str:
+    """The cluster a cooldown applies to: the verb and its (enum) arguments."""
+    return ":".join((request.verb, *request.args))
 
 
 # ------------------------------------------------------------------ validation
@@ -308,6 +358,12 @@ def self_check() -> list[str]:
             problems.append(f"{name}: timeout out of range")
         if not 0 < spec.tail_chars <= 2000:
             problems.append(f"{name}: tail_chars out of range")
+        if not 0 <= spec.cooldown_seconds <= 7 * DAY_SECONDS:
+            problems.append(f"{name}: cooldown out of range")
+        if (spec.kind == "helper") != (name in HELPERS):
+            problems.append(f"{name}: helper verbs and HELPERS must match")
+        if name in HELPERS and not re.fullmatch(r"opsd-[a-z-]+", HELPERS[name]):
+            problems.append(f"{name}: unsafe helper name {HELPERS[name]!r}")
         words = list(spec.fixed)
         for arg in spec.args:
             if not arg.choices:
@@ -321,6 +377,9 @@ def self_check() -> list[str]:
                 problems.append(f"{name}: forbidden word {word!r}")
             if "/" in word or word.startswith("-") and word not in {"--apply", "--merge"}:
                 problems.append(f"{name}: unexpected argv word {word!r}")
+    restart = VERBS.get("restart-container")
+    if restart is not None and [a.choices for a in restart.args] != [RESTART_CONTAINERS]:
+        problems.append("restart-container: argument must be exactly RESTART_CONTAINERS")
     for unit in (*TIMER_UNITS, *SERVICE_UNITS):
         if not unit.startswith("hardshell-"):
             problems.append(f"unit outside the hardshell-* family: {unit}")
