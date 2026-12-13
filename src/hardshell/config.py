@@ -68,7 +68,7 @@ class ScanConfig(BaseModel):
         default_factory=lambda: ["system"],
         description=(
             "Scanners to run (system, ssl, agent-registry, tool-mcp, "
-            "secret-config, trivy, trivy-image, grype, lynis, nuclei)"
+            "secret-config, trivy, trivy-image, runtime-eol, grype, lynis, nuclei)"
         ),
     )
     enrich: bool = Field(default=False)
@@ -101,6 +101,17 @@ class ScanConfig(BaseModel):
         ge=1,
         description="A grype report with 0 matches fails unless its DB was built within "
         "this many hours (grype's own default max age is 120h)",
+    )
+    runtime_eol_roots: list[str] = Field(
+        default_factory=lambda: ["/"],
+        description="Where the runtime-eol scanner looks for node binaries (find -xdev)",
+    )
+    runtime_eol_cache_dir: str | None = Field(
+        default=None,
+        description="Cache for Node.js release data (default ~/.cache/hardshell/runtime-eol)",
+    )
+    runtime_eol_timeout_seconds: int = Field(
+        default=300, ge=10, description="Time limit for the runtime-eol file search per root"
     )
     nuclei_targets: list[str] = Field(default_factory=list)
     ssl_cert_paths: list[str] = Field(

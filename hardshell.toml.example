@@ -25,6 +25,11 @@ trivy_image_budget_seconds = 2700   # whole run; images not started in time are 
 trivy_image_parallelism = 1         # 1-2 concurrent trivy processes
 
 # Nuclei scan targets (URLs)
+# runtime-eol (Node.js binaries behind their security release or past EOL; defaults shown)
+# runtime_eol_roots = ["/"]                 # find -xdev; container storage and /proc etc. pruned
+# runtime_eol_cache_dir = "~/.cache/hardshell/runtime-eol"
+# runtime_eol_timeout_seconds = 300
+
 nuclei_targets = []
 
 # Optional AI-agent registry manifests for read-only posture checks.
