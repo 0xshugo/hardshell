@@ -8,14 +8,27 @@ track, alert on and remediate (SOC design report ``soc-autoremediation-20261213`
 :func:`location_root` maps a finding's location to that root. :func:`cluster_id` adds the
 image for container findings and a fallback for findings without a path. The rules are tried
 in order and the first match wins; the table in §3-3 is the source.
+
+:func:`summarize_clusters` groups a report by cluster, largest first, and annotates each
+cluster with owner, tier, fix, verify and rollback from ``operations/remediation/clusters.yaml``
+(:class:`ClusterMap`). Nothing here executes a fix.
 """
 
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from hardshell.models import Finding
+from hardshell.report_stream import read_report
 
 # actions-runner: an externals.<version> directory, the self-update work area, a container
 # job's copy of a node runtime, or a repository checkout (_work/<repo>/<repo>).
@@ -147,3 +160,177 @@ def cluster_id(finding: Finding | Mapping[str, object]) -> str:
     if root := finding_root(f):
         return root
     return f"{_text(f.get('scanner')) or 'unknown'}:{_text(f.get('affected'))}"
+
+
+# --- cluster map (operations/remediation/clusters.yaml) and report summary -------------------
+
+CLUSTER_SCHEMA = "hardshell-clusters/v1"
+DEFAULT_CLUSTER_MAP = Path(__file__).resolve().parents[2] / "operations/remediation/clusters.yaml"
+_SEVERITIES = ("critical", "high", "medium", "low", "info")
+_GROUP_REF = re.compile(r"\{(\d+)\}")
+
+
+class ClusterTier(StrEnum):
+    """SOC tiers of the design report §3-1 (same values as ``RemediationTier``)."""
+
+    AUTO = "auto"
+    APPROVE = "approve"
+    DELEGATE = "delegate"
+
+
+class ClusterEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(pattern=r"^[a-z0-9][a-z0-9-]*$")
+    pattern: str
+    owner: str
+    tier: ClusterTier
+    fix: str
+    verify: str
+    rollback: str
+
+    @field_validator("pattern")
+    @classmethod
+    def _compiles(cls, value: str) -> str:
+        try:
+            re.compile(value)
+        except re.error as exc:
+            raise ValueError(f"invalid pattern: {exc}") from exc
+        return value
+
+    def match(self, cluster: str) -> re.Match[str] | None:
+        return re.search(self.pattern, cluster)
+
+    def render(self, match: re.Match[str]) -> dict[str, str]:
+        groups = match.groups()
+
+        def fill(text: str) -> str:
+            def sub(m: re.Match[str]) -> str:
+                i = int(m.group(1))
+                return (groups[i - 1] or "") if 0 < i <= len(groups) else m.group(0)
+
+            return " ".join(_GROUP_REF.sub(sub, text).split())
+
+        return {
+            "key": self.key,
+            "owner": fill(self.owner),
+            "tier": self.tier.value,
+            "fix": fill(self.fix),
+            "verify": fill(self.verify),
+            "rollback": fill(self.rollback),
+        }
+
+
+class ClusterMap(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1, le=1)
+    clusters: list[ClusterEntry]
+
+    @field_validator("clusters")
+    @classmethod
+    def _unique_keys(cls, value: list[ClusterEntry]) -> list[ClusterEntry]:
+        keys = [e.key for e in value]
+        dupes = sorted({k for k in keys if keys.count(k) > 1})
+        if dupes:
+            raise ValueError(f"duplicate cluster keys: {dupes}")
+        return value
+
+    def lookup(self, cluster: str) -> dict[str, str] | None:
+        for entry in self.clusters:
+            if m := entry.match(cluster):
+                return entry.render(m)
+        return None
+
+
+def load_cluster_map(path: Path | None = None) -> ClusterMap:
+    data = yaml.safe_load((path or DEFAULT_CLUSTER_MAP).read_text(encoding="utf-8"))
+    return ClusterMap.model_validate(data)
+
+
+@dataclass
+class _ClusterCounts:
+    findings: int = 0
+    by_severity: dict[str, int] = field(default_factory=lambda: dict.fromkeys(_SEVERITIES, 0))
+    fixable: int = 0
+    kev: int = 0
+    ids: Counter[str] = field(default_factory=Counter)
+    scanners: set[str] = field(default_factory=set)
+
+
+@dataclass
+class _ClusterSink:
+    clusters: dict[str, _ClusterCounts] = field(default_factory=dict)
+    total: int = 0
+
+    def add(self, item: object) -> None:
+        if not isinstance(item, Mapping):
+            return
+        self.total += 1
+        counts = self.clusters.setdefault(cluster_id(item), _ClusterCounts())
+        counts.findings += 1
+        sev = _text(item.get("severity"))
+        counts.by_severity[sev if sev in _SEVERITIES else "info"] += 1
+        if _text(item.get("fixed_version")):
+            counts.fixable += 1
+        if item.get("in_cisa_kev") is True:
+            counts.kev += 1
+        if fid := _text(item.get("id")):
+            counts.ids[fid] += 1
+        if scanner := _text(item.get("scanner")):
+            counts.scanners.add(scanner)
+
+
+def summarize_clusters(
+    report_path: Path,
+    cluster_map: ClusterMap,
+    *,
+    top: int | None = None,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Group a ``scan -f json`` report by cluster, largest first (read one finding at a time).
+
+    Each cluster carries its counts, the most frequent ids, and the matching clusters.yaml
+    entry (owner, tier, fix, verify, rollback). An unmatched cluster gets tier ``delegate``
+    and owner ``unknown`` so it is never mistaken for something that may run on its own.
+    """
+    header, sink = read_report(report_path, _ClusterSink, _ClusterSink.add)
+    if not isinstance(header, dict):
+        raise ValueError("report_not_an_object")
+    ordered = sorted(
+        sink.clusters.items(),
+        key=lambda kv: (-kv[1].findings, -kv[1].by_severity["critical"], kv[0]),
+    )
+    rows: list[dict[str, object]] = []
+    tiers = dict.fromkeys((t.value for t in ClusterTier), 0)
+    unmatched = 0
+    for cid, counts in ordered:
+        entry = cluster_map.lookup(cid)
+        if entry is None:
+            unmatched += 1
+            entry = {"key": None, "owner": "unknown", "tier": ClusterTier.DELEGATE.value}
+        tiers[str(entry["tier"])] += counts.findings
+        rows.append(
+            {
+                "cluster": cid,
+                "findings": counts.findings,
+                "by_severity": counts.by_severity,
+                "fixable": counts.fixable,
+                "kev": counts.kev,
+                "scanners": sorted(counts.scanners),
+                "top_ids": [i for i, _ in counts.ids.most_common(5)],
+                **entry,
+            }
+        )
+    return {
+        "schema": CLUSTER_SCHEMA,
+        "generated_at": (now or datetime.now(UTC)).isoformat(),
+        "report": report_path.name,
+        "report_timestamp": header.get("timestamp"),
+        "findings": sink.total,
+        "cluster_count": len(rows),
+        "unmatched_clusters": unmatched,
+        "findings_by_tier": tiers,
+        "clusters": rows if top is None else rows[:top],
+        "truncated": top is not None and len(rows) > top,
+    }

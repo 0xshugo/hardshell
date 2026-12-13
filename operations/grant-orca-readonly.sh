@@ -118,7 +118,7 @@ cat <<EOF
 
 Done$([[ "$DRY_RUN" -eq 1 ]] && echo " (dry-run: nothing changed)").
 The next hardshell-watch run (timer, every ~15 min) will populate $SHARED_DIR:
-  early-warning.json  daily-latest.json  weekly-latest.json  daily-delta-latest.json  version.json
+  early-warning.json  daily-latest.json  weekly-latest.json  daily-delta-latest.json  daily-clusters-latest.json  version.json
 Verify as orca-control:
   sudo -u $ORCA_USER jq '.git_commit, .watch' $SHARED_DIR/version.json
 

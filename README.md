@@ -239,6 +239,7 @@ PHPがPATHにないコンテナ、nginxバイナリを確認できないnginx系
 | nginx 修復プレイブック | `operations/playbooks/nginx-upgrade.md` |
 | 週次運用 | `docs/ops/weekly-ops.md` |
 | 修復ティア（auto / approve / delegate）と完了報告・承認依頼の書式 | `docs/ops/remediation-reports.md` |
+| 修復クラスタ（場所ごとの集計・owner・tier） | `docs/ops/remediation-clusters.md` |
 | RSI（自己改善）段階0 仕様 | `docs/rsi/security-check-vps.md` |
 | 本番反映 | `bin/deploy-production.sh`（**shugo** / docker fallback） |
 

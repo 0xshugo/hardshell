@@ -195,6 +195,81 @@ def delta_command(
     )
 
 
+@app.command(name="cluster")
+def cluster_command(
+    report: Annotated[Path, typer.Argument(help="Scan report JSON")],
+    clusters: Annotated[
+        Path | None,
+        typer.Option(
+            "--clusters", help="Cluster map (default operations/remediation/clusters.yaml)"
+        ),
+    ] = None,
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Write the cluster JSON here")
+    ] = None,
+    fmt: Annotated[str, typer.Option("--format", "-f", help="table | json")] = "table",
+    top: Annotated[int | None, typer.Option("--top", min=1, help="Only the N largest")] = None,
+) -> None:
+    """Summarize a report by remediation cluster (location root), largest first.
+
+    Each cluster carries owner, tier (auto / approve / delegate), fix, verify and rollback
+    from the cluster map. Read-only: nothing is executed.
+    """
+    import os
+    import tempfile
+
+    from rich.table import Table
+
+    from hardshell.clusters import load_cluster_map, summarize_clusters
+
+    if fmt not in {"table", "json"}:
+        console.print("[red]--format must be table or json[/red]")
+        raise typer.Exit(2)
+    try:
+        cluster_map = load_cluster_map(clusters)
+    except (OSError, ValueError) as exc:
+        console.print(f"[red]invalid cluster map: {exc}[/red]")
+        raise typer.Exit(2) from exc
+    try:
+        summary = summarize_clusters(report, cluster_map, top=top)
+    except (OSError, ValueError) as exc:
+        console.print(f"[red]cannot read {report}: {exc}[/red]")
+        raise typer.Exit(1) from exc
+    text = json.dumps(summary, ensure_ascii=False, indent=1) + "\n"
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f".{output.name}.", dir=output.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.chmod(tmp, 0o640)
+            os.replace(tmp, output)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+    if fmt == "json":
+        if output is None:
+            typer.echo(text, nl=False)
+        return
+    rows = summary["clusters"]
+    assert isinstance(rows, list)
+    table = Table(title=f"{summary['report']}: {summary['findings']} findings")
+    for col in ("findings", "C", "H", "tier", "owner", "cluster"):
+        table.add_column(col, justify="right" if col in {"findings", "C", "H"} else "left")
+    for row in rows:
+        sev = row["by_severity"]
+        table.add_row(
+            str(row["findings"]),
+            str(sev["critical"]),
+            str(sev["high"]),
+            str(row["tier"]),
+            str(row["owner"]),
+            str(row["cluster"]),
+        )
+    console.print(table)
+    console.print(f"findings by tier: {summary['findings_by_tier']}")
+
+
 def _guardian_root() -> Path:
     """Prefer HARDSHELL_HOME, then cwd with build/, then package checkout root."""
     import os
