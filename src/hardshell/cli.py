@@ -200,9 +200,7 @@ def cluster_command(
     report: Annotated[Path, typer.Argument(help="Scan report JSON")],
     clusters: Annotated[
         Path | None,
-        typer.Option(
-            "--clusters", help="Cluster map (default operations/remediation/clusters.yaml)"
-        ),
+        typer.Option("--clusters", help="Cluster map (default src/hardshell/clusters.yaml)"),
     ] = None,
     output: Annotated[
         Path | None, typer.Option("--output", "-o", help="Write the cluster JSON here")

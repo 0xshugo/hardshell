@@ -10,7 +10,7 @@ daily のホストスキャンは数万件の finding を出すが、その大�
 | 部品 | 役割 |
 |---|---|
 | `src/hardshell/clusters.py` の `cluster_id` | finding の場所から cluster id を決める（上から順に最初に一致した規則） |
-| `operations/remediation/clusters.yaml` | cluster id の正規表現 → `owner` / `tier` / `fix` / `verify` / `rollback` |
+| `src/hardshell/clusters.yaml` | cluster id の正規表現 → `owner` / `tier` / `fix` / `verify` / `rollback` |
 | `hardshell cluster <report>` | レポートを cluster ごとに集計し、件数の多い順に出す（`-f json -o <file>` で JSON） |
 | `bin/scan.sh` | 当日のスキャン後に `reports/clusters/<report>.clusters.json` を書く |
 | share-report | daily 分を `/var/lib/hardshell-shared/daily-clusters-latest.json` として共有する |

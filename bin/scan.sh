@@ -204,7 +204,7 @@ else
   echo "[$(date)] Skipping metrics push for non-current/backfill report"
 fi
 
-# 修復単位（場所のルート）ごとの集計。operations/remediation/clusters.yaml の owner / tier / 修正を付ける。
+# 修復単位（場所のルート）ごとの集計。src/hardshell/clusters.yaml の owner / tier / 修正を付ける。
 # 読み取りのみで何も実行しない。share-report が daily 分を daily-clusters-latest.json として共有する。
 if [[ "$DEFAULT_CURRENT_RUN_MUTATIONS" == "true" ]]; then
   CLUSTERS_FILE="$REPORT_DIR/clusters/$(basename "$OUTFILE" .json).clusters.json"

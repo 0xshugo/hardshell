@@ -1,4 +1,4 @@
-"""operations/remediation/clusters.yaml and `hardshell cluster` (SOC report §2-1 / §3-3)."""
+"""src/hardshell/clusters.yaml and `hardshell cluster` (SOC report §2-1 / §3-3)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_default_map_is_the_repository_file() -> None:
-    assert DEFAULT_CLUSTER_MAP == ROOT / "operations" / "remediation" / "clusters.yaml"
+    assert DEFAULT_CLUSTER_MAP == ROOT / "src" / "hardshell" / "clusters.yaml"
 
 
 @pytest.fixture(scope="module")
