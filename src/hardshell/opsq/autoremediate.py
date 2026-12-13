@@ -300,6 +300,8 @@ class AutoRemediator:
             helper = parse_helper_report(result.get("output_tail"))
             if str(result.get("reason")) in RETRY_REASONS or helper.get("stage") == "runner_busy":
                 state["last"].pop(entry["cluster"], None)  # nothing ran: try again next cycle
+                if entry.get("verb") == "runner-prune":
+                    state.pop("prune_report_mtime", None)  # and on the same report
             if text is not None:
                 self._emit(request_id, text)
                 summary["reported"].append(request_id)
@@ -328,7 +330,8 @@ class AutoRemediator:
         args: list[str],
         evidence: str,
         **extra: Any,
-    ) -> None:
+    ) -> bool:
+        """Submit one request; ``True`` once it is in the queue (or would be, in a dry run)."""
         cluster = ":".join((verb, *args))
         request = build_request(
             verb,
@@ -339,12 +342,12 @@ class AutoRemediator:
         )
         if self.dry_run:
             summary["requested"].append({"verb": verb, "args": args, "dry_run": True})
-            return
+            return True
         try:
             request_id, _ = submit_request(request, *self._spool())
         except ClientError as exc:
             summary["errors"].append(f"{verb}: {exc}")
-            return
+            return False
         state["last"][cluster] = self.now().timestamp()
         state["pending"][request_id] = {
             "verb": verb,
@@ -355,6 +358,7 @@ class AutoRemediator:
             **extra,
         }
         summary["requested"].append({"id": request_id, "verb": verb, "args": args})
+        return True
 
     def _trigger_loops(self, state: dict[str, Any], summary: dict[str, Any]) -> None:
         try:
@@ -389,19 +393,18 @@ class AutoRemediator:
         except (OSError, ValueError) as exc:
             summary["errors"].append(f"report: {type(exc).__name__}")
             return
+        if evidence.due():
+            roots = ", ".join(f"{r}={c['total']}" for r, c in sorted(evidence.roots.items()))
+            evidence_text = f"daily report の runner 残骸: {roots}"
+            if not self._request(
+                state, summary, "runner-prune", [], evidence_text, counts=evidence.roots
+            ):
+                return  # not queued: look at the same report again next cycle
+        # The report is consumed only once it needs nothing or its request is queued. A
+        # request that ends up not running (deferred, Stop Switch, hourly cap, runner busy)
+        # releases it again in _collect.
         if not self.dry_run:
             state["prune_report_mtime"] = mtime
-        if not evidence.due():
-            return
-        roots = ", ".join(f"{r}={c['total']}" for r, c in sorted(evidence.roots.items()))
-        self._request(
-            state,
-            summary,
-            "runner-prune",
-            [],
-            f"daily report の runner 残骸: {roots}",
-            counts=evidence.roots,
-        )
 
     def _spool(self) -> tuple[Path, ...]:
         return () if self.spool_dir is None else (self.spool_dir,)

@@ -195,6 +195,41 @@ def test_runner_prune_not_requested_for_current_dirs_only(tmp_path: Path, spool:
     assert _requests(spool) == []
 
 
+PRUNABLE = [("home/runner-user/actions-runner/_work/_update/x", "high")]
+
+
+@pytest.mark.parametrize(
+    "reason", ["deferred_resource_guard", "stop_switch", "rate_limit_exceeded"]
+)
+def test_deferred_prune_is_retried_on_the_same_report(
+    tmp_path: Path, spool: Path, reason: str
+) -> None:
+    r = _make(tmp_path, spool, report=_report(tmp_path, PRUNABLE))
+    r.run()
+    ((request_id, _),) = _requests(spool)
+    _answer(spool, request_id, "rejected", reason, None)
+    r.run()  # same daily report, nothing ran: ask again
+    reqs = _requests(spool)
+    assert len(reqs) == 1 and reqs[0][0] != request_id
+    assert reqs[0][1]["verb"] == "runner-prune"
+
+
+def test_prune_report_is_kept_when_submission_fails(
+    tmp_path: Path, spool: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    r = _make(tmp_path, spool, report=_report(tmp_path, PRUNABLE))
+
+    def refuse(*args, **kwargs):
+        raise ar.ClientError("spool_unwritable")
+
+    monkeypatch.setattr(ar, "submit_request", refuse)
+    summary = r.run()
+    assert summary["errors"] and _requests(spool) == []
+    monkeypatch.undo()
+    r.run()
+    assert [body["verb"] for _, body in _requests(spool)] == ["runner-prune"]
+
+
 def test_nothing_to_prune_is_not_reported(tmp_path: Path, spool: Path) -> None:
     report = _report(tmp_path, [("home/runner-user/actions-runner/_work/_update/x", "high")])
     r = _make(tmp_path, spool, report=report)
