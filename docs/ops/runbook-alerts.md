@@ -708,10 +708,10 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 
 - **意味**: コンテナ内の pm2 が同じアプリを直近 10 分で 4 回以上再起動した。ラベル `container` / `app` / `pm_id` を見る。
   コンテナ自体は `running` / `healthy` のままなので、ContainerDown・ContainerUnhealthy は鳴らない。
-- **診断**（pm2 の生出力は env＝秘密情報を含むので、必ず jq で必要なフィールドだけ抜く。`pm2 jlist` / `pm2 env` / `pm2 show` をそのまま表示・貼り付けしない）:
+- **診断**（収集器の `--print` は app 名と回数だけを出す。pm2 の生出力 `pm2 jlist` / `pm2 env` / `pm2 show` は env＝秘密情報を含むので、表示・貼り付けしない）:
   ```bash
   pq 'increase(hardshell_app_restarts_total[10m])'
-  docker exec <container> pm2 jlist | jq -r '.[] | [.name, .pm2_env.restart_time, .pm2_env.status, .pm2_env.pm_uptime] | @tsv'
+  bash operations/monitoring/app-restarts-push.sh --print
   docker logs --since 15m --tail 100 <container>
   ```
 - **原因**: アプリのクラッシュ（依存先の停止、設定・シークレットの不整合、メモリ不足）。または pm2 単体の restart による
@@ -731,7 +731,8 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **診断**:
   ```bash
   pq 'hardshell_app_restarts_probe_ok'
-  docker exec <container> sh -c 'command -v pm2 && pm2 ping'
+  bash operations/monitoring/app-restarts-push.sh --print   # stderr に失敗理由
+  docker ps --filter name=<container> --format '{{.Names}}\t{{.Status}}'
   ```
 - **原因**: pm2 デーモンの停止（アプリも止まっている可能性が高い）、イメージ更新で pm2 が無くなった、docker exec の timeout（高負荷）。
 - **修正**: pm2 デーモンが落ちているならコンテナごと再起動（AppRestartLoop と同じく pm2 単体は触らない）。
@@ -745,6 +746,7 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **診断**:
   ```bash
   systemctl status hardshell-app-restarts.timer hardshell-app-restarts.service --no-pager
+  systemctl list-timers hardshell-app-restarts.timer --no-pager
   pq 'time() - push_time_seconds{job="hardshell_app_restarts"}'
   ```
   `journalctl -u hardshell-app-restarts.service -n 20`（Shugo に依頼）
