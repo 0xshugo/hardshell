@@ -107,7 +107,9 @@ def fix(
         typer.Option("--dry-run", help="Print script only, do not execute"),
     ] = True,
     execute: Annotated[bool, typer.Option("--execute", help="Execute AUTO-tier actions")] = False,
-    tier: Annotated[str, typer.Option("--tier", help="auto | propose | all")] = "all",
+    tier: Annotated[
+        str, typer.Option("--tier", help="auto | approve | delegate | all (propose = approve)")
+    ] = "all",
     report: Annotated[
         Path | None,
         typer.Option("--report", "-r", help="Scan report JSON to act on"),
@@ -1601,8 +1603,8 @@ async def _run_notify(
     else:
         console.print("[dim]No new CRITICAL/HIGH findings — notification skipped[/dim]")
 
-    # PROPOSE-tier proposals
-    proposals = plan_actions(result.findings, tiers=[RemediationTier.PROPOSE])
+    # APPROVE-tier proposals
+    proposals = plan_actions(result.findings, tiers=[RemediationTier.APPROVE])
     if proposals:
         from hardshell.reporters.discord import notify_proposals
 

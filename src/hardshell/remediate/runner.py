@@ -50,7 +50,7 @@ async def execute_auto(findings: list[Finding]) -> RemediationResult:
 def render_fix_script(findings: list[Finding], tiers: list[RemediationTier] | None = None) -> str:
     """Generate a shell script that applies all matching remediations."""
     if tiers is None:
-        tiers = [RemediationTier.AUTO, RemediationTier.PROPOSE]
+        tiers = [RemediationTier.AUTO, RemediationTier.APPROVE]
 
     actions = plan_actions(findings, tiers=tiers)
     lines = [
