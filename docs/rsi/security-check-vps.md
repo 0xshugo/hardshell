@@ -63,6 +63,33 @@ Gaps:
 - The monitor has no metric for AI budget state; it exists only in `ai_readiness` and the exit code. **Gap: no Prometheus series for ai_readiness.** Stage 0 reads the JSON; adding a metric is a later, owner-approved change.
 - `grype` is not run in periodic scans (2026-11-29), so a grype-type silent failure can only be scored where a scanner is actually run; the cross-check above is the general form.
 
+### 1.4 Purpose fit
+
+The scores above say how good detection and reporting are. This part asks whether they protect the VPS and whether the bot's work served that. The bot's daily self-evaluation runs at 07:30 JST for the previous JST day; its procedure is in the bot home, `memory/rsi-daily.md`. It now also records the two checks below. They are review records, not §1 scores: judgements in them are side values (§0), `score_report.py` does not compute them, and a source that cannot be read makes the result `unknown`.
+
+**(1) Defense-pipeline fit**, checked against the previous day's real data (Prometheus `ALERTS`, `/var/lib/hardshell-shared/`):
+
+| Item | What is recorded |
+|---|---|
+| Stage gaps | For each stage — detect, prioritize, notify, remediate, report-done — the gap, with one piece of evidence |
+| Outcome of alerts and criticals | Every alert that fired and every new critical finding, classified as remediated automatically, awaiting approval, under investigation, or left unhandled. Unhandled counts as a failure |
+| Chronic alerts | Alerts firing for 72 h or more, or 3 or more times in 7 days. A root-cause investigation must be started the same day |
+| Next actions | A next action for each gap (worker, PR, item or approval request). Earlier actions are checked for whether they changed the outcome numbers |
+| Missed by the bot | Anything the owner pointed out first counts as `missed_proactive`, and the check list is extended so that it is caught next time |
+
+**(2) Activity purpose fit:**
+- the main activities that served the bot's role (`SOUL.md`: HardShell health, findings and code drift; checks of merged changes for leaked secrets and risky code) and the owner's goal (protect this VPS from cyber threats);
+- the activities that drifted from it (unrequested work, out of role, the means becoming the end), with a count;
+- the next-day fix for each drift.
+
+**Self-evaluation fields:** `purpose_aligned`, `purpose_drift`, `drift_fix`, `concept_gaps`, `chronic_alerts`, `actions_started`.
+
+**Weekly (Monday) review** adds: the weekly trend stage by stage and whether the VPS is better protected than the previous week; a rough share of the week's activity that fit the purpose; whether the role itself needs revisiting.
+
+A next action grants no new permission: it stays within §6 and the delegation policy.
+
+Origin: owner direction 2026-12-13 (relayed by bot あらもと). First output: 2026-12-14 07:30 JST.
+
 ## 2. Improvement ledger
 
 Append-only. Entries are never edited or deleted; a state change is a new line that references the entry id.
