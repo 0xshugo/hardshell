@@ -155,3 +155,26 @@ def test_runbook_documents_the_alert_triage_automation() -> None:
 @pytest.mark.parametrize("doc", ["monitoring.md", "vps-guardian-runtime.md"])
 def test_ops_docs_link_the_runbook(doc: str) -> None:
     assert "(runbook-alerts.md)" in (DOCS / doc).read_text(encoding="utf-8")
+
+
+def test_in_container_process_managers_are_restarted_with_the_container() -> None:
+    """SOC §1-1 P1: never restart pm2 (or similar) alone; restart the container."""
+    heading = "コンテナ内のプロセスマネージャは単体で再起動しない"
+    body = _sections()[heading]
+    for needle in (
+        "pm2 restart|reload|stop|delete|kill",
+        "docker restart <c>",
+        "restart-container",
+        "#107",
+        "TreeKill",
+        "EADDRINUSE",
+        "AppRestartLoop",
+        "jq",
+    ):
+        assert needle in body, needle
+    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert f"docs/ops/runbook-alerts.md#{heading}" in agents
+    assert "単体 restart / stop / reload しない" in agents
+    # Detection must not be presented as live before #107 lands.
+    assert "検知（未実装）" in body
+    assert "Coolify の Restart" not in body
