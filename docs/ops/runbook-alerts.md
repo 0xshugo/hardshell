@@ -35,8 +35,9 @@ Discord に届く Prometheus アラートを受けたときに、誰が・何分
 
 - **禁止**: `docker exec <c> pm2 restart|reload|stop|delete|kill …`、`supervisorctl restart …`、
   コンテナ内での `kill` / `pkill` によるアプリの入れ替え。人・bot を問わない。目的が「投稿の復旧」などの軽い作業でも同じ。
-- **代わりに**: コンテナ 1 つの再起動（`docker restart <c>`、Coolify 管理なら Coolify の Restart、
-  または承認済みの自動復旧 verb）。recreate（`docker compose up -d --force-recreate` など）は別物で、従来どおり
+- **代わりに**: コンテナ 1 つの再起動（`docker restart <c>` 相当）を、承認済みの経路だけで行う。postiz は ops キューの
+  verb `restart-container`（#109。Stop Switch・回数上限付き）、それ以外は `operations/playbooks/` のプレイブック。
+  Coolify UI の Restart を独立した経路にしない。recreate（`docker compose up -d --force-recreate` など）は別物で、従来どおり
   allowlist／プレイブック経由。
 - **理由**: コンテナ内の再起動はコンテナの外から見えず、壊れても気付けない。postiz では
   2026-12-05 に bot が `pm2 restart orchestrator` を実行した。イメージに `ps` が無いため pm2 の TreeKill が子プロセスを
@@ -46,7 +47,9 @@ Discord に届く Prometheus アラートを受けたときに、誰が・何分
 - **読み取りは可**: `pm2 jlist` / `pm2 ls` / `pm2 logs --nostream` など状態を見るだけのコマンドは使ってよい。ただし
   `pm2 jlist` / `pm2 show` / `pm2 env` は env（秘密情報）を含むので、`jq` で必要なフィールドだけ抜き、生の出力を
   貼り付け・保存しない。
-- **検知**: pm2 の再起動ループは `AppRestartLoop`（critical、10 分で 4 回以上）で鳴る。
+- **検知（未実装）**: pm2 の再起動ループは `AppRestartLoop`（critical、10 分で 4 回以上）で鳴る**予定**。収集器とルールは
+  #107 で追加する。#107 のマージとホストへの適用（`apply-monitoring.sh`）が済むまで、このループを知らせるアラートは無い。
+  それまでは週次レビューで `restart_time` を `jq` で抜いて確認する。
 - **共有**: このルールは各 Orca bot のワークスペース（`AGENTS.md`）にも載せる。このリポジトリの外にある bot には、
   オーナー経由で同じ文面を共有する。
 

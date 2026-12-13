@@ -164,6 +164,8 @@ def test_in_container_process_managers_are_restarted_with_the_container() -> Non
     for needle in (
         "pm2 restart|reload|stop|delete|kill",
         "docker restart <c>",
+        "restart-container",
+        "#107",
         "TreeKill",
         "EADDRINUSE",
         "AppRestartLoop",
@@ -173,3 +175,6 @@ def test_in_container_process_managers_are_restarted_with_the_container() -> Non
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
     assert f"docs/ops/runbook-alerts.md#{heading}" in agents
     assert "単体 restart / stop / reload しない" in agents
+    # Detection must not be presented as live before #107 lands.
+    assert "検知（未実装）" in body
+    assert "Coolify の Restart" not in body
