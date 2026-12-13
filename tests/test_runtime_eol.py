@@ -224,3 +224,47 @@ async def test_scan_fails_open_without_release_data(
     cfg = ScanConfig(runtime_eol_roots=[str(tmp_path)], runtime_eol_cache_dir=str(tmp_path))
     assert await scanner.scan(cfg, today=TODAY) == []
     assert scanner.evidence["skipped"] == "release_data_unavailable"
+
+
+def test_binary_evidence_wins_over_stale_headers(tmp_path: Path) -> None:
+    # Headers left from a newer install must not hide an EOL binary.
+    header = (
+        "#define NODE_MAJOR_VERSION 24\n#define NODE_MINOR_VERSION 24\n"
+        "#define NODE_PATCH_VERSION 0\n"
+    )
+    binary = _node(tmp_path / "opt", b"nodejs.org/download/release/v20.20.0/", header)
+    assert read_node_version(binary) == (20, 20, 0)
+
+
+def test_find_reports_roots_whose_walk_timed_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    def slow(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, 1, output=str(tmp_path / "a" / "node").encode())
+
+    monkeypatch.setattr(rt.subprocess, "run", slow)
+    timed_out: list[str] = []
+    found = find_node_binaries([str(tmp_path)], 1, timed_out)
+    assert found == [tmp_path / "a" / "node"] and timed_out == [str(tmp_path)]
+
+
+async def test_scan_fails_when_the_inventory_is_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def partial(roots, timeout, timed_out=None):
+        if timed_out is not None:
+            timed_out.extend(roots)
+        return []
+
+    monkeypatch.setattr(rt, "find_node_binaries", partial)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "node-index.json").write_text(json.dumps(INDEX))
+    (cache / "node-eol.json").write_text(json.dumps(EOL))
+    scanner = RuntimeEolScanner()
+    cfg = ScanConfig(runtime_eol_roots=[str(tmp_path)], runtime_eol_cache_dir=str(cache))
+    with pytest.raises(RuntimeError, match="inventory_incomplete"):
+        await scanner.scan(cfg, today=TODAY)
+    assert scanner.evidence["incomplete_roots"] == [str(tmp_path)]

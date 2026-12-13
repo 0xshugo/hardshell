@@ -179,8 +179,14 @@ async def load_release_data(
 # --- inventory -----------------------------------------------------------------------------
 
 
-def find_node_binaries(roots: list[str], timeout: int) -> list[Path]:
-    """Regular executable files named ``node`` (symlinks are skipped: their target is found)."""
+def find_node_binaries(
+    roots: list[str], timeout: int, timed_out: list[str] | None = None
+) -> list[Path]:
+    """Regular executable files named ``node`` (symlinks are skipped: their target is found).
+
+    A root whose walk hits ``timeout`` is appended to ``timed_out``: what it returned is only
+    part of that root, and the caller must not report the inventory as complete.
+    """
     prune: list[str] = []
     for p in PRUNE:
         prune += ["-path", p, "-o"]
@@ -209,6 +215,8 @@ def find_node_binaries(roots: list[str], timeout: int) -> list[Path]:
             out = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False).stdout
         except subprocess.TimeoutExpired as exc:
             out = exc.stdout or b""
+            if timed_out is not None:
+                timed_out.append(root)
         for raw in out.split(b"\0"):
             if raw:
                 found.append(Path(raw.decode(errors="replace")))
@@ -217,7 +225,23 @@ def find_node_binaries(roots: list[str], timeout: int) -> list[Path]:
 
 
 def read_node_version(binary: Path) -> tuple[int, int, int] | None:
-    """The version of a node binary without running it."""
+    """The version of a node binary without running it.
+
+    The release URL compiled into the binary is the evidence. The adjacent
+    ``include/node/node_version.h`` is only a fallback for builds without that URL: headers
+    can be installed separately or outlive a replaced binary, and trusting them first could
+    report a newer version than the one that runs (hiding an EOL finding).
+    """
+    try:
+        with binary.open("rb") as fh:
+            tail = b""
+            while chunk := fh.read(_CHUNK):
+                if m := _RELEASE_URL.search(tail + chunk):
+                    if version := parse_version(m.group(1).decode()):
+                        return version
+                tail = chunk[-64:]
+    except OSError:
+        return None
     header = binary.parent.parent / "include" / "node" / "node_version.h"
     try:
         parts = dict(_HEADER_DEFINE.findall(header.read_text(encoding="utf-8", errors="replace")))
@@ -225,15 +249,6 @@ def read_node_version(binary: Path) -> tuple[int, int, int] | None:
             return (int(parts["MAJOR"]), int(parts["MINOR"]), int(parts["PATCH"]))
     except OSError:
         pass
-    try:
-        with binary.open("rb") as fh:
-            tail = b""
-            while chunk := fh.read(_CHUNK):
-                if m := _RELEASE_URL.search(tail + chunk):
-                    return parse_version(m.group(1).decode())
-                tail = chunk[-64:]
-    except OSError:
-        return None
     return None
 
 
@@ -334,8 +349,12 @@ class RuntimeEolScanner:
             config.runtime_eol_cache_dir or Path.home() / ".cache" / "hardshell" / "runtime-eol"
         )
         data, sources = await load_release_data(cache_dir)
+        timed_out: list[str] = []
         binaries = await asyncio.to_thread(
-            find_node_binaries, config.runtime_eol_roots, config.runtime_eol_timeout_seconds
+            find_node_binaries,
+            config.runtime_eol_roots,
+            config.runtime_eol_timeout_seconds,
+            timed_out,
         )
         evidence: dict[str, object] = {
             "release_data": sources,
@@ -343,6 +362,12 @@ class RuntimeEolScanner:
             "unknown_version": [],
         }
         self.evidence = evidence
+        if timed_out:
+            # A partial walk is not coverage: fail the scanner (HardshellScannerFailed) instead
+            # of reporting the binaries found so far as the whole inventory.
+            evidence["incomplete_roots"] = timed_out
+            evidence["timeout_seconds"] = config.runtime_eol_timeout_seconds
+            raise RuntimeError("inventory_incomplete")
         if not data.has_index and not data.has_eol:
             # Fail open: without release data nothing can be judged, and the scan goes on.
             evidence["skipped"] = "release_data_unavailable"
