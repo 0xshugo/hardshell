@@ -1,4 +1,4 @@
-"""Remediation engine — Auto/Propose/Alert tiered actions."""
+"""Remediation engine — Auto/Approve/Delegate tiered actions (SOC tiers)."""
 
 from hardshell.remediate.actions import RemediationAction, RemediationTier
 from hardshell.remediate.generator import plan_actions

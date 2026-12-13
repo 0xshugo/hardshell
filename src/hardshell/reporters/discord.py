@@ -24,8 +24,8 @@ SEVERITY_EMOJI = {
 
 TIER_EMOJI = {
     RemediationTier.AUTO: "✅",
-    RemediationTier.PROPOSE: "💡",
-    RemediationTier.ALERT: "⚠️",
+    RemediationTier.APPROVE: "💡",
+    RemediationTier.DELEGATE: "⚠️",
 }
 
 
@@ -106,7 +106,7 @@ async def notify_proposals(
     hostname: str,
     webhook_url: str | None = None,
 ) -> bool:
-    """Send PROPOSE-tier actions to Discord for awareness."""
+    """Send APPROVE-tier actions to Discord for awareness."""
     url = _get_webhook_url(webhook_url)
     if not url or not actions:
         return True
@@ -123,7 +123,7 @@ async def notify_proposals(
         lines.append(f"  • **{a.title}** — {a.finding.id}")
         lines.append(f"    {cmd}")
     lines.append("")
-    lines.append("Run: `hardshell fix --execute --tier propose`")
+    lines.append("Review with `hardshell fix --tier approve` (dry run); apply after approval.")
 
     return await _send(url, "\n".join(lines))
 
