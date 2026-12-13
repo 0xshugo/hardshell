@@ -108,6 +108,7 @@ class _Index:
     """What a report contributes to a delta, one finding at a time."""
 
     severity: dict[str, str] = field(default_factory=dict)  # fingerprint -> severity
+    scanner: dict[str, str] = field(default_factory=dict)  # fingerprint -> scanner
     kev: set[str] = field(default_factory=set)
     clusters: set[str] = field(default_factory=set)
     details: dict[str, dict[str, object]] = field(default_factory=dict)
@@ -125,6 +126,7 @@ class _Index:
         # the worst severity so a duplicate never hides a critical.
         if old is None or SEVERITIES.index(sev) < SEVERITIES.index(old):
             self.severity[fp] = sev
+        self.scanner.setdefault(fp, _text(item.get("scanner")))
         if item.get("in_cisa_kev") is True:
             self.kev.add(fp)
         self.clusters.add(cluster)
@@ -208,7 +210,9 @@ def summarize_delta(
             "new_kev": 0,
             "new_clusters": _zero(),
             "current_unique": len(current.severity),
+            "unverified_resolved": 0,
         },
+        "unverified_scanners": [],
         "new_clusters": [],
         "new_findings": [],
         "new_findings_truncated": False,
@@ -238,9 +242,21 @@ def summarize_delta(
     new_fps = [fp for fp in current.severity if fp not in prev.severity]
     for fp in new_fps:
         counts["new"][current.severity[fp]] += 1
+    # A finding is resolved only if its scanner finished ok now. A scanner that failed now
+    # (or did not run) leaves its findings out of the report; counting them as resolved
+    # would publish an outage as remediation.
+    ok_now = _ok_scanners(header)
+    unverified: set[str] = set()
     for fp, sev in prev.severity.items():
-        if fp not in current.severity:
+        if fp in current.severity:
+            continue
+        scanner = prev.scanner.get(fp, "")
+        if scanner in ok_now:
             counts["resolved"][sev] += 1
+        else:
+            counts["unverified_resolved"] += 1
+            unverified.add(scanner or "unknown")
+    out["unverified_scanners"] = sorted(unverified)
     # KEV now and not KEV before: a new finding in KEV, or a known one CISA just added.
     counts["new_kev"] = len(current.kev - prev.kev)
 

@@ -285,6 +285,20 @@ def test_a_newly_added_scanner_keeps_the_baseline(tmp_path: Path) -> None:
     assert out["counts"]["new"]["critical"] == 1
 
 
+def test_findings_of_a_scanner_that_failed_now_are_not_resolved(tmp_path: Path) -> None:
+    # trivy ran ok yesterday and failed today: its findings are missing, not fixed.
+    prev = report(
+        tmp_path / "prev.json",
+        [pkg("CVE-1", "opt/a/node_modules/x/p"), {**pkg("SYS-1", "etc/x"), "scanner": "system"}],
+    )
+    cur = report(tmp_path / "cur.json", [], failed=("trivy",))
+    out = summarize_delta(cur, prev)
+    assert out["baseline_ok"] is True
+    assert out["counts"]["resolved"]["critical"] == 1  # only the system finding
+    assert out["counts"]["unverified_resolved"] == 1
+    assert out["unverified_scanners"] == ["trivy"]
+
+
 def test_listing_is_capped_but_counts_are_complete(tmp_path: Path) -> None:
     prev = report(tmp_path / "prev.json", [])
     cur = report(
@@ -380,6 +394,58 @@ def test_metrics_sh_ignores_a_delta_written_for_another_baseline(tmp_path: Path)
     lines = _metrics_sh(tmp_path, str(cur), "daily", str(prev)).splitlines()
     assert 'hardshell_new_findings{severity="critical"} 1' in lines
     assert json.loads(stale.read_text())["prev_report"] == "daily-2026-12-12.json"
+
+
+def test_metrics_sh_does_not_reread_a_stale_delta_when_regeneration_fails(
+    tmp_path: Path,
+) -> None:
+    # A same-day rescan overwrote the report, so the cached delta is older than it; then
+    # `hardshell delta` fails. The old file names the right reports but must not be pushed.
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    prev = report(reports / "daily-2026-12-12.json", [])
+    stale = reports / "delta" / "daily-2026-12-13.delta.json"
+    stale.parent.mkdir()
+    stale.write_text(
+        json.dumps(
+            {
+                "schema": "hardshell-delta/v1",
+                "current_report": "daily-2026-12-13.json",
+                "prev_report": "daily-2026-12-12.json",
+                "baseline_ok": True,
+                "counts": {
+                    "new": {"critical": 0},
+                    "resolved": {"critical": 0},
+                    "new_kev": 0,
+                    "new_clusters": {"critical": 0},
+                },
+            }
+        )
+    )
+    os.utime(stale, (1_000_000_000, 1_000_000_000))
+    cur = report(reports / "daily-2026-12-13.json", [pkg("CVE-1", "opt/a/node_modules/x/p")])
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    failing = fake_bin / "hardshell-fails"
+    failing.write_text("#!/bin/sh\nexit 1\n")
+    failing.chmod(0o700)
+    out_file = tmp_path / "pushed.txt"
+    curl = fake_bin / "curl"
+    curl.write_text(f"#!/bin/sh\ncat > {out_file}\n")
+    curl.chmod(0o700)
+    env = os.environ.copy()
+    env["PATH"] = str(fake_bin) + os.pathsep + env["PATH"]
+    env["HARDSHELL_BIN"] = str(failing)
+    res = subprocess.run(
+        ["bash", str(METRICS_SH), str(cur), "daily", str(prev)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "hardshell delta failed" in res.stderr
+    assert "hardshell_delta_baseline_ok 0" in out_file.read_text().splitlines()
 
 
 def test_metrics_sh_without_third_argument_pushes_no_delta(tmp_path: Path) -> None:

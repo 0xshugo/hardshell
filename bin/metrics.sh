@@ -87,9 +87,14 @@ if [[ "$WITH_DELTA" -eq 1 ]]; then
     DELTA_METRICS=$(delta_metrics)
   fi
   if [[ -z "$DELTA_METRICS" ]]; then
-    "${HARDSHELL_BIN:-hardshell}" delta "$JSON_FILE" ${PREV_REPORT:+--prev "$PREV_REPORT"} \
-      -o "$DELTA_FILE" >/dev/null 2>&1 || echo "WARN: hardshell delta failed; pushing baseline_ok=0" >&2
-    DELTA_METRICS=$(delta_metrics)
+    # Read the file back only if this run wrote it: after a failed regeneration the old file
+    # (e.g. from before a same-day rescan) would still name this report and look valid.
+    if "${HARDSHELL_BIN:-hardshell}" delta "$JSON_FILE" ${PREV_REPORT:+--prev "$PREV_REPORT"} \
+         -o "$DELTA_FILE" >/dev/null 2>&1; then
+      DELTA_METRICS=$(delta_metrics)
+    else
+      echo "WARN: hardshell delta failed; pushing baseline_ok=0" >&2
+    fi
   fi
   if [[ -z "$DELTA_METRICS" ]]; then
     DELTA_METRICS="hardshell_delta_baseline_ok 0"
