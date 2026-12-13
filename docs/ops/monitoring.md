@@ -34,7 +34,7 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 
 ここにあるアラートはすべて `critical` か `warning` で、`summary` と、何をすればよいかと
 このページへのリンクを書いた `description` を持つ（`tests/test_monitoring_rules.py` で強制）。
-例外は `HighCPUUsage` / `ContainerDown` / `ScrapeTargetDown` / `SlowAPIResponses` で、
+例外は `ContainerDown` / `ScrapeTargetDown` / `SlowAPIResponses` で、
 `ContainerDown` 以外の annotation は aoi-system の live の文言のまま（テストで固定）。`ContainerDown` は
 2026-12-04 に絞り込んだ（下の [ContainerDown](#containerdown)）。
 
@@ -52,7 +52,7 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 | 計画停止の unit | `systemd_unit_paused{unit}`（`/etc/hardshell/paused-units` の各行） | `host-health-push.sh`（ファイルが無ければ出さない） |
 | コンテナの healthcheck | `host_container_health{name,status}`（稼働中コンテナごとに 1。`status` は `healthy` / `unhealthy` / `starting` / `none`＝healthcheck なし）, `host_health_docker_readable` | `host-health-push.sh`（`docker ps -q` と `docker inspect --format` の read-only 呼び出しのみ。各 10 秒の timeout、最大 200 コンテナ） |
 | 収集器自身 | `push_time_seconds{job="host_health"}` | Pushgateway が付与 |
-| コンテナ（制限付き） | `container_memory_working_set_bytes`, `container_spec_memory_limit_bytes`, `container_cpu_usage_seconds_total` | cadvisor |
+| コンテナ（制限付き） | `container_memory_working_set_bytes`, `container_spec_memory_limit_bytes`, `container_cpu_usage_seconds_total`, `container_spec_cpu_quota`（CPU 上限のあるコンテナだけが出す）, `container_spec_cpu_period` | cadvisor |
 | コンテナの生存 | `container_last_seen` | cadvisor |
 | アプリ | `up`, `http_request_duration_seconds_bucket`, `http_requests_total`（`task-api`） | Prometheus のスクレイプ |
 
@@ -71,7 +71,29 @@ aoi-system の `resource_alerts` にあった `HighMemoryUsage` は `container_m
 （working set のピーク 498 MiB、平常時は約 110 MiB）のたびに、終わった後も page cache が残って
 約 30 分発火し続けていた。page cache はカーネルが OOM kill の前に回収するので、OOM killer が見る
 `container_memory_working_set_bytes` で判定するよう `rules/resource-alerts.yml` で置き換えた
-（閾値 0.9・for 5m・warning は同じ）。`HighCPUUsage` は無変更で引き継いだ。
+（閾値 0.9・for 5m・warning は同じ）。`HighCPUUsage` は 2026-12-13 に 3 本へ分けた（次の節）。
+
+### HighCPUUsage を 3 本に分割（2026-12-13）
+
+aoi-system から引き継いだ `HighCPUUsage`（全コンテナ一律で 0.8 コア × 5 分）は、正常な負荷で
+鳴り、本当の障害は偶然でしか拾えていなかった（調査: `soc-autoremediation-20261213` §1）。
+
+- secfeed（上限 1 コア）は 6 時間ごとのフィード取得で約 8 分間 0.95 コアになり、7 日で 3 回鳴った。
+- pgvector（future-search、上限なし）は毎時 2.4 コアのバーストが数分続き、そのたびに鳴った。
+  8 コアのホストで上限なしのバッチが数分 2.5 コア使うのは健全な範囲。
+- postiz は pm2 の再起動ループで 4.5 日間上限 1 コアに張り付いていた。上限がたまたま 0.8 に近かった
+  から鳴っただけで、上限 4 コアのコンテナなら同じ障害でも鳴らなかった。
+
+これを次の 3 本に置き換えた（すべて warning）。
+
+| ルール | 対象 | 条件 |
+|---|---|---|
+| `ContainerCPUSaturated` | CPU 上限のあるコンテナ | 使用量 / 自分の上限（`quota / period`）> 0.9 が 15 分 |
+| `ContainerCPUHeavyUnlimited` | CPU 上限のないコンテナ | 2 コア超（8 コアの 25%）が 15 分 |
+| `ContainerCPUChronic` | すべて | 6 時間平均 > 0.75 コア（履歴が無い時間は 0 として数える） |
+
+過去 7 日に当てはめると、postiz は Saturated と Chronic で鳴り、secfeed（8 分）と pgvector（15 分未満の
+バースト、6 時間平均 約 0.5）は鳴らない。promtool テストに 3 件の再現データを入れてある。
 
 ### 発火し得ないルールの整理（app_alerts / container_alerts）
 
@@ -126,7 +148,9 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | PublicListenerNew | 24h 前にはなかった公開 listener（22/80/443 を除く）10m | warning |
 | PublicListenerUnexpected | allowlist（22/80/443）外の公開 listener 30m | warning |
 | HighMemoryUsage | working set / メモリ上限 > 0.9（上限ありのコンテナのみ）5m | warning |
-| HighCPUUsage | `rate(container_cpu_usage_seconds_total[5m]) > 0.8` 5m | warning |
+| ContainerCPUSaturated | CPU 使用量 / 自分の CPU 上限 > 0.9（上限ありのコンテナのみ）15m | warning |
+| ContainerCPUHeavyUnlimited | CPU 使用量 > 2 コア（上限なしのコンテナのみ）15m | warning |
+| ContainerCPUChronic | 6 時間平均の CPU 使用量 > 0.75 コア | warning |
 | ContainerDown | `host_container_expected` のコンテナを cadvisor が 60 秒超見ていない 5m（置き換え済みの旧名・使い捨てを除く） | critical |
 | ContainerUnhealthy | `host_container_health{status="unhealthy"} == 1` 3m | warning |
 | ScrapeTargetDown | `up == 0` 2m | critical |
@@ -371,11 +395,26 @@ allowlist の変更はオーナー判断（[runbook](runbook-alerts.md#publiclis
 判断する。恒常的なら上限の引き上げかワークロードの見直しを検討する（コンテナの再作成は
 `operations/playbooks/` 経由でオーナー承認のうえ行う）。
 
-### HighCPUUsage
+### ContainerCPUSaturated
 
-コンテナが 5 分平均で 0.8 コア超を 5 分以上使っている。aoi-system の live ルールを無変更で
-引き継いだもので、annotation にこのページへのリンクはない。`docker stats --no-stream <name>` と
-Grafana で継続的か一時的かを確認する。
+CPU 上限（`--cpus` / Coolify の CPU 制限）のあるコンテナが、自分の上限の 90% 超を 15 分以上使っている。
+CFS スロットルで処理が遅れている状態。2026-12 の postiz（上限 1 コア、pm2 の再起動ループ）がこれに
+当たる。正常なバッチが一時的に張り付く程度（secfeed の 8 分など）では鳴らない。対応は
+[`runbook-alerts.md`](runbook-alerts.md#containercpusaturated)。
+
+### ContainerCPUHeavyUnlimited
+
+CPU 上限のないコンテナが 2 コア超（ホスト 8 コアの 25%）を 15 分以上使っている。cadvisor は上限の
+あるコンテナにだけ `container_spec_cpu_quota` を出すので、それが無いコンテナが対象になる。
+pgvector の毎時バースト（数分）は鳴らない。対応は
+[`runbook-alerts.md`](runbook-alerts.md#containercpuheavyunlimited)。
+
+### ContainerCPUChronic
+
+コンテナの 6 時間平均が 0.75 コアを超えた。上限の大小に関係なく、静かに続く負荷（再起動ループ、
+ポーリングの暴走）を拾う。履歴の無い時間は 0 として数える（72 ステップの合計 / 72）ので、
+起動直後の短い高負荷では鳴らない。`for` は無く、平均が 0.75 を下回ると消える。対応は
+[`runbook-alerts.md`](runbook-alerts.md#containercpuchronic)。
 
 ### ContainerDown
 

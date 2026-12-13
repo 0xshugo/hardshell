@@ -30,7 +30,6 @@ RULE_FILES = [HARDSHELL_RULES, HOST_RULES, RESOURCE_RULES, CONTAINER_RULES, APP_
 # Rules carried over verbatim from aoi-system's live groups: their annotations predate the
 # runbook-link convention and are pinned to the live text instead.
 CARRIED_OVER = {
-    "HighCPUUsage",
     "ContainerDown",
     "ScrapeTargetDown",
     "SlowAPIResponses",
@@ -56,6 +55,7 @@ REAPER_METRICS = {
 
 PROMQL_WORDS = {
     "absent", "and", "bool", "by", "increase", "label_replace", "offset", "or", "rate", "time",
+    "sum_over_time",
     "unless",
     "without", "on", "ignoring", "group_left", "group_right", "max", "min", "sum", "d", "h",
     "m", "s",
@@ -112,23 +112,35 @@ def test_every_alert_has_severity_and_actionable_annotations(path: Path) -> None
             assert "$value" not in desc + ann["summary"], f"{name}: $value breaks promtool tests"
 
 
-# Live rules in aoi-system's resource_alerts group as of 2026-11-29 (GET /api/v1/rules).
-LIVE_HIGH_CPU = {
-    "alert": "HighCPUUsage",
-    "expr": 'rate(container_cpu_usage_seconds_total{image!="",name=~".+"}[5m]) > 0.8',
-    "for": "5m",
-    "labels": {"severity": "warning"},
-    "annotations": {
-        "summary": "CPU高負荷: {{ $labels.name }}",
-        "description": "{{ $labels.name }} の CPU 使用率が {{ $value | humanizePercentage }}",
-    },
-}
+CPU_RULES = {"ContainerCPUSaturated", "ContainerCPUHeavyUnlimited", "ContainerCPUChronic"}
+CPU_USAGE = 'rate(container_cpu_usage_seconds_total{image!="",name=~".+"}[5m])'
 
 
-def test_resource_rules_use_working_set_and_keep_cpu_rule() -> None:
+def test_resource_rules_use_working_set_and_split_cpu_rule() -> None:
     rules = {r["alert"]: r for r in _alerts(RESOURCE_RULES)}
-    assert set(rules) == {"HighMemoryUsage", "HighCPUUsage"}
-    assert rules["HighCPUUsage"] == LIVE_HIGH_CPU
+    # HighCPUUsage (0.8 cores for 5m on every container) was split on 2026-12-13.
+    assert set(rules) == {"HighMemoryUsage"} | CPU_RULES
+
+    sat = rules["ContainerCPUSaturated"]
+    assert " ".join(sat["expr"].split()) == (
+        f"{CPU_USAGE} / on(name) group_left()"
+        ' (container_spec_cpu_quota{name=~".+"} / container_spec_cpu_period{name=~".+"}) > 0.9'
+    )
+    assert sat["for"] == "15m"
+
+    unl = rules["ContainerCPUHeavyUnlimited"]
+    assert " ".join(unl["expr"].split()) == (
+        f'{CPU_USAGE} > 2 unless on(name) container_spec_cpu_quota{{name=~".+"}} > 0'
+    )
+    assert unl["for"] == "15m"
+
+    chronic = rules["ContainerCPUChronic"]
+    # Sum / 72 (not avg_over_time): missing history counts as idle, so a container that has
+    # only just started cannot reach the 6h threshold.
+    assert " ".join(chronic["expr"].split()) == (f"sum_over_time({CPU_USAGE}[6h:5m]) / 72 > 0.75")
+    assert "for" not in chronic
+    for name in CPU_RULES:
+        assert rules[name]["labels"] == {"severity": "warning"}, name
 
     mem = rules["HighMemoryUsage"]
     expr = " ".join(mem["expr"].split())

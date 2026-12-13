@@ -85,7 +85,9 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [PublicListenerNew](#publiclistenernew) | warning | host_health_alerts | Shugo sudo（ポートの停止・firewall） | 0 / 2 |
 | [PublicListenerUnexpected](#publiclistenerunexpected) | warning | host_health_alerts | Shugo sudo（停止・allowlist 変更） | 0 / 2 |
 | [HighMemoryUsage](#highmemoryusage) | warning | resource_alerts | あらもと（allowlist）/ Shugo sudo | 0 / 1–2 |
-| [HighCPUUsage](#highcpuusage) | warning | resource_alerts | 観察のみ / Shugo sudo | 0 / 0–2 |
+| [ContainerCPUSaturated](#containercpusaturated) | warning | resource_alerts | 観察 / Shugo sudo（コンテナ再起動はプレイブック経由） | 0 / 1–2 |
+| [ContainerCPUHeavyUnlimited](#containercpuheavyunlimited) | warning | resource_alerts | 観察 / 所有プロダクトへ依頼 | 0 / 2 |
+| [ContainerCPUChronic](#containercpuchronic) | warning | resource_alerts | 観察 / Shugo sudo | 0 / 1–2 |
 | [ScrapeTargetDown](#scrapetargetdown) | critical | app_alerts | あらもと（aoi-system）/ Shugo sudo | 0 / 1–2 |
 | [SlowAPIResponses](#slowapiresponses) | warning | app_alerts | Shugo sudo | 0 / 2 |
 | [HighErrorRate](#higherrorrate) | critical | app_alerts | あらもと（aoi-system）/ Shugo sudo | 0 / 1–2 |
@@ -542,19 +544,50 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **Tier**: 0 / 1–2
 - **誤検知**: secfeed-autonomous-shadow のようなバッチの定期的なピーク（working set 基準に変えて大きく減った）。
 
-### HighCPUUsage
+### ContainerCPUSaturated
 
-- **意味**: コンテナが 5 分平均 0.8 コア超を 5 分以上使っている。aoi-system から無変更で引き継いだルール（annotation にランブックへのリンクは無い）。
+- **意味**: CPU 上限のあるコンテナが、自分の上限（`container_spec_cpu_quota / container_spec_cpu_period`）の 90% 超を 15 分以上使っている（CFS スロットル中）。2026-12-13 に `HighCPUUsage` から分割した。
 - **診断**:
   ```bash
-  pq 'rate(container_cpu_usage_seconds_total{name=~".+"}[5m]) > 0.5'
+  pq 'rate(container_cpu_usage_seconds_total{name="<name>"}[5m]) / on(name) group_left() (container_spec_cpu_quota{name="<name>"} / container_spec_cpu_period{name="<name>"})'
   docker stats --no-stream <name>
-  docker inspect -f '{{.Config.Image}} {{.State.StartedAt}}' <name>
+  docker top <name> -o pid,etime,pcpu,args
   ```
-- **原因**: スキャン（trivy-image・lynis）、LLM 推論、ビルド、暴走プロセス。
-- **修正**: 一時的なら観察のみ。恒常的なら CPU 制限の設定（allowlist は `apply-compose`、他は Shugo）。
-- **Tier**: 0 / 0–2
-- **誤検知**: weekly スキャン中や Ollama の推論中は正常でも鳴る。
+- **原因**: コンテナ内の再起動ループ（2026-12 の postiz: pm2 の orchestrator が `EADDRINUSE` で 30 秒ごとに再起動し、4.5 日張り付いた）、暴走プロセス、上限が実需に対して小さい。
+- **修正**: ループや孤児プロセスなら**コンテナ単位**で再起動する。コンテナ内の pm2 などを単体で restart しない。
+  postiz はオーナー承認済みの ops queue verb `restart-container`（AppRestartLoop で自動実行、#109）が受け持つ。
+  それ以外のコンテナは承認済みプレイブック（`operations/playbooks/`）の手順に従って Shugo が行う。Coolify UI を
+  プレイブック外の独立した復旧経路として使わない。上限不足ならオーナーと上限の見直しを相談する。
+- **Tier**: 0 / 1–2
+- **誤検知**: 上限の小さいコンテナでの長いバッチ（15 分超）。15 分未満のバースト（secfeed のフィード取得 約 8 分）は鳴らない。
+
+### ContainerCPUHeavyUnlimited
+
+- **意味**: CPU 上限のないコンテナ（`container_spec_cpu_quota` が無い）が 2 コア超（ホスト 8 コアの 25%）を 15 分以上使っている。
+- **診断**:
+  ```bash
+  pq 'rate(container_cpu_usage_seconds_total{name="<name>"}[5m])[2h:1m]'
+  docker stats --no-stream <name>
+  docker inspect -f '{{.Config.Image}} {{.HostConfig.NanoCpus}} {{.State.StartedAt}}' <name>
+  ```
+- **原因**: バッチの非効率（例: pgvector で seq scan の N+1 ループ）、ビルド、暴走プロセス。
+- **修正**: 他プロダクトのコンテナなら所有者へ依頼する（クエリ・インデックス・CPU 上限の設定）。HardShell からは変更しない。
+- **Tier**: 0 / 2
+- **誤検知**: 15 分を超える正当なバッチ（weekly スキャン、LLM 推論）。pgvector の毎時バースト（数分）は鳴らない。
+
+### ContainerCPUChronic
+
+- **意味**: コンテナの 6 時間平均が 0.75 コアを超えた。上限の大小に関係なく、静かに続く負荷を拾う。履歴の無い時間は 0 として数える。
+- **診断**:
+  ```bash
+  pq 'sum_over_time(rate(container_cpu_usage_seconds_total{name="<name>"}[5m])[6h:5m]) / 72'
+  pq 'rate(container_cpu_usage_seconds_total{name="<name>"}[5m])[1d:30m]'
+  docker inspect -f '{{.RestartCount}} {{.State.StartedAt}}' <name>
+  ```
+- **原因**: コンテナ内の再起動ループ（pm2 など）、ポーリングの暴走、恒常的な負荷の増加。
+- **修正**: ループならコンテナ単位で再起動する（Shugo、プレイブック経由。pm2 単体の restart はしない）。恒常的な負荷なら所有者と上限・構成を見直す。
+- **Tier**: 0 / 1–2
+- **誤検知**: 常時重いのが正常なコンテナ（LLM 推論サーバなど）。その場合はルールに除外を足す PR を出す。
 
 ### ScrapeTargetDown
 

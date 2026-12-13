@@ -11,8 +11,19 @@
 # kept firing for ~30 min after every batch burst. The working set is what the OOM killer
 # acts on.
 #
-# HighCPUUsage is carried over unchanged from the live group (expression, labels and
-# annotations), so it keeps its original Japanese annotations without a runbook link.
+# HighCPUUsage (0.8 cores for 5m on every container) was split on 2026-12-13 into three rules
+# (SOC design report soc-autoremediation-20261213 §1-4). The old rule fired on secfeed's
+# 8-minute feed fetch at its own 1-core limit and on pgvector's hourly 2.4-core bursts, which
+# are both healthy, while the real incident (postiz stuck in a pm2 restart loop at its 1-core
+# limit for 4.5 days) was only visible because the limit happened to be ~1 core.
+#   ContainerCPUSaturated       limited containers: usage / own CPU quota > 0.9 for 15m
+#   ContainerCPUHeavyUnlimited  containers without a quota: > 2 cores (25% of 8) for 15m
+#   ContainerCPUChronic         any container: 6h average > 0.75 cores (catches loops)
+# Chronic divides the sum of the 72 five-minute steps by 72 instead of using avg_over_time, so
+# missing history counts as idle: a container started 20 minutes ago that is busy for those 20
+# minutes does not reach 0.75.
+# cadvisor exports container_spec_cpu_quota only for containers with a quota, so `unless on(name)`
+# keeps limited containers out of the unlimited rule.
 # Annotations here use $value; the promtool tests pin inputs that render exact values.
 groups:
   - name: resource_alerts
@@ -32,11 +43,45 @@ groups:
             (page cache を除く、OOM killer が見る値)。上限に達するとコンテナ内で OOM kill が起きる。
             Runbook: docs/ops/monitoring.md#highmemoryusage
 
-      - alert: HighCPUUsage
-        expr: rate(container_cpu_usage_seconds_total{image!="",name=~".+"}[5m]) > 0.8
-        for: 5m
+      - alert: ContainerCPUSaturated
+        expr: >-
+          rate(container_cpu_usage_seconds_total{image!="",name=~".+"}[5m])
+          / on(name) group_left()
+          (container_spec_cpu_quota{name=~".+"} / container_spec_cpu_period{name=~".+"})
+          > 0.9
+        for: 15m
         labels:
           severity: warning
         annotations:
-          summary: 'CPU高負荷: {{ $labels.name }}'
-          description: '{{ $labels.name }} の CPU 使用率が {{ $value | humanizePercentage }}'
+          summary: 'CPU 上限に張り付き: {{ $labels.name }}'
+          description: >-
+            {{ $labels.name }} が自分の CPU 上限の {{ $value | humanizePercentage }} を 15 分以上使っている
+            (CFS スロットル中)。再起動ループや暴走プロセスを疑う。
+            Runbook: docs/ops/monitoring.md#containercpusaturated
+
+      - alert: ContainerCPUHeavyUnlimited
+        expr: >-
+          rate(container_cpu_usage_seconds_total{image!="",name=~".+"}[5m]) > 2
+          unless on(name) container_spec_cpu_quota{name=~".+"} > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'CPU 上限なしで高負荷: {{ $labels.name }}'
+          description: >-
+            CPU 上限のない {{ $labels.name }} が {{ $value | printf "%.2f" }} コアを 15 分以上使っている
+            (ホスト 8 コアの 25% 超)。バッチの非効率か暴走を疑う。
+            Runbook: docs/ops/monitoring.md#containercpuheavyunlimited
+
+      - alert: ContainerCPUChronic
+        expr: >-
+          sum_over_time(rate(container_cpu_usage_seconds_total{image!="",name=~".+"}[5m])[6h:5m])
+          / 72 > 0.75
+        labels:
+          severity: warning
+        annotations:
+          summary: 'CPU 使用が慢性的に高い: {{ $labels.name }}'
+          description: >-
+            {{ $labels.name }} の 6 時間平均が {{ $value | printf "%.2f" }} コア。
+            再起動ループ (pm2 など) のように静かに続く負荷を疑う。
+            Runbook: docs/ops/monitoring.md#containercpuchronic
