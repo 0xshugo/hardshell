@@ -28,7 +28,7 @@ tests:
     alertname: HighMemoryUsage
     exp_alerts: []
   - eval_time: 10m
-    alertname: HighCPUUsage
+    alertname: ContainerCPUSaturated
     exp_alerts: []
 
 # High working set: 498 MiB of 512 MiB (97.27%) for longer than 5m must fire.
@@ -61,22 +61,129 @@ tests:
         description: 'secfeed-autonomous-shadow の working set がメモリ上限の 97.27% (page cache を除く、OOM
           killer が見る値)。上限に達するとコンテナ内で OOM kill が起きる。 Runbook: docs/ops/monitoring.md#highmemoryusage'
 
-# HighCPUUsage is unchanged from the live rule: 0.9 cores for longer than 5m fires.
+# --- CPU (HighCPUUsage was split into three rules on 2026-12-13) --------------------------
+# Replays of the 2026-12-05..09 incidents (soc-autoremediation-20261213 §1).
+
+# postiz replay: 1-core limit (quota = period = 100000), stuck at 0.98 cores by a pm2 restart
+# loop. Pending before 15m, fires after; Chronic fires once the 6h average is above 0.75.
 - interval: 1m
   input_series:
-  - series: container_cpu_usage_seconds_total{image="secfeed:latest",name="secfeed-autonomous-shadow"}
-    values: 0+54x20
+  - series: container_cpu_usage_seconds_total{image="ghcr.io/gitroomhq/postiz-app:v2.25.3",name="postiz"}
+    values: 0+58.8x400
+  - series: container_spec_cpu_quota{image="ghcr.io/gitroomhq/postiz-app:v2.25.3",name="postiz"}
+    values: 100000x400
+  - series: container_spec_cpu_period{image="ghcr.io/gitroomhq/postiz-app:v2.25.3",name="postiz"}
+    values: 100000x400
   alert_rule_test:
-  - eval_time: 4m
-    alertname: HighCPUUsage
+  - eval_time: 12m
+    alertname: ContainerCPUSaturated
     exp_alerts: []
-  - eval_time: 15m
-    alertname: HighCPUUsage
+  - eval_time: 25m
+    alertname: ContainerCPUSaturated
     exp_alerts:
     - exp_labels:
         severity: warning
-        image: secfeed:latest
-        name: secfeed-autonomous-shadow
+        image: ghcr.io/gitroomhq/postiz-app:v2.25.3
+        name: postiz
       exp_annotations:
-        summary: 'CPU高負荷: secfeed-autonomous-shadow'
-        description: secfeed-autonomous-shadow の CPU 使用率が 90%
+        summary: 'CPU 上限に張り付き: postiz'
+        description: 'postiz が自分の CPU 上限の 98% を 15 分以上使っている (CFS スロットル中)。再起動ループや暴走プロセスを疑う。
+          Runbook: docs/ops/monitoring.md#containercpusaturated'
+  - eval_time: 25m
+    alertname: ContainerCPUHeavyUnlimited
+    exp_alerts: []
+  # Only 3h of history: missing steps count as idle, so the 6h average is ~0.49.
+  - eval_time: 3h
+    alertname: ContainerCPUChronic
+    exp_alerts: []
+  - eval_time: 6h30m
+    alertname: ContainerCPUChronic
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        image: ghcr.io/gitroomhq/postiz-app:v2.25.3
+        name: postiz
+      exp_annotations:
+        summary: 'CPU 使用が慢性的に高い: postiz'
+        description: 'postiz の 6 時間平均が 0.98 コア。 再起動ループ (pm2 など) のように静かに続く負荷を疑う。
+          Runbook: docs/ops/monitoring.md#containercpuchronic'
+
+# secfeed replay: 1-core limit, 0.95 cores for 8 minutes during the 6-hourly feed fetch.
+# Healthy: the old HighCPUUsage fired here three times in a week; nothing may fire now.
+- interval: 1m
+  input_series:
+  - series: container_cpu_usage_seconds_total{image="secfeed-secfeed",name="secfeed"}
+    values: 0+6x30 237+57x7 642+6x29
+  - series: container_spec_cpu_quota{image="secfeed-secfeed",name="secfeed"}
+    values: 100000x70
+  - series: container_spec_cpu_period{image="secfeed-secfeed",name="secfeed"}
+    values: 100000x70
+  alert_rule_test:
+  - eval_time: 38m
+    alertname: ContainerCPUSaturated
+    exp_alerts: []
+  - eval_time: 45m
+    alertname: ContainerCPUSaturated
+    exp_alerts: []
+  - eval_time: 55m
+    alertname: ContainerCPUSaturated
+    exp_alerts: []
+  - eval_time: 45m
+    alertname: ContainerCPUChronic
+    exp_alerts: []
+
+# pgvector replay: no CPU limit (period only, no quota series), ~0.01 cores at rest with
+# 2.4-core bursts of 8 and 6 minutes at :20 and :35 every hour. Healthy batch work: neither the
+# unlimited rule (bursts < 15m) nor Chronic (6h average ~0.57) may fire.
+- interval: 1m
+  input_series:
+  - series: container_cpu_usage_seconds_total{image="pgvector/pgvector:pg17",name="utqhdk5bchawlvl5mwot6fsb"}
+    values: 0+0.6x20 156+144x7 1164.6+0.6x6 1312.2+144x5 2032.8+0.6x18 2044.2+0.6x19 2199.6+144x7 3208.2+0.6x6 3355.8+144x5 4076.4+0.6x18 4087.8+0.6x19 4243.2+144x7 5251.8+0.6x6 5399.4+144x5 6120+0.6x18 6131.4+0.6x19 6286.8+144x7 7295.4+0.6x6 7443+144x5 8163.6+0.6x18 8175+0.6x19 8330.4+144x7 9339+0.6x6 9486.6+144x5 10207.2+0.6x18 10218.6+0.6x19 10374+144x7 11382.6+0.6x6 11530.2+144x5 12250.8+0.6x18 12262.2+0.6x19 12417.6+144x7 13426.2+0.6x6 13573.8+144x5 14294.4+0.6x18
+  - series: container_spec_cpu_period{image="pgvector/pgvector:pg17",name="utqhdk5bchawlvl5mwot6fsb"}
+    values: 100000x420
+  alert_rule_test:
+  - eval_time: 28m
+    alertname: ContainerCPUHeavyUnlimited
+    exp_alerts: []
+  - eval_time: 3h28m
+    alertname: ContainerCPUHeavyUnlimited
+    exp_alerts: []
+  - eval_time: 6h45m
+    alertname: ContainerCPUChronic
+    exp_alerts: []
+  - eval_time: 6h45m
+    alertname: ContainerCPUSaturated
+    exp_alerts: []
+
+# Unlimited container at 2.5 cores for 20+ minutes fires ContainerCPUHeavyUnlimited. A container
+# with a 4-core quota at the same 2.5 cores is excluded (and is only at 62.5% of its own limit).
+- interval: 1m
+  input_series:
+  - series: container_cpu_usage_seconds_total{image="app:latest",name="unlimited"}
+    values: 0+150x40
+  - series: container_spec_cpu_period{image="app:latest",name="unlimited"}
+    values: 100000x40
+  - series: container_cpu_usage_seconds_total{image="app:latest",name="limited"}
+    values: 0+150x40
+  - series: container_spec_cpu_quota{image="app:latest",name="limited"}
+    values: 400000x40
+  - series: container_spec_cpu_period{image="app:latest",name="limited"}
+    values: 100000x40
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: ContainerCPUHeavyUnlimited
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: ContainerCPUHeavyUnlimited
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        image: app:latest
+        name: unlimited
+      exp_annotations:
+        summary: 'CPU 上限なしで高負荷: unlimited'
+        description: 'CPU 上限のない unlimited が 2.50 コアを 15 分以上使っている (ホスト 8 コアの 25% 超)。バッチの非効率か暴走を疑う。
+          Runbook: docs/ops/monitoring.md#containercpuheavyunlimited'
+  - eval_time: 25m
+    alertname: ContainerCPUSaturated
+    exp_alerts: []
