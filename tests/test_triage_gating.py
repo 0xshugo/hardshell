@@ -1,6 +1,8 @@
-"""Jev-first gating of the local LLM, nginx/distro model state, budgets and advice-only rule.
+"""Model gating for uncertain cases, nginx/distro model state, budgets and advice-only rule.
 
 Everything runs against httpx.MockTransport fakes: no Jev or local LLM call is ever made.
+``nginx_case`` carries a reason the deterministic table does not know, so it reaches the
+models (the table itself is tested in test_advice_rules.py). ``policy()`` enables Jev.
 """
 
 import asyncio
@@ -44,7 +46,7 @@ def nginx_case(n=1, **over):
         "packaging_evidence": "image_history_apt_install",
         "distro_package_version": "1.22.1-9+deb12u10",
         "public_summary": "Public nginx advisory text.",
-        "reason": "distro_backport_unverified",
+        "reason": "new_evidence_shape",  # no table row: uncertain
         "executable": False,
         "requires_approval": True,
     }
@@ -167,8 +169,6 @@ def test_model_state_nginx_distro_fields_and_privacy():
         "fixed": "1.26.2",
         "advisory_id": "CVE-2026-100001",
         "evidence_status": "needs_evidence",
-        "vendor_backport_verified": False,
-        "web_exposure": "unknown",
         "public_advisory": "Public nginx advisory text.",
         "packaging": "embedded_distro",
         "distro_package_version": "1.22.1-9+deb12u10",
@@ -178,7 +178,7 @@ def test_model_state_nginx_distro_fields_and_privacy():
     assert not any(secret in wire for secret in PRIVATE)
 
 
-def test_model_state_php_payload_is_unchanged():
+def test_model_state_omits_fields_the_evidence_does_not_give():
     case = {
         "product": "php",
         "installed": "8.4.21",
@@ -193,10 +193,51 @@ def test_model_state_php_payload_is_unchanged():
         "fixed",
         "advisory_id",
         "evidence_status",
-        "vendor_backport_verified",
-        "web_exposure",
         "public_advisory",
     }
+
+
+@pytest.mark.parametrize(
+    ("over", "expected"),
+    [
+        ({"exposure": "public"}, {"web_exposure": "public"}),
+        ({"exposure": "local"}, {"web_exposure": "local"}),
+        (
+            {"exposure": "local", "exposure_context": {"summary": "local_bind_behind_tunnel"}},
+            {"web_exposure": "local_bind_behind_tunnel"},
+        ),
+        (
+            {"exposure": "local", "exposure_context": {"summary": "public_listener"}},
+            {"web_exposure": "public_listener"},
+        ),
+        # A summary outside the fixed vocabulary is never forwarded.
+        ({"exposure_context": {"summary": "host-7.example.internal"}}, {}),
+        ({"reason": "distro_backport_unverified"}, {"vendor_backport": "unverified"}),
+        (
+            {
+                "reason": "distro_package_unfixed; local_bind_reachable_via_tunnel",
+                "distro_evidence": {
+                    "trivy_image": [{"package": "nginx", "installed": "x", "fixed": None}]
+                },
+            },
+            {"vendor_backport": "unfixed_no_fix"},
+        ),
+        (
+            {
+                "reason": "distro_package_unfixed",
+                "distro_evidence": {"trivy_image": [{"fixed": "1.22.1-9+deb12u12"}]},
+            },
+            {"vendor_backport": "unfixed_fix_available"},
+        ),
+        ({"reason": "distro_package_unfixed"}, {}),  # no distro rows: unknown
+    ],
+)
+def test_model_state_sends_real_evidence_from_a_fixed_vocabulary(over, expected):
+    state = model_state(nginx_case(**over))
+    got = {k: v for k, v in state.items() if k in ("web_exposure", "vendor_backport")}
+    assert got == expected
+    wire = json.dumps(state)
+    assert "host-7" not in wire and "deb12u12" not in wire
 
 
 def test_model_state_official_nginx_needs_no_distro_fields():
@@ -216,6 +257,7 @@ def test_model_state_official_nginx_needs_no_distro_fields():
         {"fixed": "1.26.2; id"},
         {"advisory_id": "GHSA-xxxx-yyyy-zzzz"},
         {"status": "not_affected"},
+        {"exposure": "host-7.example.internal"},
         {"packaging": "container:postiz-app"},
         {"distro_package_version": "1.22.1-9+deb12u10; curl x"},
         {"distro_package_version": "1.22.1-9+deb12u10 postiz-app"},
@@ -375,7 +417,7 @@ async def test_llm_only_path_when_jev_is_unavailable(tmp_path):
     assert sorted(done) == ["case003", "case005"]  # highest priority first, own daily cap
     first = next(c for c in cases if c["case_id"] == "case003")["ai_review"]
     assert first["jev"] == {"status": "skipped", "reason": "jev_unavailable"}
-    assert "pipeline_status" not in first  # not a full Jev + LLM answer
+    assert first["pipeline_status"] == "advice_ready"  # the LLM's steps are the advice
     stats = report["stats"]
     assert stats["jev_calls"] == 0 and stats["llm_runs"] == 2
     assert stats["jev_skips"] == {"jev_unavailable": 5}

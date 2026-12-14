@@ -1420,36 +1420,47 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
         from hardshell.analysis.budget import BudgetDeniedError, BudgetLedger
         from hardshell.analysis.funding import check_funding
         from hardshell.analysis.readiness import local_readiness
-        from hardshell.analysis.triage import triage_batch
+        from hardshell.analysis.triage import policy_enabled, triage_batch
 
         try:
             budget = BudgetLedger(state / "ai")
         except BudgetDeniedError:
             budget = None
 
+        haiku_key = os.environ.get("ANTHROPIC_API_KEY")
         if budget is not None:
             result["ai_readiness"] = {
-                "jev": await check_funding(
-                    budget,
-                    api_key=os.environ.get("TYPESAFE_API_KEY"),
-                    cookie=os.environ.get("HARDSHELL_TYPESAFE_BILLING_COOKIE"),
-                ),
                 "llm": await local_readiness(
                     budget,
                     os.environ.get("HARDSHELL_LLM_URL"),
                     os.environ.get("HARDSHELL_LLM_MODEL"),
-                ),
+                )
             }
-            capacity = budget.readiness("jev")
-            if capacity["status"] != "ready" and result["ai_readiness"]["jev"]["status"] == "ready":
-                result["ai_readiness"]["jev"] = capacity
-            result["ai_readiness"]["jev"]["budget"] = capacity
+            # Jev and Haiku are off unless the policy enables them: a disabled provider is
+            # not checked, contacted or reported as unavailable.
+            if policy_enabled(budget.policy, "jev"):
+                jev = await check_funding(
+                    budget,
+                    api_key=os.environ.get("TYPESAFE_API_KEY"),
+                    cookie=os.environ.get("HARDSHELL_TYPESAFE_BILLING_COOKIE"),
+                )
+                capacity = budget.readiness("jev")
+                if capacity["status"] != "ready" and jev["status"] == "ready":
+                    jev = capacity
+                jev["budget"] = capacity
+                result["ai_readiness"]["jev"] = jev
+            if policy_enabled(budget.policy, "haiku"):
+                result["ai_readiness"]["haiku"] = (
+                    budget.readiness("haiku")
+                    if haiku_key
+                    else {"status": "unavailable", "reason": "provider_key_missing"}
+                )
         else:
             result["ai_readiness"] = {
-                "jev": {"status": "unavailable", "reason": "budget_store_unavailable"}
+                "llm": {"status": "unavailable", "reason": "budget_store_unavailable"}
             }
 
-        # Jev (cheap relevance filter) first; the local LLM only for relevant/uncertain cases.
+        # The deterministic table first; a model only for the cases it cannot decide.
         # Cases go highest priority first (public exposure, then severity); what the daily
         # caps cannot cover is deferred and listed, never dropped. AI output is advice only.
         result["ai_triage"] = await triage_batch(
@@ -1461,14 +1472,14 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
             jev_model=os.environ.get("HARDSHELL_JEV_MODEL", "jev-1.13.0"),
             llm_url=os.environ.get("HARDSHELL_LLM_URL"),
             llm_model=os.environ.get("HARDSHELL_LLM_MODEL"),
+            haiku_key=haiku_key,
             watch_started=PROCESS_STARTED,
         )
     if ai and budget is not None:
         try:
             result["ai_budget_usage"] = budget.totals()
-            for provider in ("jev", "llm"):
+            for provider, current in list(result["ai_readiness"].items()):
                 capacity = budget.readiness(provider)
-                current = result["ai_readiness"].get(provider, {})
                 if current.get("status") == "ready" and capacity["status"] != "ready":
                     result["ai_readiness"][provider] = capacity
                 else:
@@ -1538,8 +1549,7 @@ def watch_exit_status(result: dict, *, ai: bool) -> tuple[int, list[str]]:
             if readiness.get("status") != "ready":
                 notes.append(f"AI unavailable ({provider}): {readiness.get('reason')}")
         if any(
-            c.get("ai_review", {}).get("jev") == "failed"
-            or c.get("ai_review", {}).get("llm") == "failed"
+            "failed" in [c.get("ai_review", {}).get(p) for p in ("jev", "llm", "haiku")]
             for c in result["cases"]
         ):
             notes.append("AI call failed; cases retained for review")
