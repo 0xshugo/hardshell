@@ -237,12 +237,13 @@ def count(value: Any, path: str) -> int:
     return value
 
 
-def _number(value: Any, path: str, low: float, high: float, kind: str) -> float:
+def _number(value: Any, path: str, low: float, high: float, kind: str, digits: int = 4) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise _fail(path, kind)
-    if not math.isfinite(value) or not low <= value <= high:
+    # Bounds first: a huge int would overflow math.isfinite and float().
+    if not low <= value <= high or not math.isfinite(value):
         raise _fail(path, kind)
-    return round(float(value), 4)
+    return round(float(value), digits)
 
 
 def rate(value: Any, path: str) -> float:
@@ -258,11 +259,7 @@ def days(value: Any, path: str) -> float:
 
 
 def usd(value: Any, path: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise _fail(path, "usd")
-    if not math.isfinite(value) or not 0 <= value <= MAX_USD:
-        raise _fail(path, "usd")
-    return round(float(value), 6)
+    return _number(value, path, 0.0, MAX_USD, "usd", 6)
 
 
 def _pattern(regex: re.Pattern[str], kind: str, max_len: int = 64) -> Validator:
@@ -410,7 +407,9 @@ def map_of(key: Validator, val: Validator, max_items: int) -> Validator:
     def check(value: Any, path: str) -> dict[Any, Any]:
         if not isinstance(value, Mapping) or len(value) > max_items:
             raise _fail(path, "map")
-        return {key(k, f"{path}<key>"): val(v, f"{path}.{k}") for k, v in sorted(value.items())}
+        # Validate every key before sorting: mixed key types cannot be compared.
+        items = [(key(k, f"{path}<key>"), v) for k, v in value.items()]
+        return {k: val(v, f"{path}.{k}") for k, v in sorted(items)}
 
     return check
 

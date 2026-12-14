@@ -80,6 +80,9 @@ ADVERSARIAL = [
     ("count", 1.5),
     ("count", "3"),
     ("count", 10**12),
+    ("count", 10**400),
+    ("share", 10**400),
+    ("share", -(10**400)),
     ("share", 1.01),
     ("share", math.nan),
     ("share", math.inf),
@@ -127,6 +130,15 @@ def test_map_keys_are_validated_too() -> None:
     assert r.redact({"trivy": 3, "grype": 0}, spec) == {"grype": 0, "trivy": 3}
     with pytest.raises(r.RedactionError):
         r.redact({"trivy /home/shugo": 3}, spec)
+    # Mixed key types are rejected, not a TypeError from sorting.
+    with pytest.raises(r.RedactionError):
+        r.redact({"trivy": 3, 1: 2}, spec)
+
+
+@pytest.mark.parametrize("check", [r.rate, r.seconds, r.days, r.usd, r.count])
+def test_huge_numbers_raise_redaction_error(check) -> None:
+    with pytest.raises(r.RedactionError):
+        check(10**400, "$")
 
 
 def test_non_mapping_and_non_string_keys_fail() -> None:
