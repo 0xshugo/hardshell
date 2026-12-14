@@ -239,3 +239,31 @@ python3 -I scripts/release/prepare_release.py --open-pr   # branch release/vX.Y.
 Cadence: the bot runs `--open-pr` from its workspace checkout on the first weekday of each
 month. Fixes then reach a release within a month, which is what `upstream_fixes_shipped`,
 `signal_to_release_days` and `unreleased_fix_age_days` (§6) measure.
+
+## 6. Upstream review records
+
+`scripts/rsi/upstream_metrics.py` prints the six upstream records defined in
+[`rsi/security-check-vps.md` §1.5](rsi/security-check-vps.md#15-upstream-feedback-review-records)
+(`ops_issues_filed`, `upstream_fixes_shipped`, `signal_to_release_days`,
+`unreleased_fix_age_days`, `biz_requirements_raised`, `evidence_pack_coverage`). They are review
+records next to §1.4, not §1 scores. Ledger entry: `rsi-20261215-002`.
+
+```sh
+python3 -I scripts/rsi/upstream_metrics.py \
+  --queue "$HOME/feedback/feedback-queue.jsonl" --evidence "$HOME/feedback/evidence" \
+  --out "$HOME/rsi-upstream"
+```
+
+## 7. Running the loop (bot)
+
+| When | Command |
+|---|---|
+| Daily, after `score_report.py` | `feedback_queue.py --scores … --selfeval … --merged-prs gh` |
+| Daily, after the queue | `filer.py --apply` (at most 5 new issues; nothing while the Stop Switch exists) |
+| Last day of the month | `evidence_pack.py … --out "$HOME/feedback/evidence"` |
+| First weekday of the month | `scripts/release/prepare_release.py --open-pr` |
+| Monday review | `scripts/rsi/upstream_metrics.py …` next to the §1.4 checks |
+
+Before the first real run the owner creates the labels `ops-origin`, `missed-detection` and
+`install-friction` in `0xshugo/hardshell`; until then a filer run with a labelled row stops at the
+first issue (exit 1) and files nothing more.

@@ -172,6 +172,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **RSI upstream review records** (2026-12-15): spec §1.5 adds six review records next to §1.4
+  (`ops_issues_filed`, `upstream_fixes_shipped`, `signal_to_release_days`,
+  `unreleased_fix_age_days`, `biz_requirements_raised`, `evidence_pack_coverage`), printed by
+  `scripts/rsi/upstream_metrics.py`. They are not §1 scores. Ledger: `rsi-20261215-002`
+  (proposed, medium).
 - **Monthly release preparation** (2026-12-15): `scripts/release/prepare_release.py` moves the
   Unreleased changelog into the next minor version, bumps `pyproject.toml`, `__version__` and
   `uv.lock`, and with `--open-pr` opens the release PR listing the merged PRs since the last tag.
