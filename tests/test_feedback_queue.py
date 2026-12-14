@@ -217,13 +217,69 @@ def test_release_marks_held_fixes_released(tmp_path: Path) -> None:
 
 def test_tampered_queue_stops_the_run(tmp_path: Path) -> None:
     rows = run(tmp_path).rows
-    rows[0] = {**rows[0], "redacted_summary": "leaked 203.0.113.9"}
-    with pytest.raises(r.RedactionError):
-        run(tmp_path, existing=rows)
-    rows = run(tmp_path).rows
     rows[0] = {**rows[0], "hostname": "web-1"}
     with pytest.raises(r.RedactionError, match="unknown_field"):
         run(tmp_path, existing=rows)
+    rows = run(tmp_path).rows
+    rows[0] = {**rows[0], "redacted_summary": "leaked 203.0.113.9"}
+    with pytest.raises(r.RedactionError):
+        run(tmp_path, existing=rows)
+
+
+def test_unfiled_text_is_always_rerendered_from_evidence(tmp_path: Path) -> None:
+    rows = run(tmp_path).rows
+    original = rows[0]["redacted_summary"]
+    rows[0] = {**rows[0], "redacted_summary": "Customer Acme has an unpaid balance."}
+    again = run(tmp_path, existing=rows).rows
+    assert again[0]["redacted_summary"] == original
+    with pytest.raises(r.RedactionError, match="text_not_from_template"):
+        fq.check_row(rows[0])
+
+
+def test_held_row_takes_a_grown_count_on_the_same_day(tmp_path: Path) -> None:
+    first = run(tmp_path, selfeval=SELFEVAL)
+    more = [*SELFEVAL, {"date": "2026-12-14", "missed_proactive": 2}]
+    second = run(tmp_path, existing=first.rows, selfeval=more)
+    missed = by_signal(second)["missed_proactive"]
+    assert len(missed) == 1
+    assert missed[0]["evidence"] == {"missed": 3}
+    assert "3 item(s)" in missed[0]["redacted_summary"]
+
+
+def test_release_by_ancestry_beats_timestamps(tmp_path: Path) -> None:
+    prs = [
+        # merged before the tag time but not in the tag (release cut from an older commit)
+        {
+            "number": 118,
+            "title": "fix(opsd): b",
+            "mergedAt": "2026-11-20T00:00:00Z",
+            "mergeCommit": {"oid": "a" * 40},
+        },
+        # merged after the tag time but contained in it
+        {
+            "number": 119,
+            "title": "fix(opsd): c",
+            "mergedAt": "2026-12-01T00:00:00Z",
+            "mergeCommit": {"oid": "b" * 40},
+        },
+        # no merge commit known: falls back to time
+        {"number": 120, "title": "fix(opsd): d", "mergedAt": "2026-11-20T00:00:00Z"},
+    ]
+    inside = {"a" * 40: False, "b" * 40: True}
+    result = fq.Result(rows=[])
+    fq.generate(
+        existing=[],
+        scores=[],
+        selfeval=[],
+        prs=prs,
+        alerts=None,
+        release=RELEASE,
+        now=NOW,
+        result=result,
+        contains=inside.get,
+    )
+    held = {row["evidence"]["pr"] for row in by_signal(result)["unreleased_fix"]}
+    assert held == {118}
 
 
 def test_alerts_file_is_summarised_like_score_report(tmp_path: Path) -> None:
@@ -243,6 +299,19 @@ def test_alerts_file_is_summarised_like_score_report(tmp_path: Path) -> None:
     rows = by_signal(result)["chronic_alert"]
     assert rows[0]["evidence"]["episodes_7d"] == 3
     assert rows[0]["evidence"]["severity"] == "critical"
+
+
+def test_alert_episodes_are_counted_per_series(tmp_path: Path) -> None:
+    base = 1_765_000_000
+    series = [
+        {
+            "metric": {"alertname": "HardshellFeedGaps", "severity": "warning", "i": str(i)},
+            "values": [[base, "1"], [base + 300, "1"]],
+        }
+        for i in range(3)
+    ]
+    summary = fq.summarize_alerts({"data": {"result": series}}, NOW)
+    assert summary["by_alert"][0]["episodes"] == 3
 
 
 def test_main_writes_the_queue_0600_and_refuses_production(tmp_path: Path, capsys) -> None:

@@ -260,17 +260,46 @@ def dedupe(signal: str, parts: Iterable[str]) -> str:
     return hashlib.sha256("|".join((signal, *parts)).encode()).hexdigest()[:12]
 
 
-def build_row(sig: Signal, prs_prefix: str = "#") -> dict[str, Any]:
-    title_t, body_t, spec = TEMPLATES[sig.signal]
-    fields = dict(sig.fields)
-    shown = dict(fields)
-    if "prs" in shown:
-        shown["prs"] = [
-            f"{prs_prefix}{n}" for n in r.list_of(r.issue_number, 20)(shown["prs"], "prs")
-        ]
+def template_fields(signal: str, evidence: dict[str, Any]) -> dict[str, Any]:
+    """The template values of a signal, derived only from its validated evidence."""
+    if signal == "install_friction":
+        prs = r.list_of(r.issue_number, 20)(evidence.get("prs"), "evidence.prs")
+        return {
+            "scope": evidence.get("scope"),
+            "count": len(prs),
+            "window": FRICTION_WINDOW_DAYS,
+            "prs": [f"#{n}" for n in prs],
+        }
+    return dict(evidence)
+
+
+def render_texts(signal: str, evidence: dict[str, Any]) -> tuple[str, str]:
+    """Title and summary rendered from the fixed templates and the row's evidence.
+
+    This is the only text a row can carry: the filer re-renders it and refuses a row whose
+    stored text differs, so an edited queue cannot smuggle free text out.
+    """
+    title_t, body_t, spec = TEMPLATES[signal]
+    fields = template_fields(signal, r.redact(evidence, EVIDENCE_SPEC, "evidence"))
+    if signal == "install_friction":
         spec = {**spec, "prs": r.list_of(_pr_ref, 20)}
-    title = r.render(title_t, {k: spec[k] for k in _names(title_t)}, _pick(shown, title_t))
-    body = r.render(body_t, spec, shown)
+    title = r.render(title_t, {k: spec[k] for k in _names(title_t)}, _pick(fields, title_t))
+    body = r.render(body_t, spec, fields)
+    return title, body
+
+
+def check_row(row: Any, path: str = "$row") -> dict[str, Any]:
+    """ROW_SPEC plus: the title and summary are exactly the rendering of the evidence."""
+    clean = r.redact(row, ROW_SPEC, path)
+    if (clean["title"], clean["redacted_summary"]) != render_texts(
+        clean["signal"], clean["evidence"]
+    ):
+        raise r.RedactionError(f"untrusted_export:{path}:text_not_from_template")
+    return clean
+
+
+def build_row(sig: Signal) -> dict[str, Any]:
+    title, body = render_texts(sig.signal, sig.evidence)
     status = "proposed" if sig.destination in FILABLE else "held"
     row = {
         "schema": SCHEMA,
@@ -287,7 +316,7 @@ def build_row(sig: Signal, prs_prefix: str = "#") -> dict[str, Any]:
         "issue": None,
         "filed_at": None,
     }
-    return r.redact(row, ROW_SPEC)
+    return check_row(row)
 
 
 def _pr_ref(value: Any, path: str) -> str:
@@ -453,32 +482,32 @@ def score_signals(day: str, record: dict[str, Any]) -> list[Signal]:
 
 
 def summarize_alerts(response: Any, now: datetime) -> dict[str, Any]:
-    """by_alert from a Prometheus query_range response (same counting as score_report)."""
+    """by_alert from a Prometheus query_range response, counted like score_report.
+
+    Episodes are counted per series (label set) and then summed per alert name and severity.
+    """
     result = response["data"]["result"]
     step = 300
-    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    series_stamps = []
     for series in result:
-        labels = series["metric"]
-        key = (labels.get("alertname", "unknown"), labels.get("severity", "none"))
         stamps = sorted(float(sample[0]) for sample in series["values"])
-        if len(stamps) > 1:
-            step = min(
-                step, int(min(b - a for a, b in zip(stamps, stamps[1:], strict=False)) or 300)
-            )
+        gaps = [b - a for a, b in zip(stamps, stamps[1:], strict=False) if b > a]
+        if gaps:
+            step = min(step, int(min(gaps)))
+        series_stamps.append((series["metric"], stamps))
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for labels, stamps in series_stamps:
+        key = (labels.get("alertname", "unknown"), labels.get("severity", "none"))
         group = groups.setdefault(
-            key, {"alertname": key[0], "severity": key[1], "episodes": 0, "stamps": []}
+            key, {"alertname": key[0], "severity": key[1], "episodes": 0, "firing_seconds": 0}
         )
-        group["stamps"].extend(stamps)
-    by_alert = []
-    for group in groups.values():
-        stamps = sorted(group.pop("stamps"))
-        episodes, previous = 0, None
+        previous = None
         for stamp in stamps:
             if previous is None or stamp - previous > step * 1.5:
-                episodes += 1
+                group["episodes"] += 1
             previous = stamp
-        by_alert.append({**group, "episodes": episodes, "firing_seconds": len(stamps) * step})
-    return {"by_alert": by_alert}
+        group["firing_seconds"] += len(stamps) * step
+    return {"by_alert": list(groups.values())}
 
 
 def selfeval_signals(rows: list[Any], now: datetime) -> list[Signal]:
@@ -551,7 +580,7 @@ def selfeval_signals(rows: list[Any], now: datetime) -> list[Signal]:
     return out
 
 
-def pr_signals(prs: list[Any], release: tuple[str, datetime] | None, now: datetime) -> list[Signal]:
+def pr_signals(prs: list[Any], released: set[int], now: datetime) -> list[Signal]:
     out = []
     fixes: list[tuple[datetime, int, str | None]] = []
     for pr in prs:
@@ -565,7 +594,7 @@ def pr_signals(prs: list[Any], release: tuple[str, datetime] | None, now: dateti
             continue
         fixes.append((merged, number, match.group("scope")))
     for merged, number, _scope in fixes:
-        if release is not None and merged <= release[1]:
+        if number in released:
             continue
         fields = {"pr": number, "merged": files.jst_date(merged)}
         out.append(
@@ -637,6 +666,26 @@ def latest_release(
         return None
 
 
+def tag_contains(repo: Path, tag: str, run: Callable[..., Any] = subprocess.run):
+    """``contains(oid)``: True/False by git ancestry, None when git cannot tell."""
+
+    def contains(oid: str) -> bool | None:
+        if not re.fullmatch(r"[0-9a-f]{40}", oid):
+            return None
+        try:
+            done = run(
+                ["git", "-C", str(repo), "merge-base", "--is-ancestor", oid, tag],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return {0: True, 1: False}.get(done.returncode)
+
+    return contains
+
+
 def fetch_merged_prs(run: Callable[..., Any] = subprocess.run) -> list[Any]:
     done = run(
         [
@@ -650,7 +699,7 @@ def fetch_merged_prs(run: Callable[..., Any] = subprocess.run) -> list[Any]:
             "--limit",
             "200",
             "--json",
-            "number,title,mergedAt",
+            "number,title,mergedAt,mergeCommit",
         ],
         capture_output=True,
         text=True,
@@ -681,29 +730,50 @@ def merge(existing: list[dict[str, Any]], signals: list[Signal], result: Result)
             result.added += 1
             continue
         old["first_seen"] = min(old["first_seen"], row["first_seen"])
-        if row["last_seen"] > old["last_seen"]:
-            old["last_seen"] = row["last_seen"]
-            if old["status"] in ("proposed", "held"):
-                old["title"] = row["title"]
-                old["redacted_summary"] = row["redacted_summary"]
-                old["evidence"] = row["evidence"]
-            result.updated += 1
+        if row["last_seen"] < old["last_seen"]:
+            continue
+        # Same or later observation: an unfiled row takes the newest evidence (a count can
+        # grow within the same week or month); a filed row keeps the text that was filed.
+        changed = row["last_seen"] > old["last_seen"]
+        old["last_seen"] = row["last_seen"]
+        if old["status"] in ("proposed", "held") and old["evidence"] != row["evidence"]:
+            old["title"] = row["title"]
+            old["redacted_summary"] = row["redacted_summary"]
+            old["evidence"] = row["evidence"]
+            changed = True
+        result.updated += changed
     result.rows = [by_key[k] for k in order]
 
 
-def mark_released(
-    rows: list[dict[str, Any]], prs: list[Any], release: tuple[str, datetime] | None
-) -> None:
-    """Held fix rows whose pull request was merged no later than the latest tag."""
+def released_prs(
+    prs: list[Any],
+    release: tuple[str, datetime] | None,
+    contains: Callable[[str], bool | None] | None = None,
+) -> set[int]:
+    """Numbers of merged PRs that the latest release tag contains.
+
+    By ancestry when the PR's merge commit is known (``contains(oid)``); by comparing the
+    merge time with the tag's commit time only when ancestry cannot be checked.
+    """
     if release is None:
-        return
-    released = set()
+        return set()
+    out = set()
     for pr in prs:
         try:
-            if files.parse_time(pr["mergedAt"]) <= release[1]:
-                released.add(pr["number"])
-        except (KeyError, TypeError, ValueError):
+            number = r.issue_number(pr["number"], "pr")
+            oid = (pr.get("mergeCommit") or {}).get("oid")
+            inside = contains(oid) if contains and isinstance(oid, str) else None
+            if inside is None:
+                inside = files.parse_time(pr["mergedAt"]) <= release[1]
+        except (KeyError, TypeError, ValueError, AttributeError):
             continue
+        if inside:
+            out.add(number)
+    return out
+
+
+def mark_released(rows: list[dict[str, Any]], released: set[int]) -> None:
+    """Held fix rows whose pull request is in the latest release tag."""
     for row in rows:
         if (
             row["signal"] == "unreleased_fix"
@@ -723,19 +793,27 @@ def generate(
     release: tuple[str, datetime] | None,
     now: datetime,
     result: Result,
+    contains: Callable[[str], bool | None] | None = None,
 ) -> Result:
     checked = []
     for i, row in enumerate(existing):
-        checked.append(r.redact(row, ROW_SPEC, f"$queue[{i}]"))  # a bad queue stops the run
+        clean = r.redact(row, ROW_SPEC, f"$queue[{i}]")  # a bad queue stops the run
+        if clean["status"] in ("proposed", "held"):
+            # Unfiled text is always derived from the evidence, never kept as stored.
+            clean["title"], clean["redacted_summary"] = render_texts(
+                clean["signal"], clean["evidence"]
+            )
+        checked.append(clean)
+    released = released_prs(prs, release, contains)
     signals: list[Signal] = []
     for day, record in scores:
         signals.extend(score_signals(day, record))
     if alerts is not None:
         signals.extend(alert_signals(files.jst_date(now), summarize_alerts(alerts, now)))
     signals.extend(selfeval_signals(selfeval, now))
-    signals.extend(pr_signals(prs, release, now))
+    signals.extend(pr_signals(prs, released, now))
     merge(checked, signals, result)
-    mark_released(result.rows, prs, release)
+    mark_released(result.rows, released)
     return result
 
 
@@ -773,6 +851,7 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
             if release is None:
                 result.gaps.append("release tag: none found")
             generate(
+                contains=tag_contains(args.repo, release[0]) if release else None,
                 existing=existing,
                 scores=scores,
                 selfeval=selfeval,

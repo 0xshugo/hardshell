@@ -68,7 +68,7 @@ python3 -I scripts/feedback/feedback_queue.py \
   --queue    "$HOME/feedback/feedback-queue.jsonl" \
   --scores   "$HOME/rsi/scores" \
   --selfeval "$HOME/rsi/selfeval.jsonl" \
-  --merged-prs gh            # or a file from: gh pr list --state merged --json number,title,mergedAt
+  --merged-prs gh  # or a file: gh pr list --state merged --json number,title,mergedAt,mergeCommit
 # optional: --alerts FILE (Prometheus query_range JSON for ALERTS{alertstate="firing"})
 #           --dry-run (print the rows, write nothing)
 ```
@@ -102,10 +102,15 @@ Rules:
 - A value that fails redaction drops that one row; the run prints `rejected` counts by signal and
   reason on stderr. Alert names that are no longer in the rules (for example the removed
   `HighCPUUsage`) are rejected this way.
-- An existing row keeps its `status`, `issue` and `first_seen`. Only `proposed` and `held` rows
-  get new text; a filed row keeps the text that was filed. A signal is filed once per dedupe key.
-- Every existing row is validated again on each run. If one fails (a hand edit, a leak), the run
-  stops with exit 3 and does not rewrite the file.
+- An existing row keeps its `status`, `issue` and `first_seen`. `proposed` and `held` rows take
+  the newest evidence (also when a count grows on the same day), and their title and summary are
+  always re-rendered from the evidence, never kept as stored; a filed row keeps the text that was
+  filed. A signal is filed once per dedupe key.
+- Every existing row is validated again on each run. If one fails (an unknown field, a value of
+  the wrong kind, a leak), the run stops with exit 3 and does not rewrite the file.
+- A fix PR counts as released when its merge commit is an ancestor of the latest `v*` tag
+  (`git merge-base --is-ancestor`); only when the merge commit is unknown is the merge time
+  compared with the tag's commit time.
 - The queue is written atomically with mode 0600 and never under production paths.
 
 Exit status: 0 written (gaps and rejected rows included), 2 bad input or path, 3 the existing
