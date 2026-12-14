@@ -8,6 +8,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A leftover opsd drop-in no longer hides `/home` unnoticed** (2026-12-14): with the current
+  unit the legacy `60-home-mode.conf` leaves `/home` an empty tmpfs (the cause of
+  `runner_not_found`). `install-hardshell-opsd.sh` removes it (or stops if its content differs),
+  and `--verify` fails on `sandbox_needed_paths`. Needs the new wheel and a reinstall.
 - **Reinstalling hardshell-opsd no longer lets a queued request run mid-install** (2026-12-13):
   `install-hardshell-opsd.sh` wrote new helpers before `daemon-reload` had finished, and a queued
   `runner-prune` ran them under the old unit and failed with `runner_not_found`. The installer now

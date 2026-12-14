@@ -52,6 +52,8 @@ DEFAULT_TIMER_UNIT = "hardshell-opsd.timer"
 DEFAULT_RECEIPT = Path("/var/lib/hardshell-opsd/hardening-receipt.json")
 # setgid keeps new result files in hardshell-ops-req (tests patch it where setgid is blocked).
 RESULTS_MODE = 0o2750
+# The tree the runner-prune helper works in (RUNNER_DIR default in opsd-runner-prune.sh).
+RUNNER_DIR = "/home/runner-user/actions-runner"
 
 
 def _dir_state(path: Path) -> tuple[int, int, int] | str:
@@ -347,6 +349,67 @@ def home_sandbox_problems(props: Mapping[str, str | None], script: str) -> list[
     return problems
 
 
+def _bind_destination(entry: str) -> str:
+    """``[-+]source[:destination[:options]]`` as ``systemctl show`` prints BindPaths."""
+    parts = entry.lstrip("-+").split(":")
+    return parts[1] if len(parts) > 1 and parts[1] else parts[0]
+
+
+def hidden_path_problems(props: Mapping[str, str | None], paths: Sequence[str]) -> list[str]:
+    """Needed paths the sandbox replaces with an empty tree and no bind mount brings back.
+
+    ``TemporaryFileSystem=`` and ``ProtectHome=yes|tmpfs`` hide what the host has there
+    (``ReadWritePaths=`` does not bring it back). The deepest mount covering a path decides,
+    so a ``BindPaths=``/``BindReadOnlyPaths=`` at or below the hiding directory exposes it.
+    """
+    protect = (props.get("ProtectHome") or "").strip()
+    bound = [
+        _bind_destination(entry)
+        for name in ("BindPaths", "BindReadOnlyPaths")
+        for entry in (props.get(name) or "").split()
+    ]
+    problems = []
+    for path in paths:
+        hiders: dict[str, str] = {}
+        if protect in ("yes", "tmpfs"):
+            for base in ("/home", "/root", "/run/user"):
+                if _covers(base, path):
+                    hiders[base] = f"ProtectHome={protect}"
+        for entry in (props.get("TemporaryFileSystem") or "").split():
+            base = entry.partition(":")[0]
+            if _covers(base, path):
+                hiders[base] = f"TemporaryFileSystem={entry}"
+        if not hiders:
+            continue
+        deepest = max(hiders, key=lambda base: len(Path(base).parts))
+        depth = len(Path(deepest).parts)
+        if any(_covers(dst, path) and len(Path(dst).parts) >= depth for dst in bound):
+            continue
+        problems.append(f"{path} is hidden by {hiders[deepest]} with no BindPaths")
+    return problems
+
+
+def check_sandbox_needed_paths(config: OpsdConfig, unit: str, runner: Runner) -> Check:
+    """The unit's effective properties (drop-ins included) leave the verbs' paths visible.
+
+    Static on purpose: it holds even when the ``systemd-run`` probe cannot run, and it
+    covers the runner directory, which the script-chain probe never looks at.
+    """
+    names = ("ProtectHome", "TemporaryFileSystem", "BindPaths", "BindReadOnlyPaths")
+    props = {name: _show(unit, name, runner) for name in names}
+    paths = [config.monitoring_script, RUNNER_DIR]
+    problems = [
+        f"systemctl show {name} failed" for name, value in props.items() if value is None
+    ] or hidden_path_problems(props, paths)
+    detail = "apply-monitoring.sh and the runner directory are visible to the unit"
+    if problems:
+        hint = f"look for a drop-in: systemctl cat {unit}; docs/ops/ops-request-queue.md 7.1"
+        detail = f"{'; '.join(problems)} ({hint})"
+    return Check(
+        "sandbox_needed_paths", not problems, detail, {"paths": paths, "properties": props}
+    )
+
+
 def script_chain_report(
     config_path: Path,
     *,
@@ -489,6 +552,7 @@ def build_receipt(
             check_stop_paths(config, unit, runner),
             check_audit_log(config, runner),
             check_executables(config, ident, trusted_uids, script_ceiling=script_ceiling),
+            check_sandbox_needed_paths(config, unit, runner),
             check_sandbox_script_chain(config, config_path, unit, runner),
         ]
     ok = all(c.ok for c in checks)
