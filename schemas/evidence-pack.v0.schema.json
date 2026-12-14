@@ -67,8 +67,8 @@
       "additionalProperties": false,
       "required": [
         "verified_defense_outcomes",
-        "mttd_seconds",
-        "mttr_seconds",
+        "mttd_hours",
+        "mttr_hours",
         "false_positive_rate",
         "cost_per_case_usd",
         "owner_burden_per_week"
@@ -105,7 +105,7 @@
             }
           ]
         },
-        "mttd_seconds": {
+        "mttd_hours": {
           "oneOf": [
             {
               "$ref": "#/$defs/unknown"
@@ -120,23 +120,24 @@
               ],
               "properties": {
                 "value": {
-                  "type": "number",
+                  "type": "integer",
                   "minimum": 0,
-                  "description": "median, seconds"
+                  "description": "median, whole hours"
                 },
                 "max": {
-                  "type": "number",
-                  "minimum": 0
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "whole hours"
                 },
                 "sample": {
                   "type": "integer",
-                  "minimum": 0
+                  "minimum": 3
                 }
               }
             }
           ]
         },
-        "mttr_seconds": {
+        "mttr_hours": {
           "oneOf": [
             {
               "$ref": "#/$defs/unknown"
@@ -151,17 +152,18 @@
               ],
               "properties": {
                 "value": {
-                  "type": "number",
+                  "type": "integer",
                   "minimum": 0,
-                  "description": "median, seconds"
+                  "description": "median, whole hours"
                 },
                 "max": {
-                  "type": "number",
-                  "minimum": 0
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "whole hours"
                 },
                 "sample": {
                   "type": "integer",
-                  "minimum": 0
+                  "minimum": 3
                 }
               }
             }
@@ -316,6 +318,7 @@
             "no_receipt_in_period",
             "no_case_history",
             "no_advisory_publication_time",
+            "sample_below_3",
             "no_verified_receipt_linked_to_a_case",
             "no_label_source",
             "no_label_in_period",

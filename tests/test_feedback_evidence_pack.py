@@ -38,7 +38,33 @@ CASES = [
         "asset_id": "db-7",
         "ai_review": {"status": "deferred", "reason": "evidence_incomplete"},
     },
+    {
+        "case_id": "c4",
+        "advisory_id": "CVE-2026-4444",
+        "asset_id": "web-1.example.com/app",
+        "advisory_published_at": "2026-12-01T00:00:00Z",
+    },
+    {
+        "case_id": "c5",
+        "advisory_id": "CVE-2026-5555",
+        "asset_id": "web-1.example.com/app",
+        "advisory_published_at": "2026-11-30T00:00:00Z",
+    },
 ]
+TIMED = ["c1", "c4", "c5"]
+
+
+def done(advisory: str, verified: str) -> dict:
+    return {
+        "schema_version": 1,
+        "advisory_id": advisory,
+        "asset_id": "web-1.example.com/app",
+        "status": "completed",
+        "verified_at": verified,
+        "after": {"image_digest": "sha256:" + "a" * 64},
+    }
+
+
 EARLY_WARNING = {
     "generated_at": "2026-12-19T22:00:00Z",
     "cases": CASES,
@@ -65,6 +91,8 @@ RECEIPTS = [
         "verified_at": None,
     },
     {"schema_version": 1, "status": "completed", "verified_at": "2026-11-02T00:00:00Z"},
+    done("CVE-2026-4444", "2026-12-03T12:00:00Z"),
+    done("CVE-2026-5555", "2026-12-05T00:00:00Z"),
 ]
 LABELS = [
     {"date": "2026-12-08", "label": "real"},
@@ -83,7 +111,7 @@ def full_pack() -> dict:
         month="2026-12",
         now=NOW,
         receipts=RECEIPTS,
-        scores=[score("2026-12-02", ["c1"]), score("2026-12-03", ["c1", "c2"])],
+        scores=[score("2026-12-02", TIMED), score("2026-12-03", [*TIMED, "c2"])],
         early_warning=EARLY_WARNING,
         labels=LABELS,
         selfeval=SELFEVAL,
@@ -93,9 +121,10 @@ def full_pack() -> dict:
 def test_all_six_measures_with_data() -> None:
     pack = full_pack()
     m = pack["measures"]
-    assert m["verified_defense_outcomes"] == {"value": 0.5, "verified": 1, "total": 2}
-    assert m["mttd_seconds"] == {"value": 86400.0, "max": 86400.0, "sample": 1}
-    assert m["mttr_seconds"] == {"value": 172800.0, "max": 172800.0, "sample": 1}
+    assert m["verified_defense_outcomes"] == {"value": 0.75, "verified": 3, "total": 4}
+    # Whole hours: 24, 24 and 48 h to detect; 48, 36 and 72 h to remediate.
+    assert m["mttd_hours"] == {"value": 24, "max": 48, "sample": 3}
+    assert m["mttr_hours"] == {"value": 48, "max": 72, "sample": 3}
     # real_unreachable and unknown leave the rate; November is outside the period.
     assert m["false_positive_rate"] == {"value": 0.25, "not_real": 1, "labelled": 4}
     assert m["cost_per_case_usd"] == {"value": 0.121111, "usd_reserved": 0.121111, "cases": 1}
@@ -124,7 +153,7 @@ def test_missing_sources_stay_unknown_never_good() -> None:
     gaps = {name: m for name, m in pack["measures"].items()}
     assert all(m["value"] == "unknown" for m in gaps.values())
     assert gaps["verified_defense_outcomes"]["gap"] == "no_receipt_source"
-    assert gaps["mttd_seconds"]["gap"] == "no_case_history"
+    assert gaps["mttd_hours"]["gap"] == "no_case_history"
     assert gaps["false_positive_rate"]["gap"] == "no_label_source"
     assert gaps["cost_per_case_usd"]["gap"] == "no_budget_source"
     assert gaps["owner_burden_per_week"]["gap"] == "no_selfeval_source"
@@ -146,25 +175,25 @@ def test_empty_sources_are_unknown_not_zero() -> None:
     assert m["false_positive_rate"] == {"value": "unknown", "gap": "no_label_in_period"}
     assert m["cost_per_case_usd"] == {"value": "unknown", "gap": "no_case_with_ai_review"}
     assert m["owner_burden_per_week"] == {"value": "unknown", "gap": "fewer_than_7_days_recorded"}
-    assert m["mttd_seconds"] == {"value": "unknown", "gap": "no_advisory_publication_time"}
-    assert m["mttr_seconds"]["value"] == "unknown"
+    assert m["mttd_hours"] == {"value": "unknown", "gap": "no_advisory_publication_time"}
+    assert m["mttr_hours"]["value"] == "unknown"
 
 
 def test_remediated_case_is_found_through_the_local_index() -> None:
-    # c1 was fixed, so the latest early-warning report no longer lists it.
+    # c1, c4 and c5 were fixed, so the latest early-warning report no longer lists them.
     index = ep.update_case_index({}, CASES)
     pack = ep.build_pack(
         month="2026-12",
         now=NOW,
         receipts=RECEIPTS,
-        scores=[score("2026-12-02", ["c1"])],
+        scores=[score("2026-12-02", TIMED)],
         early_warning={**EARLY_WARNING, "cases": [CASES[1]]},
         labels=None,
         selfeval=None,
         case_index=index,
     )
-    assert pack["measures"]["mttr_seconds"] == {"value": 172800.0, "max": 172800.0, "sample": 1}
-    assert pack["measures"]["mttd_seconds"]["sample"] == 1
+    assert pack["measures"]["mttr_hours"] == {"value": 48, "max": 72, "sample": 3}
+    assert pack["measures"]["mttd_hours"]["sample"] == 3
 
 
 def test_skipped_or_deferred_providers_are_not_reviews() -> None:
@@ -228,7 +257,7 @@ def test_pack_spec_rejects_extra_or_bad_fields() -> None:
     with pytest.raises(r.RedactionError, match="unknown_field"):
         r.redact({**pack, "host": "web-1"}, ep.PACK_SPEC)
     bad = json.loads(json.dumps(pack))
-    bad["measures"]["mttd_seconds"] = {"value": "unknown", "gap": "probe to 10.0.0.1 failed"}
+    bad["measures"]["mttd_hours"] = {"value": "unknown", "gap": "probe to 10.0.0.1 failed"}
     with pytest.raises(r.RedactionError):
         r.redact(bad, ep.PACK_SPEC)
     bad = json.loads(json.dumps(pack))
@@ -260,12 +289,12 @@ def test_main_writes_pack_and_canonical_bytes(tmp_path: Path, capsys) -> None:
     args += ["--case-index", str(tmp_path / "idx" / "case-index.json")]
     assert ep.main(args, now=NOW, stop_file=tmp_path / "STOP") == 0
     index = json.loads((tmp_path / "idx" / "case-index.json").read_text())
-    assert set(index) == {"c1", "c2"}
+    assert set(index) == {"c1", "c2", "c4", "c5"}
     assert (tmp_path / "idx" / "case-index.json").stat().st_mode & 0o777 == 0o600
     written = out / "evidence-pack-2026-12.json"
     pack = json.loads(written.read_text())
     assert written.stat().st_mode & 0o777 == 0o600
-    assert pack["measures"]["verified_defense_outcomes"]["total"] == 2
+    assert pack["measures"]["verified_defense_outcomes"]["total"] == 4
     assert canon.read_bytes() == ep.canonical_bytes(pack)
     assert json.loads(capsys.readouterr().out) == pack
 
@@ -304,3 +333,26 @@ def test_schema_file_lists_the_same_measures_and_gaps() -> None:
     assert schema["properties"]["schema"]["const"] == ep.SCHEMA
     assert set(schema["properties"]["measures"]["required"]) == set(ep.MEASURES)
     assert set(schema["$defs"]["unknown"]["properties"]["gap"]["enum"]) == set(ep.GAPS)
+
+
+def test_durations_are_whole_hours_and_unknown_below_three_cases() -> None:
+    assert ep._duration([1.4 * 3600, 1.6 * 3600, 30 * 60]) == {"value": 1, "max": 2, "sample": 3}
+    assert ep._duration([3600.0, 7200.0]) == {"value": "unknown", "gap": "sample_below_3"}
+    pack = ep.build_pack(
+        month="2026-12",
+        now=NOW,
+        receipts=RECEIPTS,
+        scores=[score("2026-12-02", ["c1", "c4"])],
+        early_warning=EARLY_WARNING,
+        labels=None,
+        selfeval=None,
+    )
+    assert pack["measures"]["mttd_hours"] == {"value": "unknown", "gap": "sample_below_3"}
+    assert pack["measures"]["mttr_hours"] == {"value": "unknown", "gap": "sample_below_3"}
+
+
+def test_main_stop_file_is_configurable(tmp_path: Path) -> None:
+    stop = tmp_path / "custom.STOP"
+    stop.write_text("")
+    args = ["--early-warning", str(tmp_path / "x"), "--case-index", str(tmp_path / "i.json")]
+    assert ep.main([*args, "--stop-file", str(stop)], now=NOW) == 4

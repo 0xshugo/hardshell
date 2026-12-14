@@ -4,19 +4,22 @@ The six measures a buyer's agent (or a customer) wants to check mechanically, fr
 records only:
 
   verified_defense_outcomes  remediation receipts completed with an independent read-back
-  mttd_seconds               advisory publication -> first record of the case
-  mttr_seconds               first record of the case -> verified remediation receipt
+  mttd_hours                 advisory publication -> first record of the case
+  mttr_hours                 first record of the case -> verified remediation receipt
   false_positive_rate        labelled "not real" / labelled real or not real
   cost_per_case_usd          AI spend reserved this month / cases with an AI review
   owner_burden_per_week      owner manual steps + decision requests per recorded week
 
 A measure without a source is ``{"value": "unknown", "gap": <code>}``. It is never zero and
-never shown as good. The pack is rebuilt by ``redact`` before it is written; it carries no
-host, asset, case or advisory identifiers, only counts, rates, durations and money.
+never shown as good. MTTD and MTTR are whole hours (median and max) and stay unknown below
+three cases, so a single incident's timing cannot be read off the pack. The pack is rebuilt
+by ``redact`` before it is written; it carries no host, asset, case or advisory
+identifiers, only counts, rates, durations and money.
 
 Signing is not done here. Solo Guardian signs ``canonical_bytes(pack)`` (Ed25519) and
 publishes the pack on the Trust Page; ``--canonical-out`` writes exactly those bytes. The
-generator does nothing while the stop switch /etc/aoifuture/hardshell-ops.STOP exists.
+generator does nothing while the shared ops stop file exists (``--stop-file``, default the
+filer's ``STOP_FILE``).
 """
 
 from __future__ import annotations
@@ -34,14 +37,13 @@ from hardshell import __version__
 from hardshell.feedback import feedback_queue as fq
 from hardshell.feedback import files
 from hardshell.feedback import redact as r
-from hardshell.feedback.filer import stop_engaged
+from hardshell.feedback.filer import STOP_FILE, stop_engaged
 
 SCHEMA = "hardshell.evidence-pack/v0"
-STOP_FILE = Path("/etc/aoifuture/hardshell-ops.STOP")
 MEASURES = (
     "verified_defense_outcomes",
-    "mttd_seconds",
-    "mttr_seconds",
+    "mttd_hours",
+    "mttr_hours",
     "false_positive_rate",
     "cost_per_case_usd",
     "owner_burden_per_week",
@@ -51,6 +53,7 @@ GAPS = (
     "no_receipt_in_period",
     "no_case_history",
     "no_advisory_publication_time",
+    "sample_below_3",
     "no_verified_receipt_linked_to_a_case",
     "no_label_source",
     "no_label_in_period",
@@ -62,6 +65,7 @@ GAPS = (
 )
 LABELS = ("real", "not_real", "real_unreachable", "unknown")
 MIN_DAYS_FOR_WEEKLY = 7
+MIN_SAMPLE = 3
 MONTHS = tuple(f"{y}-{m:02d}" for y in range(2026, 2036) for m in range(1, 13))
 
 
@@ -69,7 +73,7 @@ def _measure(spec: dict[str, r.Validator]) -> r.Validator:
     return r.unknown_or(r.obj(spec), GAPS)
 
 
-DURATION = {"value": r.seconds, "max": r.seconds, "sample": r.count}
+DURATION = {"value": r.count, "max": r.count, "sample": r.count}  # whole hours
 PACK_SPEC = r.obj(
     {
         "schema": r.enum(SCHEMA),
@@ -81,8 +85,8 @@ PACK_SPEC = r.obj(
                 "verified_defense_outcomes": _measure(
                     {"value": r.rate, "verified": r.count, "total": r.count}
                 ),
-                "mttd_seconds": _measure(DURATION),
-                "mttr_seconds": _measure(DURATION),
+                "mttd_hours": _measure(DURATION),
+                "mttr_hours": _measure(DURATION),
                 "false_positive_rate": _measure(
                     {"value": r.rate, "not_real": r.count, "labelled": r.count}
                 ),
@@ -164,10 +168,17 @@ def case_first_seen(scores: list[tuple[datetime, dict]]) -> dict[str, datetime]:
     return first
 
 
+def _hours(seconds: float) -> int:
+    return int(seconds / 3600 + 0.5)
+
+
 def _duration(values: list[float]) -> dict[str, Any]:
+    """Median and max in whole hours; unknown below MIN_SAMPLE cases."""
+    if len(values) < MIN_SAMPLE:
+        return unknown("sample_below_3")
     return {
-        "value": round(statistics.median(values), 1),
-        "max": round(max(values), 1),
+        "value": _hours(statistics.median(values)),
+        "max": _hours(max(values)),
         "sample": len(values),
     }
 
@@ -345,8 +356,8 @@ def build_pack(
     cases = [{"case_id": case_id, **fields} for case_id, fields in index.items()]
     measures = {
         "verified_defense_outcomes": verified_outcomes(receipts, period),
-        "mttd_seconds": mttd(cases, first, period),
-        "mttr_seconds": mttr(cases, receipts, first, period),
+        "mttd_hours": mttd(cases, first, period),
+        "mttr_hours": mttr(cases, receipts, first, period),
         "false_positive_rate": false_positive_rate(labels, period),
         "cost_per_case_usd": cost_per_case(early_warning, period),
         "owner_burden_per_week": owner_burden(selfeval, period),
@@ -420,7 +431,7 @@ def _optional_jsonl(path: Path | None) -> list[Any] | None:
 
 
 def main(
-    argv: list[str] | None = None, *, now: datetime | None = None, stop_file: Path = STOP_FILE
+    argv: list[str] | None = None, *, now: datetime | None = None, stop_file: Path | None = None
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--month", help="YYYY-MM (JST); default: the current month to date")
@@ -434,6 +445,12 @@ def main(
     parser.add_argument("--out", type=Path, help="write DIR/evidence-pack-YYYY-MM.json")
     parser.add_argument("--canonical-out", type=Path, help="write the bytes to sign")
     parser.add_argument(
+        "--stop-file",
+        type=Path,
+        default=STOP_FILE,
+        help="shared ops stop file (default: %(default)s)",
+    )
+    parser.add_argument(
         "--case-index",
         type=Path,
         default=files.DEFAULT_HOME / "case-index.json",
@@ -445,7 +462,7 @@ def main(
     if month not in MONTHS or Period.of(month, now).start >= now:
         print("evidence-pack: --month must be YYYY-MM, not in the future", file=sys.stderr)
         return 2
-    halted = stop_engaged(stop_file)
+    halted = stop_engaged(stop_file or args.stop_file)
     if halted:
         print(f"evidence-pack: halted by stop switch {halted}; nothing done", file=sys.stderr)
         return 4
