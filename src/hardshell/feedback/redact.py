@@ -1,0 +1,482 @@
+"""Allowlist redaction for everything the feedback loop exports (stdlib only).
+
+Same rule as ``hardshell.analysis.triage.model_state``: nothing is copied from the input.
+Each exported record is rebuilt from fields named in a spec, and each value must pass a
+validator for its kind. A key that is not in the spec, a value of the wrong kind or a
+validator miss raises :class:`RedactionError`; callers drop the record (fail closed).
+
+What may leave the host (and nothing else):
+  counts, rates, durations, ISO dates and times, public advisory IDs (CVE), product names
+  from a fixed list and their versions, HardShell's own alert, metric, reason, scanner and
+  signal names, conventional-commit scopes, and pull request or issue numbers of the public
+  repository.
+
+Free text never passes. Titles and bodies are rendered from the fixed templates below with
+validated values, and the rendered text is checked once more against deny patterns
+(addresses, URLs, paths, digests, fingerprints, UUIDs, long random tokens, e-mail addresses,
+Orca, Linear and Discord references, this host's own name). That second check is a safety
+net, not the mechanism.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import socket
+from collections.abc import Callable, Iterable, Mapping
+from datetime import date, datetime
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+MAX_COUNT = 10**9
+MAX_SECONDS = 10 * 366 * 86_400.0
+MAX_DAYS = 3660.0
+MAX_USD = 1_000_000.0
+
+CVE_RE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,19}")
+# Upstream version, optionally a Debian/Ubuntu revision. At most three dotted parts, so a
+# value can never look like an IPv4 address.
+VERSION_RE = re.compile(
+    r"[0-9]{1,6}\.[0-9]{1,6}(?:\.[0-9]{1,6})?"
+    r"(?:-[0-9]{1,4}(?:\+deb[0-9]{1,2}u[0-9]{1,3}|ubuntu[0-9]{1,2}(?:\.[0-9]{1,3}){0,2})?)?"
+)
+DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+TIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+DEDUPE_RE = re.compile(r"[0-9a-f]{12}")
+ALERT_RE = re.compile(r"[A-Z][A-Za-z0-9]{2,63}")
+METRIC_RE = re.compile(r"hardshell_[a-z0-9_]{2,80}")
+CODE_RE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+")
+SEMVER_RE = re.compile(r"v?[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}")
+
+# Product names a summary may carry. A product outside this list is rejected, so an image or
+# container name cannot pass as a product.
+PRODUCTS = frozenset(
+    {
+        "apache",
+        "caddy",
+        "containerd",
+        "coolify",
+        "curl",
+        "docker",
+        "git",
+        "glibc",
+        "grafana",
+        "linux",
+        "mariadb",
+        "mysql",
+        "nginx",
+        "node",
+        "ollama",
+        "openssh",
+        "openssl",
+        "php",
+        "postgres",
+        "prometheus",
+        "python",
+        "redis",
+        "runc",
+        "sudo",
+        "traefik",
+    }
+)
+SCANNERS = frozenset(
+    {
+        "agent-registry",
+        "grype",
+        "lynis",
+        "nuclei",
+        "runtime-eol",
+        "ssl",
+        "system",
+        "trivy",
+        "trivy-image",
+    }
+)
+AI_PROVIDERS = frozenset({"jev", "llm"})
+# Conventional-commit scopes of this repository.
+SCOPES = frozenset(
+    {
+        "ai",
+        "broker",
+        "ci",
+        "cli",
+        "docs",
+        "early-warning",
+        "executor",
+        "feedback",
+        "install",
+        "monitoring",
+        "opsd",
+        "opsq",
+        "posture",
+        "release",
+        "remediate",
+        "rsi",
+        "scanners",
+        "share",
+        "triage",
+        "watch",
+    }
+)
+
+# Patterns that must never appear in exported text, whatever produced it.
+DENY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ipv4", re.compile(r"(?<![0-9.])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![0-9.])")),
+    ("ipv6", re.compile(r"(?i)(?<![0-9a-f:])(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{0,4}|::[0-9a-f]")),
+    ("url", re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://|\bwww\.")),
+    (
+        "path",
+        re.compile(
+            r"(?:^|(?<=[\s\"'`(=:]))(?:~/|/(?:home|root|var|etc|srv|opt|tmp|usr|run|mnt|data|"
+            r"proc|sys|dev)\b)"
+        ),
+    ),
+    ("digest", re.compile(r"(?i)\bsha(?:1|256|384|512):|\b[0-9a-f]{32,}\b")),
+    ("fingerprint", re.compile(r"(?i)\b(?:[0-9a-f]{2}:){7,}[0-9a-f]{2}\b|SHA256:[A-Za-z0-9+/]")),
+    (
+        "uuid",
+        re.compile(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"),
+    ),
+    # Mixed letters and digits, 20+ characters: Coolify ids, cuid/ULID, API tokens.
+    (
+        "token",
+        re.compile(r"(?i)\b(?=[a-z0-9_-]*[0-9])(?=[a-z0-9_-]*[a-z])[a-z0-9_-]{20,}\b"),
+    ),
+    ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
+    (
+        "secret",
+        re.compile(
+            r"(?i)\b(?:gh[pousr]_|github_pat_|sk-|xox[abpr]-|AKIA)|"
+            r"\b(?:token|secret|password|passwd|api[_-]?key|cookie)\s*[=:]"
+        ),
+    ),
+    ("tracker", re.compile(r"(?i)\b(?:discord|linear|orca)\b|\bAOI-[0-9]+\b")),
+    ("hostname", re.compile(r"(?i)\bvmi[0-9]+\b|\bcontabo\b")),
+    (
+        "fqdn",
+        re.compile(r"(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|dev|app|jp|site)\b"),
+    ),
+)
+MAX_TEXT = 8000
+
+
+class RedactionError(ValueError):
+    """A value is not allowed to leave the host. The caller must drop the whole record."""
+
+
+Validator = Callable[[Any, str], Any]
+
+
+def _fail(path: str, why: str) -> RedactionError:
+    return RedactionError(f"untrusted_export:{path}:{why}")
+
+
+# --- vocabulary from the public repository ---------------------------------------------------
+
+
+@lru_cache(maxsize=4)
+def vocabulary(root: Path = REPO_ROOT) -> dict[str, frozenset[str]]:
+    """HardShell's own names, read from this checkout of the public repository.
+
+    A name is exportable only if the public source already defines it. Missing files make
+    the set smaller, never larger, so an install without the sources rejects these fields.
+    """
+    alerts: set[str] = set()
+    metrics: set[str] = set()
+    codes: set[str] = set()
+    rules = root / "operations" / "monitoring" / "rules"
+    for path in sorted(rules.glob("*.yml")) if rules.is_dir() else ():
+        text = _read(path)
+        alerts.update(re.findall(r"^\s*-?\s*alert:\s*([A-Z][A-Za-z0-9]+)\s*$", text, re.M))
+        metrics.update(METRIC_RE.findall(text))
+    for path in (root / "bin" / "metrics.sh", *sorted((root / "src" / "hardshell").rglob("*.py"))):
+        text = _read(path)
+        metrics.update(METRIC_RE.findall(text))
+    for name in ("early_warning.py", "analysis/triage.py", "analysis/budget.py"):
+        text = _read(root / "src" / "hardshell" / name)
+        # String literals made only of reason codes, alone or joined by "; ".
+        for literal in re.findall(r"\"([a-z0-9_; ]+)\"|'([a-z0-9_; ]+)'", text):
+            for part in "".join(literal).split(";"):
+                if CODE_RE.fullmatch(part.strip()):
+                    codes.add(part.strip())
+    return {
+        "alerts": frozenset(a for a in alerts if ALERT_RE.fullmatch(a)),
+        "metrics": frozenset(m for m in metrics if METRIC_RE.fullmatch(m)),
+        "reasons": frozenset(c for c in codes if len(c) <= 64),
+    }
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+@lru_cache(maxsize=1)
+def host_terms() -> frozenset[str]:
+    """This host's own names; text containing any of them never leaves."""
+    terms = set()
+    for value in (socket.gethostname(), socket.getfqdn(), os.environ.get("USER", "")):
+        for part in re.split(r"[.\s]", value or ""):
+            if len(part) >= 4 and part.lower() not in {"localhost", "local", "localdomain"}:
+                terms.add(part.lower())
+    return frozenset(terms)
+
+
+# --- scalar validators -----------------------------------------------------------------------
+
+
+def count(value: Any, path: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_COUNT:
+        raise _fail(path, "count")
+    return value
+
+
+def _number(value: Any, path: str, low: float, high: float, kind: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise _fail(path, kind)
+    if not math.isfinite(value) or not low <= value <= high:
+        raise _fail(path, kind)
+    return round(float(value), 4)
+
+
+def rate(value: Any, path: str) -> float:
+    return _number(value, path, 0.0, 1.0, "rate")
+
+
+def seconds(value: Any, path: str) -> float:
+    return _number(value, path, 0.0, MAX_SECONDS, "seconds")
+
+
+def days(value: Any, path: str) -> float:
+    return _number(value, path, 0.0, MAX_DAYS, "days")
+
+
+def usd(value: Any, path: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise _fail(path, "usd")
+    if not math.isfinite(value) or not 0 <= value <= MAX_USD:
+        raise _fail(path, "usd")
+    return round(float(value), 6)
+
+
+def _pattern(regex: re.Pattern[str], kind: str, max_len: int = 64) -> Validator:
+    def check(value: Any, path: str) -> str:
+        if not isinstance(value, str) or len(value) > max_len or not regex.fullmatch(value):
+            raise _fail(path, kind)
+        return value
+
+    return check
+
+
+cve = _pattern(CVE_RE, "cve", 32)
+version = _pattern(VERSION_RE, "version", 40)
+dedupe_key = _pattern(DEDUPE_RE, "dedupe_key", 12)
+semver = _pattern(SEMVER_RE, "semver", 16)
+
+
+def iso_date(value: Any, path: str) -> str:
+    if not isinstance(value, str) or not DATE_RE.fullmatch(value):
+        raise _fail(path, "date")
+    try:
+        date.fromisoformat(value)
+    except ValueError as exc:
+        raise _fail(path, "date") from exc
+    return value
+
+
+def iso_time(value: Any, path: str) -> str:
+    if not isinstance(value, str) or not TIME_RE.fullmatch(value):
+        raise _fail(path, "time")
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise _fail(path, "time") from exc
+    return value
+
+
+def enum(*allowed: str) -> Validator:
+    values = frozenset(allowed)
+
+    def check(value: Any, path: str) -> str:
+        if not isinstance(value, str) or value not in values:
+            raise _fail(path, "enum")
+        return value
+
+    return check
+
+
+def member(name: str, values: frozenset[str]) -> Validator:
+    def check(value: Any, path: str) -> str:
+        if not isinstance(value, str) or value not in values:
+            raise _fail(path, name)
+        return value
+
+    return check
+
+
+product = member("product", PRODUCTS)
+scanner = member("scanner", SCANNERS)
+ai_provider = member("ai_provider", AI_PROVIDERS)
+scope = member("scope", SCOPES)
+
+
+def alert_name(value: Any, path: str) -> str:
+    return member("alert_name", vocabulary()["alerts"])(value, path)
+
+
+def metric_name(value: Any, path: str) -> str:
+    return member("metric_name", vocabulary()["metrics"])(value, path)
+
+
+def reason_code(value: Any, path: str) -> str:
+    """One early-warning reason, or several joined by '; ' as cases store them."""
+    known = vocabulary()["reasons"]
+    if not isinstance(value, str) or len(value) > 256:
+        raise _fail(path, "reason")
+    parts = value.split("; ")
+    if not parts or any(p not in known for p in parts):
+        raise _fail(path, "reason")
+    return value
+
+
+def issue_number(value: Any, path: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value < 10**7:
+        raise _fail(path, "issue_number")
+    return value
+
+
+# --- containers ------------------------------------------------------------------------------
+
+
+UNKNOWN = "unknown"
+
+
+def unknown_or(validator: Validator, gaps: Iterable[str]) -> Validator:
+    """``{"value": "unknown", "gap": <code>}`` or a value that passes ``validator``.
+
+    Unknown stays unknown: it is never turned into zero or into a good value. The gap is a
+    code from a fixed list, never the source's error text.
+    """
+    gap = enum(*gaps)
+
+    def check(value: Any, path: str) -> Any:
+        if isinstance(value, Mapping) and value.get("value") == UNKNOWN:
+            if set(value) != {"value", "gap"}:
+                raise _fail(path, "unknown_shape")
+            return {"value": UNKNOWN, "gap": gap(value["gap"], f"{path}.gap")}
+        return validator(value, path)
+
+    return check
+
+
+def obj(spec: Mapping[str, Validator], optional: Iterable[str] = ()) -> Validator:
+    """A mapping with exactly the keys of ``spec`` (``optional`` ones may be absent)."""
+    may_skip = frozenset(optional)
+
+    def check(value: Any, path: str) -> dict[str, Any]:
+        if not isinstance(value, Mapping):
+            raise _fail(path, "object")
+        for key in value:
+            if not isinstance(key, str) or key not in spec:
+                raise _fail(f"{path}.{key!s}"[:120], "unknown_field")
+        out = {}
+        for key, validator in spec.items():
+            if key not in value:
+                if key in may_skip:
+                    continue
+                raise _fail(f"{path}.{key}", "missing")
+            out[key] = validator(value[key], f"{path}.{key}")
+        return out
+
+    return check
+
+
+def list_of(validator: Validator, max_items: int) -> Validator:
+    def check(value: Any, path: str) -> list[Any]:
+        if not isinstance(value, list | tuple) or len(value) > max_items:
+            raise _fail(path, "list")
+        return [validator(item, f"{path}[{i}]") for i, item in enumerate(value)]
+
+    return check
+
+
+def map_of(key: Validator, val: Validator, max_items: int) -> Validator:
+    def check(value: Any, path: str) -> dict[Any, Any]:
+        if not isinstance(value, Mapping) or len(value) > max_items:
+            raise _fail(path, "map")
+        return {key(k, f"{path}<key>"): val(v, f"{path}.{k}") for k, v in sorted(value.items())}
+
+    return check
+
+
+def nullable(validator: Validator) -> Validator:
+    def check(value: Any, path: str) -> Any:
+        return None if value is None else validator(value, path)
+
+    return check
+
+
+def redact(value: Any, spec: Validator, path: str = "$") -> Any:
+    """Rebuild ``value`` through ``spec``; raises :class:`RedactionError` on anything else."""
+    return spec(value, path)
+
+
+# --- text ------------------------------------------------------------------------------------
+
+
+def check_text(text: str, extra_terms: Iterable[str] = ()) -> str:
+    """Raise if ``text`` holds anything on the deny list or one of this host's names."""
+    if not isinstance(text, str) or len(text) > MAX_TEXT:
+        raise _fail("text", "length")
+    if any(ord(ch) < 32 and ch not in "\n" for ch in text):
+        raise _fail("text", "control_character")
+    for name, pattern in DENY_PATTERNS:
+        if pattern.search(text):
+            raise _fail("text", name)
+    lowered = text.lower()
+    for term in (*host_terms(), *(t.lower() for t in extra_terms)):
+        if term and term in lowered:
+            raise _fail("text", "host_term")
+    return text
+
+
+def load_deny_terms(path: Path | None) -> tuple[str, ...]:
+    """Optional local list of extra names (container, app, org) that must never be exported."""
+    if path is None or not path.exists():
+        return ()
+    terms = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and len(line) >= 3:
+            terms.append(line)
+    return tuple(terms)
+
+
+def render(template: str, spec: Mapping[str, Validator], fields: Mapping[str, Any]) -> str:
+    """Fill a fixed template with validated fields, then check the result as text.
+
+    Lists are joined with ", ". The template itself is code in this repository; no field is
+    ever used as a template.
+    """
+    clean = obj(spec)(fields, "$fields")
+    values = {
+        key: ", ".join(_show(v) for v in value) if isinstance(value, list) else _show(value)
+        for key, value in clean.items()
+    }
+    return check_text(template.format_map(values))
+
+
+def _show(value: Any) -> str:
+    if isinstance(value, Mapping) and value.get("value") == UNKNOWN:
+        return "unknown"
+    if isinstance(value, float):
+        return f"{value:g}"
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return str(value)
