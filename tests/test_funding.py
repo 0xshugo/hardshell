@@ -1,10 +1,11 @@
+import hashlib
 import json
 
 import httpx
 import pytest
 
 from hardshell.analysis.budget import BudgetDeniedError, BudgetLedger
-from hardshell.analysis.funding import check_funding
+from hardshell.analysis.funding import cache_identity, check_funding
 from tests.test_request_budgets import clock, payload, policy
 
 
@@ -312,3 +313,15 @@ def test_watch_exit_status(result, ai, expected):
     from hardshell.cli import watch_exit_status
 
     assert watch_exit_status(result, ai=ai)[0] == expected
+
+
+def test_cache_identity_is_stable_per_install_and_not_a_plain_hash(tmp_path):
+    first = BudgetLedger(tmp_path / "one", policy(), clock=clock)
+    other = BudgetLedger(tmp_path / "two", policy(), clock=clock)
+    identity = cache_identity(first, "test-key", "test-session")
+    restarted = BudgetLedger(tmp_path / "one", policy(), clock=clock)
+    assert cache_identity(restarted, "test-key", "test-session") == identity
+    assert cache_identity(other, "test-key", "test-session") != identity
+    assert cache_identity(first, "test-key", "new-session") != identity
+    assert cache_identity(first, "new-key", "test-session") != identity
+    assert identity != hashlib.sha256(b"test-key\0test-session").hexdigest()
