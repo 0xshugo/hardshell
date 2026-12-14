@@ -173,22 +173,22 @@ python3 -I scripts/feedback/evidence_pack.py \
 The default month is the current JST month to date (the AI budget counters are monthly and
 reset at the start of a month, so a month's cost can only be read during that month). The
 generator reads local files only, writes nothing outside `--out`, and exits 4 without doing
-anything while `/etc/aoifuture/hardshell-ops.STOP` exists.
+anything while the shared ops stop file exists (`--stop-file`, same default as the filer).
 
 The six measures (definitions follow the business roadmap §9):
 
 | Measure | Definition | Source | Fields |
 |---|---|---|---|
 | `verified_defense_outcomes` | remediation receipts `completed` with `verified_at` / all receipts `completed` or `failed` in the month | `--receipts DIR` (`hardshell.remediation_receipt.v1`) | `value` (ratio), `verified`, `total` |
-| `mttd_seconds` | case's first appearance in the score history − advisory publication, median and max over cases first seen in the month | rsi-score `cases.case_status`, early-warning `cases[].advisory_published_at` | `value` (median s), `max`, `sample` |
-| `mttr_seconds` | first appearance of the case → `verified_at` of a completed receipt for the same advisory and asset | score history, early-warning cases, receipts | as above |
+| `mttd_hours` | case's first appearance in the score history − advisory publication, median and max over cases first seen in the month, in whole hours; unknown (`sample_below_3`) below three cases | rsi-score `cases.case_status`, early-warning `cases[].advisory_published_at` | `value` (median h), `max` (h), `sample` |
+| `mttr_hours` | first appearance of the case → `verified_at` of a completed receipt for the same advisory and asset | score history, early-warning cases, receipts | as above |
 | `false_positive_rate` | labels `not_real` / (`real` + `not_real`); `real_unreachable` and `unknown` are left out of both (label method of 2026-12-14) | `--labels FILE`, JSONL of `{date, label}` | `value`, `not_real`, `labelled` |
 | `cost_per_case_usd` | AI spend reserved this month (all providers) / cases a provider actually answered (a provider entry that is deferred, skipped or failed does not count). The budget ledger counts by UTC month, so the value is used only when the report's UTC and JST months are both the pack's month | early-warning `ai_budget_usage[].monthly.nano_usd_reserved`, `cases[].ai_review` | `value`, `usd_reserved`, `cases` |
 | `owner_burden_per_week` | owner manual steps + decision requests, per 7 recorded days; needs at least 7 days | selfeval `manual`, `asks` | `value`, `exceptions`, `days_recorded` |
 
 A measure without a source, or with nothing in the month, is `{"value": "unknown", "gap": <code>}`
 with a code from a fixed list (for example `no_receipt_source`, `no_advisory_publication_time`,
-`fewer_than_7_days_recorded`). It is never zero and never shown as good. `coverage` is the
+`sample_below_3`, `fewer_than_7_days_recorded`). It is never zero and never shown as good. `coverage` is the
 number and share of measures that are not unknown; it feeds `evidence_pack_coverage` (§6).
 
 A remediated case drops out of the next early-warning report, so the generator keeps a local
