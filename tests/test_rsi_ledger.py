@@ -82,6 +82,7 @@ def test_repo_ledger_has_three_events_for_each_seeded_change():
         "rsi-20261205-001": ["proposed", "approved", "adopted"],
         "rsi-20261205-002": ["proposed", "approved", "adopted"],
         "rsi-20261215-001": ["proposed"],
+        "rsi-20261215-002": ["proposed"],
     }
 
 
@@ -109,6 +110,16 @@ def test_repo_ledger_adopted_lines_carry_merge_commits():
     lines = [json.loads(line) for line in LEDGER.read_text().splitlines()]
     adopted = {obj["links"]["pr"] for obj in lines if obj["event"] == "adopted"}
     assert adopted == {"#81", "#82,#83,#84", "#78", "#79", "#80"}
+
+
+def test_repo_ledger_feedback_loop_entry_is_proposed():
+    lines = [json.loads(line) for line in LEDGER.read_text().splitlines()]
+    entry = [obj for obj in lines if obj["id"] == "rsi-20261215-002"]
+    assert [obj["event"] for obj in entry] == ["proposed"]
+    assert entry[0]["risk_class"] == "medium"
+    assert entry[0]["reduces_detection"] is False
+    assert entry[0]["approver"] == ""
+    assert entry[0]["links"]["orca_item"] == "115"
 
 
 def test_repo_ledger_has_no_secrets_or_hosts():

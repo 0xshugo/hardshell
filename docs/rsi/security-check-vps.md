@@ -90,6 +90,23 @@ A next action grants no new permission: it stays within §6 and the delegation p
 
 Origin: owner direction 2026-12-13 (relayed by bot あらもと). First output: 2026-12-14 07:30 JST.
 
+### 1.5 Upstream feedback (review records)
+
+Does what operations teach reach the product? Six **review records**, kept next to §1.4 and in the same way: they are not §1 scores, `score_report.py` does not compute them, they change no threshold and no stage, and a source that cannot be read makes the record `unknown`. Moving any of them into the §1 scores needs a separate owner-approved PR (§6 item 7, §9).
+
+| Record | Definition | Source |
+|---|---|---|
+| `ops_issues_filed` | Issues filed from the feedback queue, total and in the last 7 days, by repository (Community, business); also duplicates found and rows still waiting | feedback queue rows with status `filed` / `duplicate` ([`../feedback-loop.md`](../feedback-loop.md) §2–3) |
+| `upstream_fixes_shipped` | Of the Community ops issues, those closed by pull requests whose merge commits are in the latest release tag (in a tag, not merely merged) | `gh issue view` (`closedByPullRequestsReferences`), `gh pr view` (`mergeCommit`), `git merge-base --is-ancestor` |
+| `signal_to_release_days` | First observation of the signal (`first_seen`) → the first tag that contains its fix; median and max | queue `first_seen`, tag dates |
+| `unreleased_fix_age_days` | Age of the oldest `fix:` commit on `origin/main` that no release tag contains; with the number of such fixes | `git log <latest tag>..origin/main` |
+| `biz_requirements_raised` | Requirements filed in `hardshell-business`, and how many of them were decided (closed) | queue rows, `gh issue view` |
+| `evidence_pack_coverage` | Share of the six evidence-pack measures that are not `unknown`, from the latest pack | `evidence-pack-YYYY-MM.json` ([`../feedback-loop.md`](../feedback-loop.md) §4) |
+
+`scripts/rsi/upstream_metrics.py` prints them as one `hardshell.rsi-upstream/v0` record (read-only; `gh` is used for `view` calls only). The bot adds the record to the Monday review, next to the §1.4 checks. Values when this section was added (2026-12-15): `ops_issues_filed` 0, `biz_requirements_raised` 0, `unreleased_fix_age_days` about 16 (v0.1.0 of 2026-11-29 is the only release).
+
+Origin: owner decision 2026-12-15 (Orca item 115), full automation of the feedback loop. Ledger: `rsi-20261215-002`.
+
 ## 2. Improvement ledger
 
 Append-only. Entries are never edited or deleted; a state change is a new line that references the entry id.
