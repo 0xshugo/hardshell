@@ -255,15 +255,16 @@ enabled のまま手で `stop` していたトリガーも再インストール�
 （`runner-prune` は `runner_not_found` で失敗）。
 
 インストールが行うこと（冪等）: sysusers でグループ `hardshell-ops-req`（空）→ tmpfiles で spool/state/log →
-config（無ければ example）→ 監査ログ（`chattr +a`）→ ユニット 3 つ＋ `daemon-reload`（enable/start しない）→
+config（無ければ example）→ 監査ログ（`chattr +a`）→ ユニット 3 つ（旧 drop-in `60-home-mode.conf` は削除、7.1）＋ `daemon-reload`（enable/start しない）→
 `usermod -aG hardshell-ops-req orca-control`。しないこと: リクエスト作成、verb 実行、`shugo` などログインユーザーのグループ追加、
 sshd・firewall・sudoers・パッケージへの変更、`--enable-queue` なしの enable。
 
 `--verify` のレシート（`/var/lib/hardshell-opsd/hardening-receipt.json`、失敗時 exit 6）:
-`systemd-analyze security` ≤ 閾値（既定 2.0、本番は `--threshold 2.2`、7.1）かつ OK ／ oneshot・root ／ verb テーブル自己検査 ／ トリガーユニット（既定は inert、
-`--enable-queue` なら enabled・active・requests を監視）／ spool の owner・group・mode（requests 1730、results 2750、private 0700）／
+`systemd-analyze security` ≤ 閾値（既定 2.0、本番は `--threshold 2.2`。現ユニットの実測は 2.3、7 節）かつ OK ／ oneshot・root ／ verb テーブル自己検査 ／ トリガーユニット（既定は inert、
+`--enable-queue` なら enabled・active・requests を監視。稼働中のキューには `--enable-queue` が必要）／ spool の owner・group・mode（requests 1730、results 2750、private 0700）／
 `hardshell-ops-req` が許可アカウントのみ（root・ログインユーザー不可）／ STOP パス ／ 監査ログ append-only ／
 wrapper・systemctl・`apply-monitoring.sh` が root 管理（スクリプトは `/` までの親ディレクトリも検査、4.2）／
+ユニットの設定が `apply-monitoring.sh` と runner ディレクトリを隠していない（`sandbox_needed_paths`、7.1）／
 同じ信頼チェックを**ユニットのサンドボックス内**で実行（`sandbox_script_chain`、7.1）。
 インストーラは preflight と `--verify` で **venv（`/opt/hardshell-executor/venv` とその親・中身）が root 所有かつ group/other 書込不可**であることも確認する（root が実行するため。満たさなければ中止）。
 `--enable-queue` の「既に有効」判定は `.path` と `.timer` の両方。
@@ -303,8 +304,23 @@ sudo systemctl restart orca-server.service
 `ProtectSystem=strict`（書込は spool/state/log と HardShell ツリー・compose サービス・collector の配置先のみ）、
 `ProtectHome=read-only` ＋ `ReadWritePaths=-/home/shugo/hardshell -/home/shugo/services`、`PrivateDevices`、`MemoryDenyWriteExecute`、`SystemCallFilter=@system-service`（`@resources @mount @debug @module @clock` 等を除外）、
 ネットワークは `AF_UNIX AF_INET` ＋ `IPAddressDeny=any`/`IPAddressAllow=127.0.0.1`、`CPUQuota=50%`、`MemoryMax=512M`。
-`systemd-analyze security --offline`（systemd 255）の露出スコアは **2.2 OK**。本番の基準は 2.2 なので、`--verify` は `--threshold 2.2` で実行する
-（インストーラの既定 2.0 は `CAP_KILL` 追加前の値で、現在のユニットは 2.1 → 本修正後 2.2）。
+露出スコア（systemd 255.4、2026-12-14 実測）は測り方で違う。
+
+| 測り方 | drop-in なし | `60-home-mode.conf` あり |
+|---|---|---|
+| `systemd-analyze security --offline=true <unit ファイル>` | 2.2 OK | 2.3 OK |
+| 稼働中ユニットの `systemd-analyze security`（`--verify` が使う） | **2.3 OK** | 未実測 |
+
+オフラインと稼働中の差は `IPAddressDeny=` の項目だけ。稼働中の判定は IPv4 の localhost を `127.0.0.0/8` でしか数えないので、
+`IPAddressAllow=127.0.0.1`（/32）は「non-localhost」扱いになる。このため `--verify` の `systemd_analyze_security` は、
+既定の閾値 2.0 でも `--threshold 2.2` でも **fail する**。既定の閾値は上げない。本番で 2.3 を受け入れるか、`IPAddressAllow` を
+`127.0.0.0/8` に広げるか（2.2 になる見込み。未実測で、許可範囲は広がる）は Shugo の判断。
+
+稼働中のキューを検査するときは `--enable-queue` を付ける。付けないと「inert であること」を検査するので `trigger_units` が fail する。
+
+```sh
+sudo operations/install-hardshell-opsd.sh --verify --enable-queue --threshold 2.2
+```
 
 `CAP_KILL` を追加した（タイムアウト時の `killpg` が uid を切り替えた子に対して EPERM にならないように。root は有効な ambient を必要としないので `AmbientCapabilities=` は空のまま）。
 サービスは `StartLimitIntervalSec=0`、path は `TriggerLimit` 60 秒 6 回（4.4）。
@@ -321,17 +337,17 @@ sudo systemctl restart orca-server.service
 - 露出スコア（同一ユニットで home 関連の行だけ変更、`systemd-analyze security --offline`）: 旧 `tmpfs` 2.1 ／ **`read-only` 2.2（採用）** ／ 代案 2.3。
 - 副作用: root の本ユニットから他ユーザーの `/home/*` が **読める**（書けない）ようになる。実行できるのは固定の Tier-1 verb のみで、capability は上記の範囲に限られる。
 
-**ホストの drop-in との関係**: ホストに同等の drop-in `/etc/systemd/system/hardshell-opsd.service.d/60-home-mode.conf`
-（`ProtectHome=no` ＋ `TemporaryFileSystem=/home:mode=0755`）が入っていることがある（あらもとが用意）。
-このユニットで再インストールすると drop-in は冗長になるが無害（drop-in が優先されるので動作は同じ）。ただしスコアは drop-in がある間 **2.3** のままなので、
-**再インストール後は drop-in `60-home-mode.conf` を削除して 2.2 に戻す**:
+**旧 drop-in `60-home-mode.conf` は残してはいけない**: ホストに `/etc/systemd/system/hardshell-opsd.service.d/60-home-mode.conf`
+（`ProtectHome=no` ＋ `TemporaryFileSystem=/home:mode=0755`、あらもとが用意）が入っていることがある。これは `BindPaths` を持つ旧ユニットが前提で、
+現在のユニット（`BindPaths` なし）に重ねると、drop-in が優先されて opsd の `/home` は**空の tmpfs** になる（`ReadWritePaths` は中身を戻さない）。
+`apply-monitoring.sh` も `/home/runner-user/actions-runner` も見えなくなるので、冗長でも無害でもない
+（2026-12-14 に本番で確認。drop-in を外すと `sandbox_script_chain` は通る。`runner-prune` の `runner_not_found` はこれが原因）。
 
-```sh
-sudo rm -f /etc/systemd/system/hardshell-opsd.service.d/60-home-mode.conf
-sudo rmdir --ignore-fail-on-non-empty /etc/systemd/system/hardshell-opsd.service.d
-sudo systemctl daemon-reload
-sudo operations/install-hardshell-opsd.sh --verify --threshold 2.2
-```
+- インストーラは、この drop-in が既知の内容（`[Service]`・`ProtectHome=no`・`TemporaryFileSystem=/home:mode=0755` のみ。コメントと空行は可）なら削除してから `daemon-reload` する。
+  それ以外の内容（symlink を含む）なら、何も変更せずに中止する。中身を確認して削除（残す設定は別名の drop-in へ）してから再実行する。
+- `--verify` の `sandbox_needed_paths` は、ユニットの実効プロパティ（drop-in 込み）で `TemporaryFileSystem=` か `ProtectHome=yes|tmpfs` が
+  `apply-monitoring.sh` か runner ディレクトリを隠し、`BindPaths=` / `BindReadOnlyPaths=` で戻していなければ失敗する。
+  drop-in のファイル名は問わない。この検査は venv の `hardshell` が実行するので、wheel も更新する（`install-hardshell-executor.sh --wheel`）。
 
 `--verify` のレシートには `sandbox_script_chain` が加わる: ユニットの実効プロパティ（drop-in 込み。`systemctl show`）を読み、`ProtectHome=tmpfs` や
 group/other 書込可の `TemporaryFileSystem=` が `/home` 配下のスクリプトを覆っていれば失敗にし、さらに同じプロパティで
@@ -347,7 +363,8 @@ group/other 書込可の `TemporaryFileSystem=` が `/home` 配下のスクリ�
 - [ ] **`sudo -u shugo` と `NoNewPrivileges=yes`**: wrapper が `sudo -u shugo` で git/compose を実行する場合、`NoNewPrivileges` 下では setuid/sudoers の昇格が効かず失敗する。
       wrapper の実装（`sudo`/`setpriv`/`su` のどれか）を確認し、必要なら `NoNewPrivileges` を外す（Tier 2）か wrapper を直接 uid 切替に変える。
 - [ ] 初回は `ref` 付きの無害な verb（例 `timer-start hardshell-watch.timer`）で通し、`output_tail` と監査ログで sandbox の影響が無いことを確認する。
-- [ ] `--verify --enable-queue --threshold 2.2` のレシートが全て pass（CAP_KILL 追加後の露出スコア ≤ 2.2 と、サンドボックス内の `sandbox_script_chain` を含む）。
+- [ ] `--verify --enable-queue --threshold 2.2` のレシートが全て pass（サンドボックス内の `sandbox_script_chain` と `sandbox_needed_paths` を含む。
+      露出スコアは現状 2.3 なので `systemd_analyze_security` は fail する。扱いは 7 節）。
 
 **未検証事項（ホスト未適用）**: この環境では wrapper を実行できないため、sandbox が wrapper の実際の動作
 （git as shugo、docker.sock、`/etc/systemd/system` への書込など）を妨げないかは、有効化後の最初の実行で確認が必要。

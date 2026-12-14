@@ -23,13 +23,17 @@
 #      before anything is rewritten, then waits for a run of hardshell-opsd.service to
 #      finish (it is never stopped; after 960 s the install aborts, nothing rewritten).
 #      A queued request must not run new helpers under the old unit.
+#      Before that, in preflight: a legacy host drop-in hardshell-opsd.service.d/
+#      60-home-mode.conf that is not exactly the known one stops the install.
 #   1. sysusers: write-only requester group hardshell-ops-req (created EMPTY)
 #   2. tmpfiles: /etc/hardshell-opsd (root), spool (requests 1730 root:req,
 #      results 2750 root:req, work/done/rejected/quarantine 0700 root), state dir
 #      0700, log dir 0750
 #   3. example config -> /etc/hardshell-opsd/opsd.json ONLY if absent
 #   4. audit log with the append-only inode flag (chattr +a)
-#   5. unit files (.service + .path + .timer) + systemctl daemon-reload
+#   5. unit files (.service + .path + .timer) + systemctl daemon-reload. Removes the legacy
+#      drop-in 60-home-mode.conf first: with this unit (no BindPaths) its
+#      TemporaryFileSystem=/home hides /home from the runner.
 #   5b. root-owned helpers for the helper verbs (runner-prune, restart-container) in
 #      /usr/local/libexec/hardshell/opsd-*, and the orca-control trigger units
 #      hardshell-autoremediate.service/.timer (installed, NOT enabled)
@@ -51,7 +55,8 @@
 # "OK", oneshot unit, the verb table self-check, trigger units (inert, or live with
 # --enable-queue), spool owners and modes, the requester group holding only allow-listed
 # accounts (never root or shugo), both STOP paths configured and visible, the audit log
-# append-only, the three programs a verb can reach root-controlled, and the script-chain
+# append-only, the three programs a verb can reach root-controlled, apply-monitoring.sh and
+# the runner directory not hidden by TemporaryFileSystem/ProtectHome, and the script-chain
 # trust check run inside the unit's own sandbox (a transient systemd-run process with the
 # unit's mount properties; it catches ProtectHome=tmpfs turning /home into a 1777 tmpfs).
 #
@@ -93,6 +98,7 @@ CONFIG=$ETC_DIR/opsd.json
 SRC_DROPIN="$SCRIPT_DIR/systemd/50-hardshell-ops-queue.conf"
 DROPIN_NAME=50-hardshell-ops-queue.conf
 REQUESTS_DIR=/var/spool/hardshell-ops/requests
+UNIT_DROPIN_DIR=/etc/systemd/system/$UNIT_NAME.d
 REQUESTER_UNIT=""
 DROPIN_DIR=""
 DROPIN=""
@@ -146,6 +152,12 @@ if [[ -n "$REQUESTER_UNIT" ]]; then
   DROPIN_DIR="/etc/systemd/system/$REQUESTER_UNIT.d"
   DROPIN="$DROPIN_DIR/$DROPIN_NAME"
 fi
+
+# Test seam, honoured only with --dry-run, so it can never redirect a real removal.
+if [[ "$DRY_RUN" -eq 1 && -n "${OPSD_INSTALL_UNIT_DROPIN_DIR:-}" ]]; then
+  UNIT_DROPIN_DIR="$OPSD_INSTALL_UNIT_DROPIN_DIR"
+fi
+LEGACY_DROPIN="$UNIT_DROPIN_DIR/60-home-mode.conf"
 
 run() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -201,6 +213,15 @@ run_receipt() {
   run "$VENV/bin/hardshell" opsd hardening-receipt \
     --config "$CONFIG" --unit "$UNIT_NAME" --path-unit "$PATH_NAME" --timer-unit "$TIMER_NAME" \
     --threshold "$THRESHOLD" --receipt "$RECEIPT" "$1"
+}
+
+# True only for the known legacy drop-in: these three lines, plus comments and blanks.
+is_known_legacy_dropin() {
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  local lines
+  lines="$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' -e '/^[#;]/d' "$1" |
+    LC_ALL=C sort)" || return 1
+  [[ "$lines" == $'ProtectHome=no\nTemporaryFileSystem=/home:mode=0755\n[Service]' ]]
 }
 
 # Read-only: can the requester unit write requests/? A warning, never a failure.
@@ -295,6 +316,7 @@ if [[ "$VERIFY" -eq 1 ]]; then
   step "verify: $VENV and its parents are root-owned and not group/other-writable (checked first)"
   step "verify: wrapper, systemctl, apply-monitoring.sh are root-controlled, and so is every parent"
   step "verify: directory of apply-monitoring.sh up to / owned by root or shugo, not group/other-writable"
+  step "verify: the unit's effective TemporaryFileSystem/ProtectHome (drop-ins included) do not hide apply-monitoring.sh or the runner directory without BindPaths"
   step "verify: the same script-chain trust check INSIDE the unit's sandbox (systemd-run with its ProtectHome/TemporaryFileSystem/Bind/ReadWrite properties); ProtectHome=tmpfs with paths under /home fails (/home is a 1777 tmpfs there)"
   step "verify: write receipt $RECEIPT"
   if [[ "$DRY_RUN" -eq 0 && ! -x "$VENV/bin/hardshell" ]]; then
@@ -316,6 +338,15 @@ for f in "$SRC_UNIT" "$SRC_PATH" "$SRC_TIMER" "$SRC_SYSUSERS" "$SRC_TMPFILES" "$
   "${SRC_HELPERS[@]}" "$SRC_TRIGGER_UNIT" "$SRC_TRIGGER_TIMER"; do
   [[ -f "$f" ]] || { echo "missing source file: $f" >&2; exit 1; }
 done
+if [[ -e "$LEGACY_DROPIN" || -L "$LEGACY_DROPIN" ]] && ! is_known_legacy_dropin "$LEGACY_DROPIN"; then
+  cat >&2 <<EOF
+refusing to install: $LEGACY_DROPIN is not the known legacy drop-in
+(a regular file with only [Service], ProtectHome=no, TemporaryFileSystem=/home:mode=0755).
+It overrides the unit and can hide /home from hardshell-opsd. Review it, then remove it
+(keep other settings in a differently named drop-in) and rerun. Nothing was changed.
+EOF
+  exit 1
+fi
 if [[ "$DRY_RUN" -eq 0 ]]; then
   getent passwd "$REQUESTER_USER" >/dev/null || {
     echo "user $REQUESTER_USER missing: nothing to grant the queue to" >&2
@@ -383,6 +414,11 @@ step "5. units $UNIT + $PATH_UNIT + $TIMER_UNIT + daemon-reload (not enabled, no
 run install -m 0644 -o root -g root "$SRC_UNIT" "$UNIT"
 run install -m 0644 -o root -g root "$SRC_PATH" "$PATH_UNIT"
 run install -m 0644 -o root -g root "$SRC_TIMER" "$TIMER_UNIT"
+if [[ -e "$LEGACY_DROPIN" ]]; then
+  step "5. remove the legacy drop-in $LEGACY_DROPIN (it hides /home from this unit)"
+  run rm -f -- "$LEGACY_DROPIN"
+  run rmdir --ignore-fail-on-non-empty -- "$UNIT_DROPIN_DIR"
+fi
 run systemctl daemon-reload
 
 # 5b. Helpers (root-owned, the runner refuses anything else) and the trigger units.

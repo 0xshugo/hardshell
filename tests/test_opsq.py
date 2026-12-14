@@ -1442,6 +1442,7 @@ def test_receipt_passes_on_an_inert_install(ops):
         "requester_group": "pass",
         "audit_log": "pass",
         "executables": "pass",
+        "sandbox_needed_paths": "pass",
         "sandbox_script_chain": "pass",
     }, receipt["checks"]
 
@@ -1573,6 +1574,74 @@ def test_home_sandbox_problems_names_the_unsafe_home_mounts():
     assert "mode 1777" in problems({"TemporaryFileSystem": "/home:mode=1777"}, script)[0]
     assert "mode 0775" in problems({"TemporaryFileSystem": "/home:rw,mode=0775"}, script)[0]
     assert problems({"TemporaryFileSystem": "/var/tmp:mode=1777"}, script) == []
+
+
+def test_receipt_fails_when_a_leftover_dropin_hides_home(ops):
+    """The legacy 60-home-mode.conf on top of a unit without BindPaths (2026-12-14)."""
+    systemd = FakeSystemd(str(ops.config.dir("requests")), ops.config.log_path)
+    systemd.service["ProtectHome"] = "no"
+    systemd.service["TemporaryFileSystem"] = "/home:mode=0755"
+    check = hardening.check_sandbox_needed_paths(
+        ops.config.model_copy(update={"monitoring_script": _SCRIPT}),
+        "hardshell-opsd.service",
+        systemd,
+    )
+    assert check.ok is False
+    for path in (_SCRIPT, hardening.RUNNER_DIR):
+        assert f"{path} is hidden by TemporaryFileSystem=/home:mode=0755" in check.detail
+    # The probe saying "trusted" does not rescue the receipt.
+    receipt = _receipt(ops, systemd=systemd)
+    assert _statuses(receipt)["sandbox_needed_paths"] == "fail" and receipt["result"] == "fail"
+
+
+def test_receipt_fails_when_the_hiding_properties_cannot_be_read(ops):
+    def failing(argv):
+        return 1, ""
+
+    check = hardening.check_sandbox_needed_paths(ops.config, "hardshell-opsd.service", failing)
+    assert check.ok is False and "systemctl show TemporaryFileSystem failed" in check.detail
+
+
+_SCRIPT = "/home/shugo/hardshell/operations/monitoring/apply-monitoring.sh"
+
+
+@pytest.mark.parametrize(
+    ("props", "hidden"),
+    [
+        ({"ProtectHome": "read-only"}, []),
+        ({"ProtectHome": "no"}, []),
+        ({"ProtectHome": "yes"}, ["script", "runner"]),
+        ({"ProtectHome": "tmpfs"}, ["script", "runner"]),
+        ({"TemporaryFileSystem": "/home"}, ["script", "runner"]),
+        ({"TemporaryFileSystem": "/var/tmp:mode=0755 /home/shugo:ro"}, ["script"]),
+        (
+            {"ProtectHome": "tmpfs", "BindPaths": "/home/shugo/hardshell:/home/shugo/hardshell"},
+            ["runner"],
+        ),
+        (
+            {
+                "TemporaryFileSystem": "/home:mode=0755",
+                "BindPaths": "-/home/shugo/hardshell:/home/shugo/hardshell:rbind",
+                "BindReadOnlyPaths": "/home/runner-user/actions-runner",
+            },
+            [],
+        ),
+        # A bind above the tmpfs is covered by it again.
+        ({"TemporaryFileSystem": "/home/shugo", "BindPaths": "/home:/home:rbind"}, ["script"]),
+        # Bound somewhere else: the needed path itself stays empty.
+        ({"TemporaryFileSystem": "/home", "BindPaths": "/home:/mnt/home"}, ["script", "runner"]),
+    ],
+)
+def test_hidden_path_problems(props, hidden):
+    paths = {"script": _SCRIPT, "runner": hardening.RUNNER_DIR}
+    problems = hardening.hidden_path_problems(props, list(paths.values()))
+    assert [p.split(" is hidden by ")[0] for p in problems] == [paths[h] for h in hidden]
+
+
+def test_the_needed_runner_dir_is_the_one_runner_prune_and_the_unit_use():
+    helper = (ROOT / "operations" / "opsd" / "opsd-runner-prune.sh").read_text()
+    assert f'RUNNER_DIR="${{OPSD_RUNNER_DIR:-{hardening.RUNNER_DIR}}}"' in helper
+    assert f"-{hardening.RUNNER_DIR}" in SERVICE.read_text()
 
 
 def test_script_chain_report_uses_the_runners_own_check(ops):
@@ -1720,15 +1789,22 @@ def _fake_systemctl(
     return f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
 
 
-def _install(*flags: str, **units: tuple) -> subprocess.CompletedProcess:
-    # Always --dry-run: it only prints; it cannot touch this host.
+def _install(
+    *flags: str, dropin_dir: Path | None = None, **units: tuple
+) -> subprocess.CompletedProcess:
+    # Always --dry-run: it only prints; it cannot touch this host. The unit's drop-in dir
+    # is redirected too, so a drop-in on this host does not change the output.
     with tempfile.TemporaryDirectory(prefix="ho-bin-") as tmp:
         return subprocess.run(
             ["bash", str(INSTALL), "--dry-run", *flags],
             capture_output=True,
             text=True,
             check=False,
-            env={**os.environ, "PATH": _fake_systemctl(Path(tmp) / "bin", **units)},
+            env={
+                **os.environ,
+                "PATH": _fake_systemctl(Path(tmp) / "bin", **units),
+                "OPSD_INSTALL_UNIT_DROPIN_DIR": str(dropin_dir or Path(tmp) / "none.d"),
+            },
         )
 
 
@@ -2162,6 +2238,50 @@ def test_the_requester_gets_a_short_tail_and_a_log_reference(ops):
     assert 500 < len(ops.result(other)["output_tail"]) <= 2000
     logged = [r for r in _audit_records(ops) if r["event"] == "opsd.result"]
     assert logged and all(len(r["output_tail"]) <= 2000 for r in logged)
+
+
+LEGACY_DROPIN = "[Service]\nProtectHome=no\nTemporaryFileSystem=/home:mode=0755\n"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [LEGACY_DROPIN, "# added by hand\n\n" + LEGACY_DROPIN.replace("\n", "  \r\n")],
+)
+def test_installer_removes_the_legacy_home_dropin_before_the_reload(tmp_path, text):
+    legacy = tmp_path / "60-home-mode.conf"
+    legacy.write_text(text)
+    cmds = _commands(_install(dropin_dir=tmp_path, installed=TRIGGERS, active=TRIGGERS))
+    removal = cmds.index(f"rm -f -- {legacy}")
+    assert cmds[removal + 1] == f"rmdir --ignore-fail-on-non-empty -- {tmp_path}"
+    assert cmds[removal + 2] == "systemctl daemon-reload"
+    assert cmds.index("systemctl stop hardshell-opsd.path") < removal
+    assert legacy.exists()  # --dry-run changes nothing
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        LEGACY_DROPIN + "BindPaths=/home/shugo/hardshell\n",
+        LEGACY_DROPIN.replace("0755", "0700"),
+        "[Service]\nTemporaryFileSystem=/home:mode=0755\n",
+        "",
+    ],
+)
+def test_installer_stops_on_an_unrecognised_home_dropin_before_changing_anything(tmp_path, text):
+    legacy = tmp_path / "60-home-mode.conf"
+    legacy.write_text(text)
+    out = _install(dropin_dir=tmp_path, installed=TRIGGERS, active=TRIGGERS)
+    assert out.returncode == 1
+    assert f"refusing to install: {legacy} is not the known legacy drop-in" in out.stderr
+    assert "[dry-run]" not in out.stdout
+
+
+def test_installer_refuses_a_symlinked_home_dropin_and_ignores_other_dropins(tmp_path):
+    (tmp_path / "70-other.conf").write_text("[Service]\nCPUQuota=10%\n")
+    assert not any(c.startswith("rm ") for c in _commands(_install(dropin_dir=tmp_path)))
+    (tmp_path / "real").write_text(LEGACY_DROPIN)
+    (tmp_path / "60-home-mode.conf").symlink_to(tmp_path / "real")
+    assert _install(dropin_dir=tmp_path).returncode == 1
 
 
 def test_installer_checks_the_venv_and_prints_the_extra_rollback_steps():
