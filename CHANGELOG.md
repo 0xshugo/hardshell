@@ -172,6 +172,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Feedback queue** (2026-12-15): `scripts/feedback/feedback_queue.py` turns the RSI score
+  records, the bot's self-evaluation, merged PRs and the ALERTS history into one redacted JSONL
+  row per signal (chronic alerts, case reversals, silent scanner failures, AI unavailability,
+  owner burden, install friction, missed detections, unreleased fixes) with a destination,
+  status and dedupe key. Local only; nothing is sent. Docs: `docs/feedback-loop.md` §2.
 - **Redacting export for the operations feedback loop** (2026-12-15): `hardshell.feedback.redact`
   rebuilds every exported record from allowlisted, validated fields (counts, rates, durations,
   CVE IDs, listed products and versions, HardShell's own alert, metric and reason names). Unknown
