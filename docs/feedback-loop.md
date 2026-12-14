@@ -210,3 +210,30 @@ positives unknown until then).
 and `--canonical-out` writes it. Solo Guardian signs those bytes with Ed25519, keeps the key, and
 publishes the pack with its detached signature on the Public Verified Trust Page. The pack format
 does not change when it is signed.
+
+## 5. Monthly Community release
+
+Script: `scripts/release/prepare_release.py` (stdlib only). It prepares the release of the next
+minor version; it never tags, never creates a GitHub release and never merges.
+
+```sh
+python3 -I scripts/release/prepare_release.py             # dry run: version, PR list, section
+python3 -I scripts/release/prepare_release.py --write     # edit the files in this checkout
+python3 -I scripts/release/prepare_release.py --open-pr   # branch release/vX.Y.0 from origin/main,
+                                                          # commit, push, open the release PR
+```
+
+- Next version: the next minor after the latest `vX.Y.Z` tag (`v0.1.0` → `v0.2.0`).
+- `CHANGELOG.md`: the `## [Unreleased]` content becomes `## [X.Y.0] - <JST date>` under a new
+  empty `## [Unreleased]`, and a `[X.Y.0]: …/releases/tag/vX.Y.0` link is added. An empty
+  Unreleased section means nothing to release (exit 0).
+- The version is bumped in `pyproject.toml`, `src/hardshell/__init__.py` and the `hardshell`
+  entry of `uv.lock` (CI runs `uv sync --locked`); each must hold the old version exactly once.
+- The PR body lists the merged PRs since the previous tag and the changelog section, and the
+  commands the owner runs after merging (`git tag -s`, `gh release create`).
+- `--open-pr` needs a clean checkout and does nothing while `/etc/aoifuture/hardshell-ops.STOP`
+  exists (exit 4).
+
+Cadence: the bot runs `--open-pr` from its workspace checkout on the first weekday of each
+month. Fixes then reach a release within a month, which is what `upstream_fixes_shipped`,
+`signal_to_release_days` and `unreleased_fix_age_days` (§6) measure.

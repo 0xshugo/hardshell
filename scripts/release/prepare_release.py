@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Prepare the monthly Community release: CHANGELOG section, version bump, release PR.
+
+Stdlib only. Never tags, never creates a GitHub release, never merges: the owner merges the
+release PR, then tags it (docs/feedback-loop.md section 5).
+
+  prepare_release.py                 dry run: print the next version, the section and the PR body
+  prepare_release.py --write         also edit CHANGELOG.md, pyproject.toml, uv.lock and
+                                     src/hardshell/__init__.py in this checkout
+  prepare_release.py --open-pr       --write on a new branch release/vX.Y.0 from origin/main,
+                                     commit, push and open the pull request
+
+The next version is the next minor after the latest vX.Y.Z tag. The release section is the
+current "## [Unreleased]" content; nothing is released when it is empty. --open-pr does
+nothing while the stop switch /etc/aoifuture/hardshell-ops.STOP exists.
+Exit status: 0 done or nothing to release, 2 bad state, 4 halted by the stop switch.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+
+REPO = "0xshugo/hardshell"
+ROOT = Path(__file__).resolve().parents[2]
+STOP_FILE = Path("/etc/aoifuture/hardshell-ops.STOP")
+JST = timezone(timedelta(hours=9))
+TAG_RE = re.compile(r"v([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})")
+UNRELEASED = "## [Unreleased]"
+SECTION_RE = re.compile(r"^## \[", re.M)
+PR_REF = re.compile(r"\(#([0-9]{1,7})\)\s*$")
+
+Run = Callable[..., subprocess.CompletedProcess]
+
+
+@dataclass
+class Plan:
+    previous: str | None
+    version: str  # X.Y.Z without the v
+    date: str
+    section: str  # the Unreleased content
+    prs: list[tuple[int, str]]
+
+    @property
+    def tag(self) -> str:
+        return f"v{self.version}"
+
+    @property
+    def branch(self) -> str:
+        return f"release/{self.tag}"
+
+
+def git(run: Run, root: Path, *args: str) -> str:
+    done = run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        raise RuntimeError(f"git {args[0]} failed: {done.stderr.strip()[:200]}")
+    return done.stdout
+
+
+def latest_tag(run: Run, root: Path) -> str | None:
+    tags = git(run, root, "tag", "--list", "v*", "--sort=-v:refname").split()
+    return next((t for t in tags if TAG_RE.fullmatch(t)), None)
+
+
+def next_minor(tag: str | None, current: str) -> str:
+    source = tag or f"v{current}"
+    match = TAG_RE.fullmatch(source)
+    if not match:
+        raise ValueError(f"cannot read a version from {source!r}")
+    major, minor, _ = (int(p) for p in match.groups())
+    return f"{major}.{minor + 1}.0"
+
+
+def unreleased_section(changelog: str) -> str:
+    start = changelog.find(UNRELEASED)
+    if start < 0:
+        raise ValueError("CHANGELOG.md has no '## [Unreleased]' heading")
+    body_start = start + len(UNRELEASED)
+    following = SECTION_RE.search(changelog, body_start)
+    end = following.start() if following else len(changelog)
+    return changelog[body_start:end].strip("\n")
+
+
+def release_changelog(changelog: str, plan: Plan) -> str:
+    start = changelog.index(UNRELEASED)
+    head = changelog[: start + len(UNRELEASED)]
+    rest = changelog[start + len(UNRELEASED) :]
+    text = f"{head}\n\n## [{plan.version}] - {plan.date}{rest}"
+    link = f"[{plan.version}]: https://github.com/{REPO}/releases/tag/{plan.tag}\n"
+    first_link = re.search(r"^\[[0-9]+\.[0-9]+\.[0-9]+\]: ", text, re.M)
+    if first_link:
+        text = text[: first_link.start()] + link + text[first_link.start() :]
+    else:
+        text = text.rstrip("\n") + "\n\n" + link
+    return text
+
+
+def bump_versions(root: Path, old: str, new: str) -> dict[Path, str]:
+    """New contents of the files that carry the package version (each must match once)."""
+    edits = {
+        root / "pyproject.toml": (f'\nversion = "{old}"\n', f'\nversion = "{new}"\n'),
+        root / "src/hardshell/__init__.py": (
+            f'__version__ = "{old}"',
+            f'__version__ = "{new}"',
+        ),
+        root / "uv.lock": (
+            f'name = "hardshell"\nversion = "{old}"\n',
+            f'name = "hardshell"\nversion = "{new}"\n',
+        ),
+    }
+    out = {}
+    for path, (before, after) in edits.items():
+        text = path.read_text(encoding="utf-8")
+        if text.count(before) != 1:
+            raise ValueError(f"{path.name}: version {old} not found exactly once")
+        out[path] = text.replace(before, after)
+    return out
+
+
+def current_version(root: Path) -> str:
+    match = re.search(r'^version = "([0-9.]+)"$', (root / "pyproject.toml").read_text(), re.M)
+    if not match:
+        raise ValueError("pyproject.toml has no version")
+    return match.group(1)
+
+
+def merged_prs(run: Run, root: Path, since: str | None, ref: str) -> list[tuple[int, str]]:
+    span = f"{since}..{ref}" if since else ref
+    out = []
+    for subject in git(run, root, "log", "--first-parent", "--format=%s", span).splitlines():
+        match = PR_REF.search(subject)
+        if match:
+            out.append((int(match.group(1)), subject[: match.start()].strip()))
+    return out
+
+
+def make_plan(run: Run, root: Path, now: datetime, ref: str = "HEAD") -> Plan:
+    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    tag = latest_tag(run, root)
+    return Plan(
+        previous=tag,
+        version=next_minor(tag, current_version(root)),
+        date=now.astimezone(JST).date().isoformat(),
+        section=unreleased_section(changelog),
+        prs=merged_prs(run, root, tag, ref),
+    )
+
+
+def pr_body(plan: Plan) -> str:
+    lines = [
+        f"## Release {plan.tag}",
+        "",
+        f"Monthly Community release prepared by `scripts/release/prepare_release.py`. "
+        f"Previous release: {plan.previous or 'none'}.",
+        "",
+        "After merge, the owner tags the merge commit and publishes the release:",
+        "",
+        "```sh",
+        f"git tag -s {plan.tag} <merge-commit> -m 'HardShell {plan.tag}'",
+        f"git push origin {plan.tag}",
+        f"gh release create {plan.tag} --repo {REPO} --title 'HardShell {plan.tag}' \\",
+        "  --notes-file <changelog-section>",
+        "```",
+        "",
+        f"### Pull requests since {plan.previous or 'the start'} ({len(plan.prs)})",
+        "",
+        *[f"- #{n} {title}" for n, title in plan.prs],
+        "",
+        "### Changelog section",
+        "",
+        plan.section,
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def apply(plan: Plan, root: Path) -> list[Path]:
+    old = current_version(root)
+    contents = bump_versions(root, old, plan.version)
+    changelog = root / "CHANGELOG.md"
+    contents[changelog] = release_changelog(changelog.read_text(encoding="utf-8"), plan)
+    for path, text in contents.items():
+        path.write_text(text, encoding="utf-8")
+    return sorted(contents)
+
+
+def open_pr(run: Run, root: Path, now: datetime) -> str:
+    if git(run, root, "status", "--porcelain").strip():
+        raise RuntimeError("the checkout has uncommitted changes")
+    git(run, root, "fetch", "--quiet", "--tags", "origin", "main")
+    plan = make_plan(run, root, now, ref="origin/main")
+    if not plan.section.strip():
+        return "nothing to release: the Unreleased section is empty"
+    git(run, root, "switch", "--quiet", "-c", plan.branch, "origin/main")
+    plan = make_plan(run, root, now)
+    changed = apply(plan, root)
+    git(run, root, "add", "--", *(str(p.relative_to(root)) for p in changed))
+    git(run, root, "commit", "--quiet", "-m", f"chore(release): prepare {plan.tag}")
+    git(run, root, "push", "--quiet", "-u", "origin", plan.branch)
+    body = pr_body(plan)
+    done = run(
+        [
+            "gh",
+            "pr",
+            "create",
+            "--repo",
+            REPO,
+            "--base",
+            "main",
+            "--head",
+            plan.branch,
+            "--title",
+            f"chore(release): {plan.tag}",
+            "--body-file",
+            "-",
+        ],
+        input=body,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if done.returncode != 0:
+        raise RuntimeError(f"gh pr create failed: {done.stderr.strip()[:200]}")
+    return done.stdout.strip()
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    run: Run = subprocess.run,
+    now: datetime | None = None,
+    root: Path = ROOT,
+    stop_file: Path = STOP_FILE,
+) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--write", action="store_true", help="edit the files in this checkout")
+    mode.add_argument("--open-pr", action="store_true", help="branch, commit, push, open PR")
+    args = parser.parse_args(argv)
+    now = now or datetime.now(UTC)
+    try:
+        if args.open_pr:
+            if _stopped(stop_file):
+                print(f"prepare-release: halted by stop switch {stop_file}", file=sys.stderr)
+                return 4
+            print(open_pr(run, root, now))
+            return 0
+        plan = make_plan(run, root, now)
+        if not plan.section.strip():
+            print("nothing to release: the Unreleased section is empty")
+            return 0
+        if args.write:
+            for path in apply(plan, root):
+                print(f"updated {path.relative_to(root)}")
+        print(f"next version: {plan.tag} (previous {plan.previous or 'none'})")
+        print(f"branch: {plan.branch}\n")
+        print(pr_body(plan))
+        return 0
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"prepare-release: {exc}", file=sys.stderr)
+        return 2
+
+
+def _stopped(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+if __name__ == "__main__":
+    sys.exit(main())
