@@ -172,6 +172,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Redacting export for the operations feedback loop** (2026-12-15): `hardshell.feedback.redact`
+  rebuilds every exported record from allowlisted, validated fields (counts, rates, durations,
+  CVE IDs, listed products and versions, HardShell's own alert, metric and reason names). Unknown
+  fields fail closed, and rendered text is checked against deny patterns (addresses, URLs, paths,
+  digests, fingerprints, tokens, tracker references, this host's name). Docs:
+  `docs/feedback-loop.md`.
 - **Ops request queue (shipped disabled)**: a root-side queue so the bot can run the
   pre-approved Tier-1 operations without waiting for a human. `orca-control` drops a
   JSON request (`hardshell ops request <verb> [args] --reason ... --ref ...`) into
