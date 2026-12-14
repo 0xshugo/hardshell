@@ -1390,7 +1390,10 @@ class FakeSystemd:
                 return 0, self.service[prop] + "\n"
             if prop in self.path_props and unit == "hardshell-opsd.path":
                 return 0, self.path_props[prop] + "\n"
-            return 0, self.units[unit][prop] + "\n"
+            table = self.units.get(unit)
+            if table is None or prop not in table:
+                return 1, ""
+            return 0, table[prop] + "\n"
         raise AssertionError(argv)
 
 
@@ -1444,7 +1447,71 @@ def test_receipt_passes_on_an_inert_install(ops):
         "executables": "pass",
         "sandbox_needed_paths": "pass",
         "sandbox_script_chain": "pass",
+        "running_groups": "pass",
     }, receipt["checks"]
+    assert receipt["warnings"] == []
+
+
+def _group_runner(argv, *, user="orca-control", pid="42", groups="985 988 974 973"):
+    argv = list(argv)
+    if argv[:4] == ["systemctl", "show", "--value", "-p"]:
+        prop = argv[4]
+        if prop == "User":
+            return 0, user + "\n"
+        if prop == "MainPID":
+            return 0, pid + "\n"
+        return 1, ""
+    if argv[:2] == ["id", "-G"]:
+        return 0, groups + "\n"
+    raise AssertionError(argv)
+
+
+def test_running_group_drift_warns_without_failing_the_check(tmp_path):
+    proc = tmp_path / "42"
+    proc.mkdir()
+    # Primary gid 985 is listed in Groups too, as on the production kernel.
+    # 973 is on the account and absent from the process: the 12/13 miss.
+    (proc / "status").write_text("Gid:\t985\t985\t985\t985\nGroups:\t974 985 988\n")
+    names = {
+        985: "orca-control",
+        988: "docker",
+        974: "hardshell-ops-req",
+        973: "nexus-outcome",
+    }
+    check = hardening.check_running_account_groups(
+        lambda argv: _group_runner(argv),
+        tmp_path,
+        group_name=names.get,
+    )
+    assert check.ok
+    assert check.detail.startswith("warning:")
+    assert "nexus-outcome" in check.detail
+    assert check.observed["missing_from_process"] == ["nexus-outcome"]
+    assert check.observed["extra_in_process"] == []
+
+
+def test_running_groups_match_when_the_process_has_the_account(tmp_path):
+    proc = tmp_path / "42"
+    proc.mkdir()
+    (proc / "status").write_text("Gid:\t985\t985\t985\t985\nGroups:\t973 974 985 988\n")
+    check = hardening.check_running_account_groups(
+        lambda argv: _group_runner(argv),
+        tmp_path,
+        group_name=str,
+    )
+    assert check.ok
+    assert not check.detail.startswith("warning:")
+    assert check.observed["missing_from_process"] == []
+
+
+def test_running_groups_skip_when_the_unit_is_absent():
+    def runner(argv):
+        assert list(argv)[:3] == ["systemctl", "show", "--value"]
+        return 1, ""
+
+    check = hardening.check_running_account_groups(runner, Path("/proc"))
+    assert check.ok
+    assert "not installed" in check.detail
 
 
 def test_receipt_demands_the_queue_be_off_unless_enabled(ops):

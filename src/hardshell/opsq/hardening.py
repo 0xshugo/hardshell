@@ -17,7 +17,7 @@ import os
 import socket
 import stat
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -50,6 +50,9 @@ DEFAULT_UNIT = "hardshell-opsd.service"
 DEFAULT_PATH_UNIT = "hardshell-opsd.path"
 DEFAULT_TIMER_UNIT = "hardshell-opsd.timer"
 DEFAULT_RECEIPT = Path("/var/lib/hardshell-opsd/hardening-receipt.json")
+# The fleet controller. Its supplementary groups are whatever the account has
+# now, not a list kept in this repo. A new group applies only after restart.
+ORCA_SERVER_UNIT = "orca-server.service"
 # setgid keeps new result files in hardshell-ops-req (tests patch it where setgid is blocked).
 RESULTS_MODE = 0o2750
 # The tree the runner-prune helper works in (RUNNER_DIR default in opsd-runner-prune.sh).
@@ -507,6 +510,118 @@ def check_sandbox_script_chain(
     return Check("sandbox_script_chain", False, "; ".join([detail, *static]), observed)
 
 
+def _default_group_name(gid: int) -> str:
+    import grp
+
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
+
+
+def _id_set(field: str) -> set[int]:
+    return {int(tok) for tok in field.split() if tok.isdigit()}
+
+
+def check_running_account_groups(
+    runner: Runner,
+    proc: Path | None = None,
+    *,
+    unit: str = ORCA_SERVER_UNIT,
+    group_name: Callable[[int], str] | None = None,
+) -> Check:
+    """Warn when the running main process does not have the account's groups.
+
+    The expected set is ``id -G`` of the unit's ``User`` (primary and
+    supplementary). It is not a hardcoded list: a group added by another
+    procedure, such as ``nexus-outcome``, counts the same as ``hardshell-ops-req``.
+    ``/proc/<pid>/status`` ``Groups`` is the supplementary list from process
+    start; ``Gid`` is included so a kernel that omits the primary group from
+    ``Groups`` does not look like drift. ``id`` and ``sudo -u`` start a new
+    process and are not this check.
+
+    Drift is a warning. The receipt still passes: restarting the fleet
+    controller is an owner decision, and this check must not fail an opsd
+    install that is otherwise sound.
+    """
+    name_of = group_name or _default_group_name
+    root = proc or Path("/proc")
+    user = _show(unit, "User", runner)
+    pid_text = _show(unit, "MainPID", runner)
+    observed: dict[str, Any] = {"unit": unit, "User": user, "MainPID": pid_text}
+    if user is None and pid_text is None:
+        return Check(
+            "running_groups",
+            True,
+            f"{unit} is not installed; group drift not checked",
+            observed,
+        )
+    if not user:
+        return Check(
+            "running_groups",
+            True,
+            f"warning: {unit} has no User; group drift not checked",
+            observed,
+        )
+    rc, out = runner(["id", "-G", user])
+    if rc != 0 or not out.strip():
+        return Check(
+            "running_groups",
+            True,
+            f"warning: cannot read groups of {user}",
+            observed,
+        )
+    expected = _id_set(out)
+    observed["account_groups"] = sorted(name_of(gid) for gid in expected)
+    pid = int(pid_text) if pid_text and pid_text.isdigit() else 0
+    if pid <= 0:
+        return Check(
+            "running_groups",
+            True,
+            f"warning: {unit} is not running; live groups were not compared",
+            observed,
+        )
+    try:
+        status = (root / str(pid) / "status").read_text()
+    except OSError as exc:
+        return Check(
+            "running_groups",
+            True,
+            f"warning: cannot read process status ({type(exc).__name__})",
+            observed,
+        )
+    fields = {}
+    for line in status.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            fields[key] = value.strip()
+    # Groups is the supplementary set captured at start. Union Gid so the
+    # primary group is not reported missing when the kernel leaves it out.
+    actual = _id_set(fields.get("Groups", "")) | _id_set(fields.get("Gid", ""))
+    observed["process_groups"] = sorted(name_of(gid) for gid in actual)
+    missing = sorted(name_of(gid) for gid in expected - actual)
+    extra = sorted(name_of(gid) for gid in actual - expected)
+    observed["missing_from_process"] = missing
+    observed["extra_in_process"] = extra
+    if not missing and not extra:
+        return Check(
+            "running_groups",
+            True,
+            f"running groups match account {user}",
+            observed,
+        )
+    parts = [f"warning: {unit} main process groups differ from account {user}"]
+    if missing:
+        parts.append("missing in the process: " + ", ".join(missing))
+    if extra:
+        parts.append("only in the process: " + ", ".join(extra))
+    parts.append(
+        "restart the service after the owner approves, then compare again; "
+        "id and sudo -u do not show the running process"
+    )
+    return Check("running_groups", True, "; ".join(parts), observed)
+
+
 def check_verb_table() -> Check:
     problems = self_check()
     return Check(
@@ -538,6 +653,7 @@ def build_receipt(
         check_systemd_analyze(unit, threshold, runner),
         check_service_identity(unit, runner),
         check_verb_table(),
+        check_running_account_groups(runner),
     ]
     try:
         config = load_opsd_config(config_path, trusted_uids=trusted_uids)
@@ -556,6 +672,7 @@ def build_receipt(
             check_sandbox_script_chain(config, config_path, unit, runner),
         ]
     ok = all(c.ok for c in checks)
+    warnings = [c.detail for c in checks if c.detail.startswith("warning:")]
     return {
         "schema_version": RECEIPT_SCHEMA,
         "generated_at": (now or datetime.now(UTC)).isoformat(),
@@ -566,5 +683,6 @@ def build_receipt(
         "config_path": str(config_path),
         "queue_enabled": enabled,
         "result": "pass" if ok else "fail",
+        "warnings": warnings,
         "checks": [c.as_dict() for c in checks],
     }
