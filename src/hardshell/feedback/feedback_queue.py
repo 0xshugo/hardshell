@@ -53,6 +53,7 @@ SEVERITIES = ("critical", "warning", "info", "none")
 HISTORY_DAYS = 30
 CHRONIC_EPISODES_7D = 3  # spec section 1.4: three or more times in seven days
 CHRONIC_SECONDS = 72 * 3600
+ALERT_WINDOW_DAYS = 7
 AI_READY_FLOOR = 0.5
 FRICTION_WINDOW_DAYS = 14
 FRICTION_MIN_FIXES = 3
@@ -330,6 +331,9 @@ def _names(template: str) -> list[str]:
 
 
 def _pick(fields: dict[str, Any], template: str) -> dict[str, Any]:
+    missing = [k for k in _names(template) if k not in fields]
+    if missing:
+        raise r.RedactionError(f"untrusted_export:$evidence.{missing[0]}:missing")
     return {k: fields[k] for k in _names(template)}
 
 
@@ -488,9 +492,19 @@ def summarize_alerts(response: Any, now: datetime) -> dict[str, Any]:
     """
     result = response["data"]["result"]
     step = 300
+    # Only the seven days ending now: an old saved response or a longer query must not be
+    # reported as recent firing.
+    until = now.timestamp()
+    since = until - ALERT_WINDOW_DAYS * 86400
     series_stamps = []
     for series in result:
-        stamps = sorted(float(sample[0]) for sample in series["values"])
+        stamps = sorted(
+            stamp
+            for stamp in (float(sample[0]) for sample in series["values"])
+            if since <= stamp <= until
+        )
+        if not stamps:
+            continue
         gaps = [b - a for a, b in zip(stamps, stamps[1:], strict=False) if b > a]
         if gaps:
             step = min(step, int(min(gaps)))
@@ -515,7 +529,9 @@ def selfeval_signals(rows: list[Any], now: datetime) -> list[Signal]:
     today = files.jst_date(now)
     recent_from = (now - timedelta(days=SELFEVAL_DAYS)).astimezone(files.JST).date().isoformat()
     months: dict[str, dict[str, int]] = {}
-    missed, missed_first = 0, None
+    # Misses are grouped by the ISO week they happened in, the week that keys the row, so a
+    # miss never moves into another week's row as older observations leave the lookback.
+    missed: dict[str, tuple[int, str]] = {}
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -544,8 +560,10 @@ def selfeval_signals(rows: list[Any], now: datetime) -> list[Signal]:
         value = row.get("missed_proactive")
         if day >= recent_from and isinstance(value, int) and not isinstance(value, bool):
             if value > 0:
-                missed += value
-                missed_first = min(missed_first or day, day)
+                iso = datetime.fromisoformat(day).isocalendar()
+                week = f"{iso.year}-W{iso.week:02d}"
+                total, first = missed.get(week, (0, day))
+                missed[week] = (total + value, min(first, day))
     this_month = today[:7]
     for month, tally in sorted(months.items()):
         # A month is reported once it is over: a running month would change every day.
@@ -563,14 +581,13 @@ def selfeval_signals(rows: list[Any], now: datetime) -> list[Signal]:
                 fields,
             )
         )
-    if missed:
-        week = datetime.fromisoformat(missed_first).isocalendar()
-        fields = {"missed": missed}
+    for week, (total, first) in sorted(missed.items()):
+        fields = {"missed": total}
         out.append(
             Signal(
                 "missed_proactive",
-                (f"{week.year}-W{week.week:02d}",),
-                missed_first,
+                (week,),
+                first,
                 "weekly-review",
                 (),
                 fields,

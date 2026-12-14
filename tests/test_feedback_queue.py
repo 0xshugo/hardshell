@@ -302,7 +302,7 @@ def test_alerts_file_is_summarised_like_score_report(tmp_path: Path) -> None:
 
 
 def test_alert_episodes_are_counted_per_series(tmp_path: Path) -> None:
-    base = 1_765_000_000
+    base = int(NOW.timestamp()) - 3600
     series = [
         {
             "metric": {"alertname": "HardshellFeedGaps", "severity": "warning", "i": str(i)},
@@ -312,6 +312,54 @@ def test_alert_episodes_are_counted_per_series(tmp_path: Path) -> None:
     ]
     summary = fq.summarize_alerts({"data": {"result": series}}, NOW)
     assert summary["by_alert"][0]["episodes"] == 3
+
+
+def test_alert_samples_outside_the_last_seven_days_are_ignored() -> None:
+    now = int(NOW.timestamp())
+    old = now - 8 * 86400
+    series = [
+        {
+            "metric": {"alertname": "HardshellFeedGaps", "severity": "warning"},
+            "values": [[old, "1"], [old + 300, "1"], [now - 600, "1"], [now + 600, "1"]],
+        },
+        {
+            "metric": {"alertname": "HardshellFeedGaps", "severity": "critical"},
+            "values": [[old, "1"]],
+        },
+    ]
+    summary = fq.summarize_alerts({"data": {"result": series}}, NOW)
+    assert summary["by_alert"] == [
+        {
+            "alertname": "HardshellFeedGaps",
+            "severity": "warning",
+            "episodes": 1,
+            "firing_seconds": 300,
+        }
+    ]
+
+
+def test_missed_proactive_rows_are_per_iso_week() -> None:
+    rows = [
+        {"date": "2026-12-12", "missed_proactive": 1},  # 2026-W50 (Saturday)
+        {"date": "2026-12-13", "missed_proactive": 2},  # 2026-W50 (Sunday)
+        {"date": "2026-12-14", "missed_proactive": 4},  # 2026-W51 (Monday)
+    ]
+    signals = [s for s in fq.selfeval_signals(rows, NOW) if s.signal == "missed_proactive"]
+    assert [(s.key_parts, s.seen, s.evidence) for s in signals] == [
+        (("2026-W50",), "2026-12-12", {"missed": 3}),
+        (("2026-W51",), "2026-12-14", {"missed": 4}),
+    ]
+    later = fq.selfeval_signals(rows[1:], NOW)
+    w50 = [s for s in later if s.key_parts == ("2026-W50",)]
+    assert w50[0].evidence == {"missed": 2}
+
+
+def test_row_missing_a_template_field_is_a_redaction_error(tmp_path: Path) -> None:
+    rows = run(tmp_path, selfeval=SELFEVAL).rows
+    row = next(row for row in rows if "missed" in row["evidence"])
+    broken = {**row, "evidence": {}}
+    with pytest.raises(r.RedactionError):
+        fq.check_row(broken)
 
 
 def test_main_writes_the_queue_0600_and_refuses_production(tmp_path: Path, capsys) -> None:
