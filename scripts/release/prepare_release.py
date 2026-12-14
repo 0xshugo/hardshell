@@ -195,10 +195,18 @@ def open_pr(run: Run, root: Path, now: datetime) -> str:
     if git(run, root, "status", "--porcelain").strip():
         raise RuntimeError("the checkout has uncommitted changes")
     git(run, root, "fetch", "--quiet", "--tags", "origin", "main")
-    plan = make_plan(run, root, now, ref="origin/main")
-    if not plan.section.strip():
-        return "nothing to release: the Unreleased section is empty"
-    git(run, root, "switch", "--quiet", "-c", plan.branch, "origin/main")
+    # Decide from origin/main, not from this checkout: after last month's run the checkout
+    # still sits on that release branch with an empty Unreleased section.
+    main_changelog = git(run, root, "show", "origin/main:CHANGELOG.md")
+    if not unreleased_section(main_changelog).strip():
+        return "nothing to release: the Unreleased section on origin/main is empty"
+    tag = latest_tag(run, root)
+    pyproject = git(run, root, "show", "origin/main:pyproject.toml")
+    found = re.search(r'^version = "([0-9.]+)"$', pyproject, re.M)
+    if not found:
+        raise ValueError("origin/main:pyproject.toml has no version")
+    branch = f"release/v{next_minor(tag, found.group(1))}"
+    git(run, root, "switch", "--quiet", "-c", branch, "origin/main")
     plan = make_plan(run, root, now)
     changed = apply(plan, root)
     git(run, root, "add", "--", *(str(p.relative_to(root)) for p in changed))

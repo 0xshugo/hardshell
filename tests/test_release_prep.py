@@ -175,6 +175,27 @@ def test_open_pr_branches_commits_pushes_and_opens(repo: Path, tmp_path: Path) -
     assert "release/v0.2.0" in branches
 
 
+def test_open_pr_reads_origin_main_not_the_checkout(repo: Path, tmp_path: Path) -> None:
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(repo), str(origin)], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)], check=True)
+    # The checkout sits on last month's release branch with an empty Unreleased section.
+    g = ["git", "-C", str(repo)]
+    subprocess.run([*g, "switch", "-q", "-c", "release/v0.1.5"], check=True)
+    pr.apply(pr.make_plan(subprocess.run, repo, NOW), repo)
+    subprocess.run([*g, "commit", "-qam", "chore(release): old"], check=True)
+    assert pr.unreleased_section((repo / "CHANGELOG.md").read_text()) == ""
+
+    def run(cmd, **kw):
+        if cmd[0] == "gh":
+            return subprocess.CompletedProcess(cmd, 0, "https://github.com/x/y/pull/6\n", "")
+        return subprocess.run(cmd, **kw)
+
+    assert pr.main(["--open-pr"], run=run, now=NOW, root=repo, stop_file=repo / "STOP") == 0
+    branch = subprocess.run([*g, "branch", "--show-current"], capture_output=True, text=True)
+    assert branch.stdout.strip() == "release/v0.2.0"
+
+
 def test_open_pr_refuses_a_dirty_checkout(repo: Path) -> None:
     (repo / "CHANGELOG.md").write_text(CHANGELOG + "\nlocal edit\n")
     assert pr.main(["--open-pr"], now=NOW, root=repo, stop_file=repo / "STOP") == 2
