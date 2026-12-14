@@ -232,7 +232,9 @@ python3 -I scripts/release/prepare_release.py --open-pr   # branch release/vX.Y.
 - The PR body lists the merged PRs since the previous tag and the changelog section, and the
   commands the owner runs after merging (`git tag -s`, `gh release create`).
 - `--open-pr` needs a clean checkout and does nothing while the shared ops stop file
-  exists (exit 4).
+  exists (always checked; `--stop-file` adds another file to check) (exit 4).
+- `--write` and `--open-pr` refuse to run in a checkout under a production path (the same list
+  the feedback tools use, including the production tree) (exit 2); a dry run only reads.
 
 Cadence: the bot runs `--open-pr` from its workspace checkout on the first weekday of each
 month. Fixes then reach a release within a month, which is what `upstream_fixes_shipped`,

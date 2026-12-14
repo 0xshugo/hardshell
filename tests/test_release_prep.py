@@ -19,6 +19,17 @@ sys.modules["prepare_release"] = pr
 _spec.loader.exec_module(pr)
 
 NOW = datetime(2026, 12, 31, 16, 0, tzinfo=UTC)  # 2027-01-01 01:00 JST
+STOP_FILE_AT_IMPORT = pr.STOP_FILE
+
+
+@pytest.fixture(autouse=True)
+def default_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The always-checked default stop file, moved into tmp_path for the test."""
+    path = tmp_path / "default-hardshell-ops.STOP"
+    monkeypatch.setattr(pr, "STOP_FILE", path)
+    monkeypatch.delenv(pr.STOP_ENV, raising=False)
+    return path
+
 
 CHANGELOG = """# Changelog
 
@@ -199,3 +210,27 @@ def test_open_pr_reads_origin_main_not_the_checkout(repo: Path, tmp_path: Path) 
 def test_open_pr_refuses_a_dirty_checkout(repo: Path) -> None:
     (repo / "CHANGELOG.md").write_text(CHANGELOG + "\nlocal edit\n")
     assert pr.main(["--open-pr"], now=NOW, root=repo, stop_file=repo / "STOP") == 2
+
+
+def test_default_stop_file_is_shared_and_always_checked(repo: Path, default_stop: Path) -> None:
+    assert Path("/etc/aoifuture/hardshell-ops.STOP") == STOP_FILE_AT_IMPORT
+    default_stop.write_text("")
+    calls = []
+    args = ["--open-pr", "--stop-file", str(repo / "elsewhere.STOP")]
+    assert pr.main(args, run=lambda *a, **k: calls.append(a), now=NOW, root=repo) == 4
+    assert calls == []
+
+
+@pytest.mark.parametrize("mode", ["--write", "--open-pr"])
+def test_refuses_to_change_a_production_checkout(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    assert "/home/shugo/hardshell" in pr.PRODUCTION_PREFIXES
+    monkeypatch.setattr(pr, "PRODUCTION_PREFIXES", (str(repo),))
+    before = (repo / "CHANGELOG.md").read_text()
+    calls = []
+    assert pr.main([mode], run=lambda *a, **k: calls.append(a), now=NOW, root=repo) == 2
+    assert calls == []
+    assert (repo / "CHANGELOG.md").read_text() == before
+    # A dry run only reads, so it is still allowed there.
+    assert pr.main([], now=NOW, root=repo) == 0

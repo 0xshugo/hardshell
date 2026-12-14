@@ -12,7 +12,9 @@ release PR, then tags it (docs/feedback-loop.md section 5).
 
 The next version is the next minor after the latest vX.Y.Z tag. The release section is the
 current "## [Unreleased]" content; nothing is released when it is empty. --open-pr does
-nothing while the shared ops stop file exists (STOP_FILE, or HARDSHELL_OPS_STOP_FILE).
+nothing while the shared ops stop file STOP_FILE exists (always checked; --stop-file or
+HARDSHELL_OPS_STOP_FILE only add another file to check). --write and --open-pr refuse to run
+in a checkout under a production path (the feedback tools' production-tree guard).
 Exit status: 0 done or nothing to release, 2 bad state, 4 halted by the stop switch.
 """
 
@@ -30,8 +32,14 @@ from pathlib import Path
 
 REPO = "0xshugo/hardshell"
 ROOT = Path(__file__).resolve().parents[2]
-# Same default as the feedback filer; keep it.
-STOP_FILE = Path(os.environ.get("HARDSHELL_OPS_STOP_FILE") or "/etc/aoifuture/hardshell-ops.STOP")
+sys.path.insert(0, str(ROOT / "src"))
+
+from hardshell.feedback.files import PRODUCTION_PREFIXES  # noqa: E402
+
+# Same file as the feedback filer, broker, executor and ops queue; always checked. An
+# override can only add a file to check.
+STOP_FILE = Path("/etc/aoifuture/hardshell-ops.STOP")
+STOP_ENV = "HARDSHELL_OPS_STOP_FILE"
 JST = timezone(timedelta(hours=9))
 TAG_RE = re.compile(r"v([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})")
 UNRELEASED = "## [Unreleased]"
@@ -246,18 +254,31 @@ def main(
     run: Run = subprocess.run,
     now: datetime | None = None,
     root: Path = ROOT,
-    stop_file: Path = STOP_FILE,
+    stop_file: Path | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--write", action="store_true", help="edit the files in this checkout")
     mode.add_argument("--open-pr", action="store_true", help="branch, commit, push, open PR")
+    parser.add_argument(
+        "--stop-file", type=Path, help=f"an extra stop file, checked in addition to {STOP_FILE}"
+    )
     args = parser.parse_args(argv)
     now = now or datetime.now(UTC)
+    if args.write or args.open_pr:
+        production = _production(root)
+        if production:
+            print(
+                f"prepare-release: refusing to change a checkout under production path "
+                f"{production}",
+                file=sys.stderr,
+            )
+            return 2
     try:
         if args.open_pr:
-            if _stopped(stop_file):
-                print(f"prepare-release: halted by stop switch {stop_file}", file=sys.stderr)
+            halted = _stopped(stop_file or args.stop_file)
+            if halted:
+                print(f"prepare-release: halted by stop switch {halted}", file=sys.stderr)
                 return 4
             print(open_pr(run, root, now))
             return 0
@@ -277,14 +298,30 @@ def main(
         return 2
 
 
-def _stopped(path: Path) -> bool:
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return True
+def _production(root: Path) -> str | None:
+    resolved = root.expanduser().resolve()
+    for prefix in PRODUCTION_PREFIXES:
+        if resolved == Path(prefix) or resolved.is_relative_to(prefix):
+            return prefix
+    return None
+
+
+def _stopped(extra: Path | None = None) -> str | None:
+    """The first stop file that exists (or cannot be inspected): STOP_FILE, the env, extra."""
+    paths = [STOP_FILE]
+    if os.environ.get(STOP_ENV):
+        paths.append(Path(os.environ[STOP_ENV]))
+    if extra is not None:
+        paths.append(extra)
+    for path in paths:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return f"{path} (uninspectable)"
+        return str(path)
+    return None
 
 
 if __name__ == "__main__":
