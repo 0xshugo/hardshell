@@ -138,6 +138,9 @@ def test_non_mapping_and_non_string_keys_fail() -> None:
 
 LEAKS = [
     "address 203.0.113.7 answered",
+    "seen on 198.51.100.4.",
+    "(10.0.0.1)",
+    "ip=192.168.1.10,",
     "ipv6 2001:db8:0:1::5 answered",
     "see https://example.invalid/x",
     "see www.example",

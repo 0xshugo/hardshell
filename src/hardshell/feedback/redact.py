@@ -125,7 +125,7 @@ SCOPES = frozenset(
 
 # Patterns that must never appear in exported text, whatever produced it.
 DENY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("ipv4", re.compile(r"(?<![0-9.])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![0-9.])")),
+    ("ipv4", re.compile(r"(?<![0-9])(?<![0-9]\.)[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![0-9]|\.[0-9])")),
     ("ipv6", re.compile(r"(?i)(?<![0-9a-f:])(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{0,4}|::[0-9a-f]")),
     ("url", re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://|\bwww\.")),
     (
@@ -440,10 +440,22 @@ def check_text(text: str, extra_terms: Iterable[str] = ()) -> str:
         if pattern.search(text):
             raise _fail("text", name)
     lowered = text.lower()
-    for term in (*host_terms(), *(t.lower() for t in extra_terms)):
+    for term in (*host_terms(), *_EXTRA_TERMS, *(t.lower() for t in extra_terms)):
         if term and term in lowered:
             raise _fail("text", "host_term")
     return text
+
+
+_EXTRA_TERMS: tuple[str, ...] = ()
+DEFAULT_DENY_TERMS = (
+    Path(os.environ.get("HOME", "/nonexistent")) / ".config/hardshell-feedback/deny-terms.txt"
+)
+
+
+def use_deny_terms(terms: Iterable[str]) -> None:
+    """Make ``check_text`` reject these names for the rest of the process."""
+    global _EXTRA_TERMS
+    _EXTRA_TERMS = tuple(t.lower() for t in terms if t)
 
 
 def load_deny_terms(path: Path | None) -> tuple[str, ...]:
