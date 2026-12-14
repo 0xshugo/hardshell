@@ -83,20 +83,29 @@ One JSONL row per signal (`hardshell.feedback-queue/v0`):
 | `proposed_destination` | `community-issue`, `business-issue`, `release-notes`, `weekly-review` |
 | `labels` | from `ops-origin`, `missed-detection`, `install-friction` |
 | `title`, `redacted_summary` | rendered from fixed templates with validated values, then text-checked |
-| `status` | `proposed` (filable), `held` (not filed), `filed`, `duplicate`, `rejected`, `released` |
+| `status` | `proposed` (filable), `held` (not filed), `filing` (the filer is creating the issue), `filed`, `duplicate`, `rejected`, `released` |
 | `evidence` | the validated values behind the summary |
 | `issue`, `filed_at` | set by the filer: `{"repo": "community"\|"business", "number": N}` |
 
 | Signal | Source | When | Destination |
 |---|---|---|---|
-| `chronic_alert` | rsi-score `alert_volume.last_7d`, or `--alerts` | 3 or more episodes or 72 h firing in 7 days (spec §1.4) | community, `ops-origin` |
+| `chronic_alert` | rsi-score `alert_volume.last_7d`, or `--alerts` (samples of the last 7 days only) | 3 or more episodes or 72 h firing in 7 days (spec §1.4) | business, `ops-origin` |
 | `case_reversal` | rsi-score `case_reversal_rate.reversed_by_reason` | a flagged case moved to `not_affected` | community, `ops-origin` |
-| `scanner_silent_failure` | rsi-score `scanner_silent_failure_cross_check` | a scanner `ok` with 0 or >90% fewer findings | community, `ops-origin`, `missed-detection` |
-| `ai_unavailable` | rsi-score `ai_readiness_share.last_7d` | a provider ready in under half of the runs | community, `ops-origin` |
+| `scanner_silent_failure` | rsi-score `scanner_silent_failure_cross_check` | a scanner `ok` with 0 or >90% fewer findings | business, `ops-origin`, `missed-detection` |
+| `ai_unavailable` | rsi-score `ai_readiness_share.last_7d` | a provider ready in under half of the runs | business, `ops-origin` |
 | `owner_burden` | selfeval `manual`, `asks`, `asks_unneeded`, `owner_roundtrips_3plus` | per finished month with any burden | business (`0xshugo/hardshell-business`) |
 | `install_friction` | merged PRs | 3 or more `fix(<scope>)` PRs in 14 days for install, opsd, opsq, share, monitoring, executor or broker | community, `ops-origin`, `install-friction` |
 | `missed_proactive` | selfeval `missed_proactive` | any in the last 7 days | weekly review only: what was missed is free text and stays on the host |
 | `unreleased_fix` | merged `fix:` PRs and the latest `v*` tag | merged after the tag | release notes; becomes `released` when a tag contains it |
+
+Routing is fixed in code (`ROUTES`): the destination and labels follow from the signal, never
+from the row. Anything that shows the host's live security posture (a chronic alert, a silent
+scanner failure, an unavailable AI provider, owner burden) and any signal whose evidence names
+the operator's stack (`is_public_safe()` fails) goes only to the private business repository.
+The public repository gets generic product defects only: rule logic (case reversals) and install
+friction (repeated merged fixes). `check_row()` refuses a row whose destination, labels or status
+differ from its route, so editing the queue cannot point a row at the public repository; the
+generator puts unfiled rows back on their route.
 
 Rules:
 - A value that fails redaction drops that one row; the run prints `rejected` counts by signal and
