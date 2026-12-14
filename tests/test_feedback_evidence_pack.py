@@ -9,9 +9,20 @@ from pathlib import Path
 import pytest
 
 from hardshell.feedback import evidence_pack as ep
+from hardshell.feedback import filer
 from hardshell.feedback import redact as r
 
 NOW = datetime(2026, 12, 20, 3, 0, 0, tzinfo=UTC)
+STOP_FILE_AT_IMPORT = filer.STOP_FILE
+
+
+@pytest.fixture(autouse=True)
+def default_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The always-checked default stop file, moved into tmp_path for the test."""
+    path = tmp_path / "default-hardshell-ops.STOP"
+    monkeypatch.setattr(filer, "STOP_FILE", path)
+    monkeypatch.delenv(filer.STOP_ENV, raising=False)
+    return path
 
 
 def score(day: str, case_ids: list[str]) -> tuple[datetime, dict]:
@@ -312,7 +323,7 @@ def test_main_stops_on_stop_switch(tmp_path: Path, capsys) -> None:
 
 
 def test_default_stop_file_is_the_shared_one() -> None:
-    assert Path("/etc/aoifuture/hardshell-ops.STOP") == ep.STOP_FILE
+    assert Path("/etc/aoifuture/hardshell-ops.STOP") == STOP_FILE_AT_IMPORT
 
 
 @pytest.mark.parametrize("month", ["2027-01", "2026-1", "x"])
@@ -351,8 +362,26 @@ def test_durations_are_whole_hours_and_unknown_below_three_cases() -> None:
     assert pack["measures"]["mttr_hours"] == {"value": "unknown", "gap": "sample_below_3"}
 
 
-def test_main_stop_file_is_configurable(tmp_path: Path) -> None:
+def test_an_extra_stop_file_also_halts(tmp_path: Path) -> None:
     stop = tmp_path / "custom.STOP"
     stop.write_text("")
     args = ["--early-warning", str(tmp_path / "x"), "--case-index", str(tmp_path / "i.json")]
     assert ep.main([*args, "--stop-file", str(stop)], now=NOW) == 4
+
+
+def test_default_stop_file_halts_even_with_another_stop_file(
+    tmp_path: Path, default_stop: Path
+) -> None:
+    default_stop.write_text("")
+    ew = tmp_path / "early-warning.json"
+    ew.write_text(json.dumps(EARLY_WARNING))
+    out = tmp_path / "out"
+    canon = tmp_path / "canon.bytes"
+    args = ["--month", "2026-12", "--early-warning", str(ew), "--out", str(out)]
+    args += ["--canonical-out", str(canon), "--case-index", str(tmp_path / "i.json")]
+    args += ["--stop-file", str(tmp_path / "elsewhere.STOP")]
+    assert ep.main(args, now=NOW) == 4
+    # Nothing published, nothing written.
+    assert not out.exists()
+    assert not canon.exists()
+    assert not (tmp_path / "i.json").exists()

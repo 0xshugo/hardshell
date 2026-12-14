@@ -173,7 +173,8 @@ python3 -I scripts/feedback/evidence_pack.py \
 The default month is the current JST month to date (the AI budget counters are monthly and
 reset at the start of a month, so a month's cost can only be read during that month). The
 generator reads local files only, writes nothing outside `--out`, and exits 4 without doing
-anything while the shared ops stop file exists (`--stop-file`, same default as the filer).
+anything while the shared ops stop file exists (always checked, as for the filer; `--stop-file`
+adds another file to check).
 
 The six measures (definitions follow the business roadmap §9):
 

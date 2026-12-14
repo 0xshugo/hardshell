@@ -18,8 +18,8 @@ identifiers, only counts, rates, durations and money.
 
 Signing is not done here. Solo Guardian signs ``canonical_bytes(pack)`` (Ed25519) and
 publishes the pack on the Trust Page; ``--canonical-out`` writes exactly those bytes. The
-generator does nothing while the shared ops stop file exists (``--stop-file``, default the
-filer's ``STOP_FILE``).
+generator does nothing while the shared ops stop file (the filer's ``STOP_FILE``, always
+checked) or an extra one given with ``--stop-file`` / ``HARDSHELL_OPS_STOP_FILE`` exists.
 """
 
 from __future__ import annotations
@@ -35,9 +35,8 @@ from typing import Any
 
 from hardshell import __version__
 from hardshell.feedback import feedback_queue as fq
-from hardshell.feedback import files
+from hardshell.feedback import filer, files
 from hardshell.feedback import redact as r
-from hardshell.feedback.filer import STOP_FILE, stop_engaged
 
 SCHEMA = "hardshell.evidence-pack/v0"
 MEASURES = (
@@ -447,8 +446,7 @@ def main(
     parser.add_argument(
         "--stop-file",
         type=Path,
-        default=STOP_FILE,
-        help="shared ops stop file (default: %(default)s)",
+        help=f"an extra stop file, checked in addition to {filer.STOP_FILE}",
     )
     parser.add_argument(
         "--case-index",
@@ -462,7 +460,7 @@ def main(
     if month not in MONTHS or Period.of(month, now).start >= now:
         print("evidence-pack: --month must be YYYY-MM, not in the future", file=sys.stderr)
         return 2
-    halted = stop_engaged(stop_file or args.stop_file)
+    halted = filer.stop_engaged(stop_file or args.stop_file)
     if halted:
         print(f"evidence-pack: halted by stop switch {halted}; nothing done", file=sys.stderr)
         return 4
