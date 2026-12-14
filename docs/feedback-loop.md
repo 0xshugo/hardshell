@@ -124,3 +124,35 @@ Rules:
 
 Exit status: 0 written (gaps and rejected rows included), 2 bad input or path, 3 the existing
 queue failed validation.
+
+## 3. Issue filer
+
+Module: `src/hardshell/feedback/filer.py`, run as `scripts/feedback/filer.py`. It reads the
+queue and turns `proposed` rows with a `community-issue` or `business-issue` destination into
+GitHub issues with `gh` (the operator's existing login). Nothing else is created: no labels, no
+releases, no comments.
+
+```sh
+# dry run (the default): checks its own issues for duplicates, prints what it would file
+python3 -I scripts/feedback/filer.py --queue "$HOME/feedback/feedback-queue.jsonl"
+# real run
+python3 -I scripts/feedback/filer.py --queue "$HOME/feedback/feedback-queue.jsonl" --apply
+```
+
+| Rule | Value |
+|---|---|
+| Stop switch | the shared ops stop file (`STOP_FILE` in `filer.py`, the same file the broker, executor and ops queue check), always checked; `--stop-file` or `HARDSHELL_OPS_STOP_FILE` can only add another file to check. While it exists the filer exits 4 before reading the queue or calling GitHub, and writes a `halted` line to its log. It is checked again before every issue |
+| Per-run cap | `--max`, default **5** new issues (1–20). Duplicates do not count |
+| Daily cap | `--daily-max`, default **5** new issues per JST day across both repositories, counting rows already `filing` or `filed` that day |
+| Dry run | the default; `--apply` files for real |
+| Routing | the repository and labels come from the signal's fixed route (`feedback_queue.ROUTES`), never from the row. A row whose destination, labels or status differ is skipped as `route_not_from_signal` / `status_not_for_destination` |
+| Text | only the row's `title` and `redacted_summary`, plus a fixed footer and the marker `<!-- hardshell-feedback:<dedupe_key> -->`. The queue is re-validated; a row is sent only if its title and summary are exactly the template rendering of its validated evidence (otherwise it is skipped as `text_not_from_template`), and the body is text-checked again; a queue that fails validation stops the run (exit 3) |
+| Write-ahead | the row is saved as `filing` before `gh issue create`. A later run looks for its marker: found → `filed`; not found on the same day → left alone (`filing_unconfirmed`); not found a day later → back to `proposed`. A save that fails after the issue was created therefore never files it twice |
+| Dedupe | an issue opened by this account (`--author @me`, open or closed) whose body holds the marker → the row becomes `duplicate` with that issue number. A marker in someone else's issue does not count. A filed row is never filed again |
+| Community | `0xshugo/hardshell`, labels from the route (`ops-origin`, `missed-detection`, `install-friction`). Only text that passes `is_public_safe()`, and only from 7 days after `first_seen` (`public_delay` until then) unless the signal is made of merged fixes (`install_friction`). The labels must exist; the owner creates them. A failed call stops the run (exit 1) so a missing label does not fail every row |
+| Business | `0xshugo/hardshell-business`, no labels. Filed only if `gh repo view` reports the repository `PRIVATE` |
+| Order | oldest `first_seen` first |
+| Log | one JSON line per run in `--log` (default `~/feedback/filer.log`, 0600): planned, filed issue numbers, reconciled, duplicates, skipped, errors, halted |
+
+Exit status: 0 done, 1 a GitHub call failed, 2 bad arguments or paths, 3 the queue failed
+validation, 4 halted by the stop switch.
