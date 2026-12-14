@@ -13,8 +13,10 @@ What may leave the host (and nothing else):
 
 Free text never passes. Titles and bodies are rendered from the fixed templates below with
 validated values, and the rendered text is checked once more against deny patterns
-(addresses, URLs, paths, digests, fingerprints, UUIDs, long random tokens, e-mail addresses,
-Orca, Linear and Discord references, this host's own name). That second check is a safety
+(addresses, URLs, paths, digests, fingerprints, UUIDs, long random tokens, "@", host and
+internal domain names, tracker references, this host's own name). The check runs on the
+NFKC form of the text and also on its words split at CamelCase boundaries, so a name such
+as ``SomeTrackerAlert`` is caught like ``some tracker alert``. That second check is a safety
 net, not the mechanism.
 """
 
@@ -24,6 +26,8 @@ import math
 import os
 import re
 import socket
+import subprocess
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime
 from functools import lru_cache
@@ -146,7 +150,8 @@ DENY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "token",
         re.compile(r"(?i)\b(?=[a-z0-9_-]*[0-9])(?=[a-z0-9_-]*[a-z])[a-z0-9_-]{20,}\b"),
     ),
-    ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
+    # E-mail addresses and @mentions alike.
+    ("at_sign", re.compile(r"@")),
     (
         "secret",
         re.compile(
@@ -154,12 +159,44 @@ DENY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"\b(?:token|secret|password|passwd|api[_-]?key|cookie)\s*[=:]"
         ),
     ),
-    ("tracker", re.compile(r"(?i)\b(?:discord|linear|orca)\b|\bAOI-[0-9]+\b")),
-    ("hostname", re.compile(r"(?i)\bvmi[0-9]+\b|\bcontabo\b")),
+    ("tracker", re.compile(r"(?i)\bAOI-[0-9]+\b")),
+    # Provider host names and names that look like a machine: vmi123, ip-10-0-0-1, srv01.
     (
-        "fqdn",
-        re.compile(r"(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|dev|app|jp|site)\b"),
+        "hostname",
+        re.compile(
+            r"(?i)\bvmi[0-9]+\b|\bcontabo\b|\bip(?:-[0-9]{1,3}){4}\b|"
+            r"\b(?:srv|server|host|node|vm|vps|db|web|worker|k8s|kube)[-_]?[0-9]+\b"
+        ),
     ),
+    # Any dotted name: public domains, internal ones (.local, .internal, .lan, .corp, .svc,
+    # .home.arpa) and bare host.domain pairs. Templates never contain one.
+    ("fqdn", re.compile(r"(?i)\b[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*\.[a-z][a-z0-9-]*\b")),
+)
+# Whole words (after CamelCase splitting) that never leave: chat and tracker services, and
+# the provider name. Case-insensitive.
+DENY_WORDS = frozenset({"orca", "discord", "linear", "contabo"})
+# Words that name the operator's own stack or a host condition. Text holding one is fine
+# for the private business repository but never for the public one (``is_public_safe``),
+# and the queue routes such signals to the business repository.
+STACK_WORDS = frozenset(
+    {
+        "orca",
+        "discord",
+        "linear",
+        "contabo",
+        "coolify",
+        "postiz",
+        "paperclip",
+        "oom",
+        "oomkill",
+        "oomkilled",
+        "n8n",
+        "pm2",
+        "slack",
+        "telegram",
+        "tailscale",
+        "jev",
+    }
 )
 MAX_TEXT = 8000
 
@@ -180,24 +217,29 @@ def _fail(path: str, why: str) -> RedactionError:
 
 @lru_cache(maxsize=4)
 def vocabulary(root: Path = REPO_ROOT) -> dict[str, frozenset[str]]:
-    """HardShell's own names, read from this checkout of the public repository.
+    """HardShell's own names, read from the files committed at HEAD of this repository.
 
-    A name is exportable only if the public source already defines it. Missing files make
-    the set smaller, never larger, so an install without the sources rejects these fields.
+    A name is exportable only if the committed public source already defines it: an
+    uncommitted or untracked edit in the working tree adds nothing. Without git, or outside
+    a checkout, the sets are empty, so these fields are rejected (fail closed).
     """
     alerts: set[str] = set()
     metrics: set[str] = set()
     codes: set[str] = set()
-    rules = root / "operations" / "monitoring" / "rules"
-    for path in sorted(rules.glob("*.yml")) if rules.is_dir() else ():
-        text = _read(path)
-        alerts.update(re.findall(r"^\s*-?\s*alert:\s*([A-Z][A-Za-z0-9]+)\s*$", text, re.M))
-        metrics.update(METRIC_RE.findall(text))
-    for path in (root / "bin" / "metrics.sh", *sorted((root / "src" / "hardshell").rglob("*.py"))):
-        text = _read(path)
-        metrics.update(METRIC_RE.findall(text))
+    # Only this checkout's own repository: a directory without .git (even one inside some
+    # other repository) yields nothing.
+    tree = _head_files(root) if (root / ".git").exists() else frozenset()
+    for name in sorted(tree):
+        if name.startswith("operations/monitoring/rules/") and name.endswith(".yml"):
+            text = _head_text(root, name)
+            alerts.update(re.findall(r"^\s*-?\s*alert:\s*([A-Z][A-Za-z0-9]+)\s*$", text, re.M))
+            metrics.update(METRIC_RE.findall(text))
+        elif name == "bin/metrics.sh" or (
+            name.startswith("src/hardshell/") and name.endswith(".py")
+        ):
+            metrics.update(METRIC_RE.findall(_head_text(root, name)))
     for name in ("early_warning.py", "analysis/triage.py", "analysis/budget.py"):
-        text = _read(root / "src" / "hardshell" / name)
+        text = _head_text(root, f"src/hardshell/{name}")
         # String literals made only of reason codes, alone or joined by "; ".
         for literal in re.findall(r"\"([a-z0-9_; ]+)\"|'([a-z0-9_; ]+)'", text):
             for part in "".join(literal).split(";"):
@@ -210,11 +252,29 @@ def vocabulary(root: Path = REPO_ROOT) -> dict[str, frozenset[str]]:
     }
 
 
-def _read(path: Path) -> str:
+def _git(root: Path, *args: str) -> str | None:
     try:
-        return path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
+        done = subprocess.run(
+            ["git", "-c", f"safe.directory={root}", "-C", str(root), *args],
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    return done.stdout.decode("utf-8", "replace")
+
+
+def _head_files(root: Path) -> frozenset[str]:
+    """Paths of the files committed at HEAD (not the index, not the working tree)."""
+    out = _git(root, "ls-tree", "-r", "--name-only", "-z", "HEAD")
+    return frozenset(p for p in (out or "").split("\0") if p)
+
+
+def _head_text(root: Path, name: str) -> str:
+    return _git(root, "show", f"HEAD:{name}") or ""
 
 
 @lru_cache(maxsize=1)
@@ -429,20 +489,46 @@ def redact(value: Any, spec: Validator, path: str = "$") -> Any:
 # --- text ------------------------------------------------------------------------------------
 
 
+def words(text: str) -> list[str]:
+    """Lower-case words of the NFKC form of ``text``, split at CamelCase boundaries.
+
+    ``OrcaServerOOMKill`` gives ``orca server oom kill``; ``pm2`` and ``n8n`` stay whole.
+    """
+    text = unicodedata.normalize("NFKC", text)
+    text = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", text)
+    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
 def check_text(text: str, extra_terms: Iterable[str] = ()) -> str:
-    """Raise if ``text`` holds anything on the deny list or one of this host's names."""
+    """Raise if ``text`` holds anything on the deny list or one of this host's names.
+
+    Every check runs on the NFKC form, so full-width or compatibility characters cannot
+    hide a match. The text is returned unchanged.
+    """
     if not isinstance(text, str) or len(text) > MAX_TEXT:
         raise _fail("text", "length")
-    if any(ord(ch) < 32 and ch not in "\n" for ch in text):
+    normal = unicodedata.normalize("NFKC", text)
+    if any(ch != "\n" and unicodedata.category(ch) in ("Cc", "Cf") for ch in normal):
         raise _fail("text", "control_character")
     for name, pattern in DENY_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(normal):
             raise _fail("text", name)
-    lowered = text.lower()
+    if DENY_WORDS.intersection(words(normal)):
+        raise _fail("text", "tracker")
+    lowered = normal.lower()
     for term in (*host_terms(), *_EXTRA_TERMS, *(t.lower() for t in extra_terms)):
         if term and term in lowered:
             raise _fail("text", "host_term")
     return text
+
+
+def is_public_safe(text: str) -> bool:
+    """True if ``text`` names nothing of the operator's stack (``STACK_WORDS``).
+
+    Used for the public repository only, on top of ``check_text``.
+    """
+    return not STACK_WORDS.intersection(words(text))
 
 
 _EXTRA_TERMS: tuple[str, ...] = ()

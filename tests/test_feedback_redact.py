@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -100,7 +102,7 @@ ADVERSARIAL = [
     ("installed", "sha256:" + "a" * 64),
     ("first_seen", "2026-13-40"),
     ("first_seen", "yesterday"),
-    ("metric", "hardshell_vmi2888035_bytes"),
+    ("metric", "hardshell_vmi123_bytes"),
     ("metric", "node_memory_MemAvailable_bytes"),
     ("reason", "distro_backport_fixed; host web-1"),
     ("reason", "made_up_reason_code"),
@@ -169,12 +171,30 @@ LEAKS = [
     "token=abc",
     "ghp_aaaaaaaaaaaaaaaa",
     "posted in discord",
-    "Orca item 115",
+    "Orca item 99",
     "Linear issue",
     "AOI-74",
-    "host vmi2888035",
+    "host vmi123",
     "host db.internal.example.net",
     "bell\x07",
+    # CamelCase, case and Unicode tricks.
+    "OrcaServerOOMKill fired 3 times",
+    "HardshellDiscordNotifyFailing",
+    "ORCA sessions",
+    "\uff2f\uff52\uff43\uff41 sessions",  # full-width letters
+    "Or\u200bca sessions",  # zero-width space
+    "address \uff11\uff10\uff0e\uff10\uff0e\uff10\uff0e\uff11",  # full-width digits
+    "file \uff0fhome\uff0fx",
+    # @ and internal-looking host names.
+    "ping @owner",
+    "fullwidth \uff20owner",
+    "db01.local answered",
+    "api.internal",
+    "printer.lan",
+    "nas.home.arpa",
+    "ip-10-0-0-1 answered",
+    "srv01 answered",
+    "node-3 answered",
 ]
 
 
@@ -210,6 +230,36 @@ def test_render_validates_fields_and_output() -> None:
         r.render("{alertname}", spec, {"alertname": "x", "count": 1})
     with pytest.raises(r.RedactionError, match="unknown_field"):
         r.render("{alertname}", spec, {"alertname": "HardshellFeedGaps", "count": 1, "host": "a"})
+
+
+def test_public_safety_is_camel_case_aware() -> None:
+    assert r.is_public_safe("HardshellFeedGaps fired 3 times in 7 days.")
+    for text in ("CoolifyProxyDown", "ContainerOOMKilled", "postiz worker", "PAPERCLIP"):
+        assert not r.is_public_safe(text), text
+    assert r.words("OrcaServerOOMKill pm2 n8n") == ["orca", "server", "oom", "kill", "pm2", "n8n"]
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_vocabulary_reads_only_files_committed_at_head(tmp_path: Path) -> None:
+    rules = tmp_path / "operations" / "monitoring" / "rules"
+    rules.mkdir(parents=True)
+    (rules / "a.yml").write_text("- alert: CommittedAlert\n", encoding="utf-8")
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "rules")
+    # Edits that are not committed: a changed tracked file, a staged file, an untracked one.
+    (rules / "a.yml").write_text("- alert: CommittedAlert\n- alert: EditedAlert\n", "utf-8")
+    (rules / "b.yml").write_text("- alert: StagedAlert\n", encoding="utf-8")
+    _git(tmp_path, "add", "operations/monitoring/rules/b.yml")
+    (rules / "c.yml").write_text("- alert: UntrackedAlert\n", encoding="utf-8")
+    assert r.vocabulary(tmp_path)["alerts"] == frozenset({"CommittedAlert"})
 
 
 def test_vocabulary_comes_from_the_public_sources(tmp_path) -> None:
