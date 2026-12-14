@@ -273,6 +273,13 @@ trivy の rootfs で実行中に消えるファイル（SQLite の `-shm` など
 実行時ロック名を skip し、該当エラーのときだけ 1 回再実行する（`scanner_evidence.trivy` の `retried` と `first_error`）。
 2 回目も失敗したときだけ `failed` になる。
 
+`runtime-eol` は例外で、範囲の一部しか見られなかったとき（`failure: inventory_incomplete`）も `failed` になるが、
+読めた binary の finding はレポートに残る。何が抜けたかは `scanner_evidence["runtime-eol"]` を見る:
+`incomplete_roots`（探索が時間切れ）、`dropped_binaries` / `dropped_sample`（1000 件の上限超え）、
+`not_fully_read`（`truncated`: 512 MiB を超える、`time_budget`: 読み取り全体の 600 秒超過、
+`not_regular`: 探索後に FIFO や symlink へ差し替わった、`unreadable`: 読めない）。該当パスはどのローカルユーザーでも
+作れるので、身に覚えのないファイルは所有者と中身を確認する。
+
 ### HardshellNewCriticalFindings
 
 daily スキャンに、前回の daily レポートに無かった critical の finding がある。比較は件数ではなく

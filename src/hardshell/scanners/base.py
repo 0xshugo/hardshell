@@ -8,6 +8,17 @@ from hardshell.config import ScanConfig
 from hardshell.models import Finding
 
 
+class ScanIncomplete(RuntimeError):
+    """A scanner covered only part of its target.
+
+    The scanner is recorded as failed, and ``findings`` (what it did see) stay in the report.
+    """
+
+    def __init__(self, reason: str, findings: list[Finding]):
+        super().__init__(reason)
+        self.findings = findings
+
+
 @runtime_checkable
 class Scanner(Protocol):
     name: str
