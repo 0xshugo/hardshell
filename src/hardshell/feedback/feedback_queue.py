@@ -562,8 +562,10 @@ def selfeval_signals(rows: list[Any], now: datetime) -> list[Signal]:
             if value > 0:
                 iso = datetime.fromisoformat(day).isocalendar()
                 week = f"{iso.year}-W{iso.week:02d}"
-                total, first = missed.get(week, (0, day))
-                missed[week] = (total + value, min(first, day))
+                # Dated by the week's latest miss, so a miss added for an earlier day of
+                # the same week still refreshes the row's count.
+                total, last = missed.get(week, (0, day))
+                missed[week] = (total + value, max(last, day))
     this_month = today[:7]
     for month, tally in sorted(months.items()):
         # A month is reported once it is over: a running month would change every day.
@@ -581,13 +583,13 @@ def selfeval_signals(rows: list[Any], now: datetime) -> list[Signal]:
                 fields,
             )
         )
-    for week, (total, first) in sorted(missed.items()):
+    for week, (total, last) in sorted(missed.items()):
         fields = {"missed": total}
         out.append(
             Signal(
                 "missed_proactive",
                 (week,),
-                first,
+                last,
                 "weekly-review",
                 (),
                 fields,

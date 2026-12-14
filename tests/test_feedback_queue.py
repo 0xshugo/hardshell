@@ -238,7 +238,7 @@ def test_unfiled_text_is_always_rerendered_from_evidence(tmp_path: Path) -> None
 
 def test_held_row_takes_a_grown_count_on_the_same_day(tmp_path: Path) -> None:
     first = run(tmp_path, selfeval=SELFEVAL)
-    more = [*SELFEVAL, {"date": "2026-12-14", "missed_proactive": 2}]
+    more = [*SELFEVAL, {"date": "2026-12-12", "missed_proactive": 2}]  # same ISO week
     second = run(tmp_path, existing=first.rows, selfeval=more)
     missed = by_signal(second)["missed_proactive"]
     assert len(missed) == 1
@@ -283,7 +283,7 @@ def test_release_by_ancestry_beats_timestamps(tmp_path: Path) -> None:
 
 
 def test_alerts_file_is_summarised_like_score_report(tmp_path: Path) -> None:
-    base = 1_765_000_000
+    base = int(NOW.timestamp()) - 86400
     response = {
         "data": {
             "result": [
@@ -346,7 +346,7 @@ def test_missed_proactive_rows_are_per_iso_week() -> None:
     ]
     signals = [s for s in fq.selfeval_signals(rows, NOW) if s.signal == "missed_proactive"]
     assert [(s.key_parts, s.seen, s.evidence) for s in signals] == [
-        (("2026-W50",), "2026-12-12", {"missed": 3}),
+        (("2026-W50",), "2026-12-13", {"missed": 3}),
         (("2026-W51",), "2026-12-14", {"missed": 4}),
     ]
     later = fq.selfeval_signals(rows[1:], NOW)
