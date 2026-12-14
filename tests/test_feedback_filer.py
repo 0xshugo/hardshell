@@ -1,0 +1,319 @@
+"""Issue filer: stop switch, dry run, cap, dedupe, private business repo, redacted text only.
+
+No real GitHub call is made: ``gh`` is replaced by a fake runner.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from hardshell.feedback import feedback_queue as fq
+from hardshell.feedback import filer
+from hardshell.feedback import redact as r
+
+NOW = datetime(2026, 12, 15, 1, 0, 0, tzinfo=UTC)
+
+
+def make_row(signal: str, fields: dict, destination: str, labels: tuple, day: str) -> dict:
+    sig = fq.Signal(
+        signal, (json.dumps(fields, sort_keys=True),), day, destination, labels, fields, fields
+    )
+    return fq.build_row(sig)
+
+
+def chronic(name: str, day: str = "2026-12-10") -> dict:
+    fields = {"alertname": name, "severity": "warning", "episodes_7d": 5, "firing_hours_7d": 3.0}
+    return make_row("chronic_alert", fields, "community-issue", ("ops-origin",), day)
+
+
+def burden() -> dict:
+    fields = {
+        "month": "2026-11",
+        "manual": 2,
+        "asks": 4,
+        "asks_unneeded": 1,
+        "roundtrips_3plus": 1,
+        "days_recorded": 2,
+    }
+    return make_row("owner_burden", fields, "business-issue", ("ops-origin",), "2026-11-01")
+
+
+ALERTS = [
+    "HardshellAIUnavailable",
+    "HardshellFeedGaps",
+    "HardshellScanStale",
+    "HardshellWatchStale",
+    "HardshellNewKEV",
+    "HardshellSharedStale",
+    "HardshellScannerFailed",
+]
+
+
+class FakeGh:
+    def __init__(self, *, open_markers=(), private=True, fail_create=False) -> None:
+        self.calls: list[list[str]] = []
+        self.stdin: list[str | None] = []
+        self.open_markers = dict(open_markers)
+        self.private = private
+        self.fail_create = fail_create
+        self.next_number = 200
+
+    def __call__(self, cmd, *, input=None, **_kw):
+        assert cmd[0] == "gh"
+        self.calls.append(cmd)
+        self.stdin.append(input)
+        sub = cmd[1:3]
+        if sub == ["repo", "view"]:
+            vis = "PRIVATE" if self.private else "PUBLIC"
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"visibility": vis}), "")
+        if sub == ["issue", "list"]:
+            search = cmd[cmd.index("--search") + 1]
+            hits = [
+                {"number": n, "body": f"x <!-- {m} -->"}
+                for m, n in self.open_markers.items()
+                if m in search
+            ]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(hits), "")
+        if sub == ["issue", "create"]:
+            if self.fail_create:
+                return subprocess.CompletedProcess(cmd, 1, "", "label not found")
+            self.next_number += 1
+            repo = cmd[cmd.index("--repo") + 1]
+            url = f"https://github.com/{repo}/issues/{self.next_number}\n"
+            return subprocess.CompletedProcess(cmd, 0, url, "")
+        raise AssertionError(f"unexpected gh call {cmd}")
+
+    def creates(self) -> list[list[str]]:
+        return [c for c in self.calls if c[1:3] == ["issue", "create"]]
+
+
+def run_file(rows, gh: FakeGh, *, apply: bool, max_new: int = 5, stop: Path | None = None):
+    return filer.file_rows(
+        rows,
+        github=filer.GitHub(gh),
+        apply=apply,
+        max_new=max_new,
+        today="2026-12-15",
+        stop_file=stop or Path("/nonexistent/STOP"),
+    )
+
+
+def test_default_stop_file_and_cap_match_the_policy() -> None:
+    assert Path("/etc/aoifuture/hardshell-ops.STOP") == filer.STOP_FILE
+    assert filer.DEFAULT_MAX == 5
+
+
+def test_dry_run_plans_but_never_creates() -> None:
+    rows = [chronic("HardshellAIUnavailable"), burden()]
+    gh = FakeGh()
+    report = run_file(rows, gh, apply=False)
+    assert [p["repo"] for p in report.planned] == ["business", "community"]
+    assert not gh.creates()
+    assert all(row["status"] == "proposed" for row in rows)
+
+
+def test_apply_files_with_labels_and_marks_rows() -> None:
+    rows = [chronic("HardshellAIUnavailable"), burden()]
+    gh = FakeGh()
+    report = run_file(rows, gh, apply=True)
+    creates = gh.creates()
+    assert len(creates) == 2
+    business, community = creates
+    assert business[business.index("--repo") + 1] == "0xshugo/hardshell-business"
+    assert "--label" not in business
+    assert community[community.index("--repo") + 1] == "0xshugo/hardshell"
+    assert community[community.index("--label") + 1] == "ops-origin"
+    assert [f["issue"] for f in report.filed] == [201, 202]
+    assert rows[0]["status"] == "filed"
+    assert rows[0]["issue"] == {"repo": "community", "number": 202}
+    assert rows[0]["filed_at"] == "2026-12-15"
+    # The body is the redacted summary plus the fixed footer and marker, sent on stdin.
+    body = gh.stdin[gh.calls.index(community)]
+    assert body.startswith(rows[0]["redacted_summary"])
+    assert f"hardshell-feedback:{rows[0]['dedupe_key']}" in body
+    r.check_text(body)
+
+
+def test_cap_limits_new_issues_per_run() -> None:
+    rows = [chronic(name, f"2026-12-{10 + i:02d}") for i, name in enumerate(ALERTS)]
+    gh = FakeGh()
+    report = run_file(rows, gh, apply=True)
+    assert len(gh.creates()) == 5
+    assert report.skipped == {"cap_reached": 2}
+    # Oldest signals first.
+    assert [row["status"] for row in rows] == ["filed"] * 5 + ["proposed"] * 2
+    gh2 = FakeGh()
+    run_file(rows, gh2, apply=True, max_new=1)
+    assert len(gh2.creates()) == 1
+
+
+def test_open_issue_with_the_marker_is_a_duplicate() -> None:
+    row = chronic("HardshellAIUnavailable")
+    gh = FakeGh(open_markers={f"hardshell-feedback:{row['dedupe_key']}": 77})
+    report = run_file([row], gh, apply=True)
+    assert not gh.creates()
+    assert report.duplicates == [{"key": row["dedupe_key"], "issue": 77}]
+    assert row["status"] == "duplicate"
+    assert row["issue"] == {"repo": "community", "number": 77}
+
+
+def test_duplicates_do_not_use_up_the_cap() -> None:
+    rows = [chronic(name, f"2026-12-{10 + i:02d}") for i, name in enumerate(ALERTS[:3])]
+    marker = f"hardshell-feedback:{rows[0]['dedupe_key']}"
+    gh = FakeGh(open_markers={marker: 9})
+    run_file(rows, gh, apply=True, max_new=2)
+    assert len(gh.creates()) == 2
+
+
+def test_business_rows_need_a_private_repository() -> None:
+    rows = [burden()]
+    gh = FakeGh(private=False)
+    report = run_file(rows, gh, apply=True)
+    assert not gh.creates()
+    assert report.skipped == {"business_repo_not_private": 1}
+    assert rows[0]["status"] == "proposed"
+
+
+def test_stop_switch_halts_before_any_call(tmp_path: Path) -> None:
+    stop = tmp_path / "hardshell-ops.STOP"
+    stop.write_text("")
+    gh = FakeGh()
+    rows = [chronic("HardshellAIUnavailable")]
+    report = run_file(rows, gh, apply=True, stop=stop)
+    assert report.halted == str(stop)
+    assert gh.calls == []
+    assert rows[0]["status"] == "proposed"
+
+
+def test_stop_switch_engaged_mid_run_stops_before_the_next_issue(tmp_path: Path) -> None:
+    stop = tmp_path / "STOP"
+    rows = [chronic(name, f"2026-12-{10 + i:02d}") for i, name in enumerate(ALERTS[:3])]
+
+    class StoppingGh(FakeGh):
+        def __call__(self, cmd, **kw):
+            done = super().__call__(cmd, **kw)
+            if cmd[1:3] == ["issue", "create"]:
+                stop.write_text("")
+            return done
+
+    gh = StoppingGh()
+    report = run_file(rows, gh, apply=True, stop=stop)
+    assert len(gh.creates()) == 1
+    assert report.halted == str(stop)
+
+
+def test_first_create_failure_stops_the_run() -> None:
+    rows = [chronic(name, f"2026-12-{10 + i:02d}") for i, name in enumerate(ALERTS[:3])]
+    gh = FakeGh(fail_create=True)
+    report = run_file(rows, gh, apply=True)
+    assert len(gh.creates()) == 1
+    assert len(report.errors) == 1
+    assert all(row["status"] == "proposed" for row in rows)
+
+
+def test_only_proposed_filable_rows_are_considered() -> None:
+    held = make_row(
+        "unreleased_fix", {"pr": 5, "merged": "2026-12-01"}, "release-notes", (), "2026-12-01"
+    )
+    filed = chronic("HardshellFeedGaps")
+    filed["status"] = "filed"
+    gh = FakeGh()
+    report = run_file([held, filed], gh, apply=True)
+    assert gh.calls == []
+    assert report.filed == report.planned == []
+
+
+# --- main -------------------------------------------------------------------------------------
+
+
+def write_queue(path: Path, rows: list[dict]) -> None:
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def test_main_dry_run_is_the_default(tmp_path: Path, capsys) -> None:
+    queue = tmp_path / "q.jsonl"
+    write_queue(queue, [chronic("HardshellAIUnavailable")])
+    gh = FakeGh()
+    args = ["--queue", str(queue), "--log", str(tmp_path / "filer.log")]
+    assert filer.main(args, run=gh, now=NOW, stop_file=tmp_path / "STOP") == 0
+    assert not gh.creates()
+    out = json.loads(capsys.readouterr().out)
+    assert out["dry_run"] is True
+    assert len(out["planned"]) == 1
+    log = [json.loads(line) for line in (tmp_path / "filer.log").read_text().splitlines()]
+    assert log[0]["dry_run"] is True and log[0]["planned"] == 1
+
+
+def test_main_apply_updates_the_queue(tmp_path: Path) -> None:
+    queue = tmp_path / "q.jsonl"
+    write_queue(queue, [chronic("HardshellAIUnavailable")])
+    gh = FakeGh()
+    args = ["--queue", str(queue), "--log", str(tmp_path / "filer.log"), "--apply"]
+    assert filer.main(args, run=gh, now=NOW, stop_file=tmp_path / "STOP") == 0
+    row = json.loads(queue.read_text())
+    assert row["status"] == "filed" and row["issue"]["number"] == 201
+    assert queue.stat().st_mode & 0o777 == 0o600
+    # A second run files nothing new.
+    gh2 = FakeGh()
+    assert filer.main(args, run=gh2, now=NOW, stop_file=tmp_path / "STOP") == 0
+    assert gh2.calls == []
+
+
+def test_main_halts_and_logs_on_stop_switch(tmp_path: Path, capsys) -> None:
+    queue = tmp_path / "q.jsonl"
+    write_queue(queue, [chronic("HardshellAIUnavailable")])
+    before = queue.read_text()
+    stop = tmp_path / "STOP"
+    stop.write_text("")
+    gh = FakeGh()
+    args = ["--queue", str(queue), "--log", str(tmp_path / "filer.log"), "--apply"]
+    assert filer.main(args, run=gh, now=NOW, stop_file=stop) == 4
+    assert gh.calls == []
+    assert queue.read_text() == before
+    assert "halted by stop switch" in capsys.readouterr().err
+    log = json.loads((tmp_path / "filer.log").read_text())
+    assert log["halted"] == str(stop)
+
+
+def test_main_refuses_a_tampered_queue(tmp_path: Path) -> None:
+    queue = tmp_path / "q.jsonl"
+    row = chronic("HardshellAIUnavailable")
+    row["redacted_summary"] += " Seen on 198.51.100.4."
+    write_queue(queue, [row])
+    gh = FakeGh()
+    args = ["--queue", str(queue), "--log", str(tmp_path / "l"), "--apply"]
+    assert filer.main(args, run=gh, now=NOW, stop_file=tmp_path / "STOP") == 3
+    assert gh.calls == []
+
+
+def test_main_deny_terms_block_a_local_name(tmp_path: Path) -> None:
+    queue = tmp_path / "q.jsonl"
+    write_queue(queue, [chronic("HardshellAIUnavailable")])
+    deny = tmp_path / "deny.txt"
+    deny.write_text("unavailable\n")
+    gh = FakeGh()
+    args = ["--queue", str(queue), "--log", str(tmp_path / "l"), "--apply"]
+    try:
+        rc = filer.main(
+            [*args, "--deny-terms", str(deny)], run=gh, now=NOW, stop_file=tmp_path / "S"
+        )
+    finally:
+        r.use_deny_terms(())
+    assert rc == 3
+    assert gh.calls == []
+
+
+@pytest.mark.parametrize("value", ["0", "21", "-1"])
+def test_main_rejects_out_of_range_cap(tmp_path: Path, value: str) -> None:
+    args = ["--queue", str(tmp_path / "q"), "--log", str(tmp_path / "l"), "--max", value]
+    assert filer.main(args, run=FakeGh(), now=NOW, stop_file=tmp_path / "S") == 2
+
+
+def test_main_refuses_production_paths(tmp_path: Path) -> None:
+    args = ["--queue", "/var/lib/hardshell-shared/q.jsonl", "--log", str(tmp_path / "l")]
+    assert filer.main(args, run=FakeGh(), now=NOW, stop_file=tmp_path / "S") == 2

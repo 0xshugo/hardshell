@@ -124,3 +124,32 @@ Rules:
 
 Exit status: 0 written (gaps and rejected rows included), 2 bad input or path, 3 the existing
 queue failed validation.
+
+## 3. Issue filer
+
+Module: `src/hardshell/feedback/filer.py`, run as `scripts/feedback/filer.py`. It reads the
+queue and turns `proposed` rows with a `community-issue` or `business-issue` destination into
+GitHub issues with `gh` (the operator's existing login). Nothing else is created: no labels, no
+releases, no comments.
+
+```sh
+# dry run (the default): checks open issues for duplicates, prints what it would file
+python3 -I scripts/feedback/filer.py --queue "$HOME/feedback/feedback-queue.jsonl"
+# real run
+python3 -I scripts/feedback/filer.py --queue "$HOME/feedback/feedback-queue.jsonl" --apply
+```
+
+| Rule | Value |
+|---|---|
+| Stop switch | `/etc/aoifuture/hardshell-ops.STOP` (the shared Stop Switch). While it exists the filer exits 4 before reading the queue or calling GitHub, and writes a `halted` line to its log. It is checked again before every issue |
+| Per-run cap | `--max`, default **5** new issues (1–20). Duplicates do not count |
+| Dry run | the default; `--apply` files for real |
+| Text | only the row's `title` and `redacted_summary`, plus a fixed footer and the marker `<!-- hardshell-feedback:<dedupe_key> -->`. The queue is re-validated and every title and body is text-checked again before sending; a failure stops the run (exit 3) or skips the row |
+| Dedupe | an open issue whose body holds the marker → the row becomes `duplicate` with that issue number. A filed row is never filed again |
+| Community | `0xshugo/hardshell`, labels from the row (`ops-origin`, `missed-detection`, `install-friction`). The labels must exist; the owner creates them. A failed call stops the run (exit 1) so a missing label does not fail every row |
+| Business | `0xshugo/hardshell-business`, no labels. Filed only if `gh repo view` reports the repository `PRIVATE` |
+| Order | oldest `first_seen` first |
+| Log | one JSON line per run in `--log` (default `~/feedback/filer.log`, 0600): planned, filed issue numbers, duplicates, skipped, errors, halted |
+
+Exit status: 0 done, 1 a GitHub call failed, 2 bad arguments or paths, 3 the queue failed
+validation, 4 halted by the stop switch.

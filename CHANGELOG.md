@@ -172,6 +172,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Feedback issue filer** (2026-12-15): `scripts/feedback/filer.py` files `proposed` queue rows
+  as issues: Community rows to `0xshugo/hardshell` with `ops-origin`, `missed-detection` or
+  `install-friction`, business rows to the private `0xshugo/hardshell-business` (checked private
+  first). Dry run unless `--apply`, at most 5 new issues per run, dedupe against open issues by
+  marker, redacted text only, and nothing at all while `/etc/aoifuture/hardshell-ops.STOP`
+  exists. Docs: `docs/feedback-loop.md` §3.
 - **Feedback queue** (2026-12-15): `scripts/feedback/feedback_queue.py` turns the RSI score
   records, the bot's self-evaluation, merged PRs and the ALERTS history into one redacted JSONL
   row per signal (chronic alerts, case reversals, silent scanner failures, AI unavailability,
