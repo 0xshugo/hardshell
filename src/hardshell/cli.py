@@ -1565,7 +1565,7 @@ def watch_exit_status(result: dict, *, ai: bool) -> tuple[int, list[str]]:
 
 async def _run_scan(cfg: ScanConfig) -> None:
     from hardshell.scanners import get_scanner, list_available_scanners
-    from hardshell.scanners.base import ScanIncomplete
+    from hardshell.scanners.base import ScanIncompleteError
 
     available = list_available_scanners()
     scanners_to_run = []
@@ -1605,7 +1605,7 @@ async def _run_scan(cfg: ScanConfig) -> None:
             if isinstance(getattr(s, "evidence", None), dict):
                 scanner_evidence[s.name] = s.evidence
             console.print("  [red]Scan failed; evidence is incomplete[/red]")
-            if isinstance(exc, ScanIncomplete):
+            if isinstance(exc, ScanIncompleteError):
                 console.print(f"  Kept {len(exc.findings)} finding(s) from what was covered")
                 all_findings.extend(exc.findings)
             continue

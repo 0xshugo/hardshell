@@ -16,7 +16,7 @@ against Ubuntu advisories, and runner / nvm / brew / IDE copies are plain files.
   recorded in ``scanner_evidence["runtime-eol"]``.
 - **Limits**: at most ``MAX_BINARIES`` binaries, ``MAX_BINARY_BYTES`` of each and
   ``READ_BUDGET_SECONDS`` for all reads. Whatever a limit (or a timed-out walk) leaves out is
-  listed in the evidence and raises ``ScanIncomplete``: the findings stay in the report and the
+  listed in the evidence and raises ``ScanIncompleteError``: the findings stay in the report and the
   scanner is recorded as failed.
 - **Findings**: ``RUNTIME-NODE-EOL`` (critical) when the major line is past its EOL date,
   otherwise ``RUNTIME-NODE-OUTDATED`` (high) when the binary is older than the newest security
@@ -42,7 +42,7 @@ import httpx
 
 from hardshell.config import ScanConfig
 from hardshell.models import Finding, Severity
-from hardshell.scanners.base import ScanIncomplete
+from hardshell.scanners.base import ScanIncompleteError
 
 INDEX_URL = "https://nodejs.org/dist/index.json"
 EOL_URL = "https://endoflife.date/api/nodejs.json"
@@ -487,5 +487,5 @@ class RuntimeEolScanner:
             # Partial coverage is not coverage: the scanner is recorded as failed. The findings
             # stay, so that one planted file cannot hide every other binary's.
             evidence["failure"] = "inventory_incomplete"
-            raise ScanIncomplete("inventory_incomplete", findings)
+            raise ScanIncompleteError("inventory_incomplete", findings)
         return findings

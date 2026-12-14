@@ -18,7 +18,7 @@ from hardshell.cli import _run_scan
 from hardshell.config import ScanConfig
 from hardshell.scanners import SCANNER_CLASSES
 from hardshell.scanners import runtime_eol as rt
-from hardshell.scanners.base import ScanIncomplete
+from hardshell.scanners.base import ScanIncompleteError
 from hardshell.scanners.runtime_eol import (
     ReleaseData,
     RuntimeEolScanner,
@@ -281,14 +281,12 @@ def _config(tmp_path: Path) -> ScanConfig:
     cache.mkdir()
     (cache / "node-index.json").write_text(json.dumps(INDEX))
     (cache / "node-eol.json").write_text(json.dumps(EOL))
-    return ScanConfig(
-        runtime_eol_roots=[str(tmp_path / "root")], runtime_eol_cache_dir=str(cache)
-    )
+    return ScanConfig(runtime_eol_roots=[str(tmp_path / "root")], runtime_eol_cache_dir=str(cache))
 
 
 async def _incomplete(cfg: ScanConfig) -> tuple[list, dict]:
     scanner = RuntimeEolScanner()
-    with pytest.raises(ScanIncomplete, match="inventory_incomplete") as exc:
+    with pytest.raises(ScanIncompleteError, match="inventory_incomplete") as exc:
         await scanner.scan(cfg, today=TODAY)
     assert scanner.evidence["failure"] == "inventory_incomplete"
     return exc.value.findings, scanner.evidence
@@ -319,7 +317,7 @@ def test_the_per_binary_limit_covers_real_binaries_and_is_exact(
     assert read_node_version(_node(tmp_path / "fits", body), issues) == (22, 22, 2)
     assert read_node_version(_node(tmp_path / "exact", b"x" * len(body)), issues) is None
     assert issues == []
-    assert read_node_version(_node(tmp_path / "over", b"x" + body), issues) is None
+    assert read_node_version(_node(tmp_path / "over", b"x" * len(url) + body), issues) is None
     assert issues == ["truncated"]
 
 
@@ -434,9 +432,7 @@ async def test_one_users_early_paths_cannot_hide_anothers_node(
     assert evidence["dropped_sample"] == [str(p) for p in fakes[2:]]
 
 
-def test_subordinate_uids_share_one_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_subordinate_uids_share_one_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rt, "MAX_BINARIES", 3)
     fakes = [_node(tmp_path / f"0fake{i}") for i in range(4)]
     mine = [_node(tmp_path / f"zz-mine{i}") for i in range(2)]

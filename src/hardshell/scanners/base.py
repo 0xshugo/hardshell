@@ -8,7 +8,7 @@ from hardshell.config import ScanConfig
 from hardshell.models import Finding
 
 
-class ScanIncomplete(RuntimeError):
+class ScanIncompleteError(RuntimeError):
     """A scanner covered only part of its target.
 
     The scanner is recorded as failed, and ``findings`` (what it did see) stay in the report.
