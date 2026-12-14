@@ -12,7 +12,7 @@ release PR, then tags it (docs/feedback-loop.md section 5).
 
 The next version is the next minor after the latest vX.Y.Z tag. The release section is the
 current "## [Unreleased]" content; nothing is released when it is empty. --open-pr does
-nothing while the stop switch /etc/aoifuture/hardshell-ops.STOP exists.
+nothing while the shared ops stop file exists (STOP_FILE, or HARDSHELL_OPS_STOP_FILE).
 Exit status: 0 done or nothing to release, 2 bad state, 4 halted by the stop switch.
 """
 
@@ -30,7 +30,8 @@ from pathlib import Path
 
 REPO = "0xshugo/hardshell"
 ROOT = Path(__file__).resolve().parents[2]
-STOP_FILE = Path("/etc/aoifuture/hardshell-ops.STOP")
+# Same default as the feedback filer; keep it.
+STOP_FILE = Path(os.environ.get("HARDSHELL_OPS_STOP_FILE") or "/etc/aoifuture/hardshell-ops.STOP")
 JST = timezone(timedelta(hours=9))
 TAG_RE = re.compile(r"v([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})")
 UNRELEASED = "## [Unreleased]"

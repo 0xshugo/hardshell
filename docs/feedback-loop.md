@@ -231,7 +231,7 @@ python3 -I scripts/release/prepare_release.py --open-pr   # branch release/vX.Y.
   entry of `uv.lock` (CI runs `uv sync --locked`); each must hold the old version exactly once.
 - The PR body lists the merged PRs since the previous tag and the changelog section, and the
   commands the owner runs after merging (`git tag -s`, `gh release create`).
-- `--open-pr` needs a clean checkout and does nothing while `/etc/aoifuture/hardshell-ops.STOP`
+- `--open-pr` needs a clean checkout and does nothing while the shared ops stop file
   exists (exit 4).
 
 Cadence: the bot runs `--open-pr` from its workspace checkout on the first weekday of each
