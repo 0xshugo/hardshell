@@ -81,6 +81,7 @@ def test_repo_ledger_has_three_events_for_each_seeded_change():
         "rsi-20261204-003": ["proposed", "approved", "adopted"],
         "rsi-20261205-001": ["proposed", "approved", "adopted"],
         "rsi-20261205-002": ["proposed", "approved", "adopted"],
+        "rsi-20261215-001": ["proposed"],
     }
 
 
@@ -105,8 +106,9 @@ def test_repo_ledger_adopted_lines_carry_merge_commits():
             prs = obj["links"]["pr"].split(",")
             assert len(commits) == len(prs)
             assert all(len(c) == 40 for c in commits)
-    seeded = {json.loads(line)["links"]["pr"] for line in LEDGER.read_text().splitlines()}
-    assert seeded == {"#81", "#82,#83,#84", "#78", "#79", "#80"}
+    lines = [json.loads(line) for line in LEDGER.read_text().splitlines()]
+    adopted = {obj["links"]["pr"] for obj in lines if obj["event"] == "adopted"}
+    assert adopted == {"#81", "#82,#83,#84", "#78", "#79", "#80"}
 
 
 def test_repo_ledger_has_no_secrets_or_hosts():

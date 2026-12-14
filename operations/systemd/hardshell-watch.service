@@ -9,7 +9,8 @@ Group=shugo
 WorkingDirectory=/home/shugo/hardshell
 EnvironmentFile=-/home/shugo/hardshell/build/state/ai/provider.env
 ExecStart=/home/shugo/hardshell/.venv/bin/python -m hardshell watch --ai -o /home/shugo/hardshell/build/early-warning.json
-# Worst case AI phase: Jev <= 30 s + one local LLM call <= 90 s (see ai-policy.example.json),
+# Worst case AI phase: one local LLM call <= 90 s + one Haiku fallback <= 20 s, plus Jev <= 30 s
+# if a policy enables it (see ai-policy.example.json),
 # on top of inventory, feeds and notification. Was 240 when the AI phase could take ~90 s.
 TimeoutStartSec=300
 CPUQuota=25%

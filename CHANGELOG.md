@@ -6,6 +6,32 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **AI triage is now a fixed table first; models only see what it cannot decide** (2026-12-15):
+  `analysis/rules.py` picks `choice` and `steps` from the case evidence (reason, packaging,
+  exposure, distro package rows, KEV, EPSS) and records them in `ai_review.rules`. Only
+  `uncertain` cases go to the local LLM (still one call per run). On the 46 cases the local LLM
+  had answered, the table agrees with 46 of 46 choices and 40 of 46 step lists; a replay test
+  keeps that. The LLM request now carries the evidence only, so its cache key no longer depends on
+  another provider's answer. `model_state()` sends `web_exposure` and `vendor_backport` from the
+  evidence (omitted when unknown) instead of the fixed `"unknown"` / `false`. Detection, case
+  status and priority are unchanged.
+- **Jev is off unless the policy enables it** (2026-12-15): with `providers.jev.enabled` not
+  `true`, `watch --ai` neither calls Jev nor checks its funding, and reports no `jev` readiness.
+  The Jev code and the funding broker stay. A host whose `policy.json` enables Jev keeps using it
+  until the owner sets `false`.
+
+### Added
+
+- **Optional Claude Haiku 5.5 fallback, off by default** (2026-12-15): used only for `uncertain`
+  cases when the local LLM is unavailable or does not answer (timeout or HTTP error). Needs
+  `providers.haiku.enabled: true` in the budget policy and your own `ANTHROPIC_API_KEY`; daily and
+  monthly caps, `price_valid_until` and the response cache apply, one call per run. Only the
+  validated `model_state` fields are sent. New metric `hardshell_watch_ai_rules_cases{choice}`;
+  provider label `haiku` on the AI series. The share report needs
+  `sudo operations/grant-orca-readonly.sh` to list `haiku` (the helper is a root-owned copy).
+
 ### Fixed
 
 - **`install-hardshell-opsd.sh --verify` accepts the live unit's exposure score** (2026-12-14):

@@ -17,6 +17,14 @@ JEV_INPUT_CEILING = 65536
 JEV_INPUT_NANO_USD = 42  # $0.042/M input tokens; no long-context header is sent.
 JEV_MODELS = {"jev-1.13.0", "jev-1.14.0"}
 
+# Claude Haiku 5.5, prompts up to 100K tokens: $0.10/M input, $0.50/M output.
+HAIKU_MODEL = "claude-haiku-5-5"
+HAIKU_INPUT_NANO_USD = 100
+HAIKU_OUTPUT_NANO_USD = 500
+# Twice the 8 KiB request limit, leaving room for the format instructions the API adds.
+HAIKU_INPUT_CEILING = 16384
+HAIKU_MAX_TOKENS = 1024
+
 
 class BudgetDeniedError(ValueError):
     def __init__(self, code):
@@ -116,11 +124,18 @@ class BudgetLedger:
         if provider == "jev":
             if model not in JEV_MODELS:
                 raise BudgetDeniedError("unpriced_or_unpinned_model")
-            quote = datetime.fromisoformat(config["price_valid_until"].replace("Z", "+00:00"))
-            if quote.tzinfo is None or quote.timestamp() < self.clock():
-                raise BudgetDeniedError("price_quote_expired")
+            self._check_quote(config)
             inputs, outputs = JEV_INPUT_CEILING, 0
             cost = inputs * JEV_INPUT_NANO_USD
+        elif provider == "haiku":
+            if model != HAIKU_MODEL:
+                raise BudgetDeniedError("unpriced_or_unpinned_model")
+            self._check_quote(config)
+            requested = payload.get("max_tokens")
+            if type(requested) is not int or not 1 <= requested <= HAIKU_MAX_TOKENS:
+                raise BudgetDeniedError("output_limit_missing")
+            inputs, outputs = HAIKU_INPUT_CEILING, requested
+            cost = inputs * HAIKU_INPUT_NANO_USD + outputs * HAIKU_OUTPUT_NANO_USD
         elif provider == "llm" and config.get("cost_mode") == "local_nonbillable":
             # Local inputs are bounded by request bytes; output is enforced in the request.
             inputs, outputs, cost = 8192, 500, 0
@@ -195,6 +210,11 @@ class BudgetLedger:
             )
             return {"id": cursor.lastrowid, "input_reserved": inputs, "output_reserved": outputs}
 
+    def _check_quote(self, config):
+        quote = datetime.fromisoformat(config["price_valid_until"].replace("Z", "+00:00"))
+        if quote.tzinfo is None or quote.timestamp() < self.clock():
+            raise BudgetDeniedError("price_quote_expired")
+
     def release(self, ticket):
         """Drop a reservation whose request was never sent (not a failed attempt)."""
         try:
@@ -221,7 +241,7 @@ class BudgetLedger:
                     or not valid
                     or (inp is not None and inp > record["input_reserved"])
                     or (
-                        record["provider"] == "llm"
+                        record["provider"] in ("llm", "haiku")
                         and out is not None
                         and out > record["output_reserved"]
                     )
@@ -253,10 +273,14 @@ class BudgetLedger:
             if provider == "jev":
                 if config["model"] not in JEV_MODELS:
                     raise BudgetDeniedError("unpriced_or_unpinned_model")
-                quote = datetime.fromisoformat(config["price_valid_until"].replace("Z", "+00:00"))
-                if quote.tzinfo is None or quote.timestamp() < self.clock():
-                    raise BudgetDeniedError("price_quote_expired")
+                self._check_quote(config)
                 inputs, outputs, cost = JEV_INPUT_CEILING, 0, JEV_INPUT_CEILING * JEV_INPUT_NANO_USD
+            elif provider == "haiku":
+                if config["model"] != HAIKU_MODEL:
+                    raise BudgetDeniedError("unpriced_or_unpinned_model")
+                self._check_quote(config)
+                inputs, outputs = HAIKU_INPUT_CEILING, HAIKU_MAX_TOKENS
+                cost = inputs * HAIKU_INPUT_NANO_USD + outputs * HAIKU_OUTPUT_NANO_USD
             elif provider == "llm" and config.get("cost_mode") == "local_nonbillable":
                 inputs, outputs, cost = 8192, 500, 0
             else:

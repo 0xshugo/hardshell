@@ -40,6 +40,26 @@
         "usd": "0"
       },
       "cache_revision": 1
+    },
+    "haiku": {
+      "enabled": false,
+      "model": "claude-haiku-5-5",
+      "price_valid_until": "2027-03-31T00:00:00Z",
+      "timeout_seconds": 20,
+      "max_calls_per_run": 1,
+      "daily": {
+        "calls": 10,
+        "input_tokens": 163840,
+        "output_tokens": 10240,
+        "usd": "0.05"
+      },
+      "monthly": {
+        "calls": 100,
+        "input_tokens": 1638400,
+        "output_tokens": 102400,
+        "usd": "0.50"
+      },
+      "cache_revision": 1
     }
   }
 }

@@ -32,7 +32,7 @@ def _count(value: Any) -> int:
 
 
 def _ai_lines(report: dict[str, Any]) -> list[str]:
-    """Cost-KPI series for the Jev-first AI triage. Empty when the run had AI disabled.
+    """Cost-KPI series for AI triage. Empty when the run had AI disabled.
 
     ``ai_run_*`` are per watch run (the Pushgateway keeps the last push); the cumulative call
     counters come from the budget ledger, which is the billing source of truth.
@@ -48,6 +48,7 @@ def _ai_lines(report: dict[str, Any]) -> list[str]:
     for provider, (calls, hits, failed) in {
         "jev": ("jev_calls", "jev_cache_hits", "jev_failed"),
         "llm": ("llm_runs", "llm_cache_hits", "llm_failed"),
+        "haiku": ("haiku_calls", "haiku_cache_hits", "haiku_failed"),
     }.items():
         for event, key in (("call", calls), ("cache_hit", hits), ("failed", failed)):
             lines.append(
@@ -60,7 +61,7 @@ def _ai_lines(report: dict[str, Any]) -> list[str]:
             "# TYPE hardshell_watch_ai_run_skips gauge",
         ]
     )
-    for provider in ("jev", "llm"):
+    for provider in ("jev", "llm", "haiku"):
         skips = stats.get(provider + "_skips")
         for reason, n in sorted((skips if isinstance(skips, dict) else {}).items()):
             lines.append(
@@ -70,11 +71,11 @@ def _ai_lines(report: dict[str, Any]) -> list[str]:
     lines.extend(
         [
             "# HELP hardshell_watch_ai_run_failures Failed AI calls in the last watch run, "
-            "by reason (timeout, http_error, parse_error)",
+            "by reason (timeout, http_error, refusal, parse_error)",
             "# TYPE hardshell_watch_ai_run_failures gauge",
         ]
     )
-    for provider in ("jev", "llm"):
+    for provider in ("jev", "llm", "haiku"):
         reasons = stats.get(provider + "_fail_reasons")
         for reason, n in sorted((reasons if isinstance(reasons, dict) else {}).items()):
             labels = f'provider="{provider}",reason="{_label(reason)}"'
@@ -88,6 +89,18 @@ def _ai_lines(report: dict[str, Any]) -> list[str]:
     deferrals = stats.get("deferrals")
     for reason, n in sorted((deferrals if isinstance(deferrals, dict) else {}).items()):
         lines.append(f'hardshell_watch_ai_run_deferrals{{reason="{_label(reason)}"}} {_count(n)}')
+    lines.extend(
+        [
+            "# HELP hardshell_watch_ai_rules_cases Cases the deterministic table decided "
+            "(review) or passed on to a model (uncertain) in the last run",
+            "# TYPE hardshell_watch_ai_rules_cases gauge",
+            *(
+                f'hardshell_watch_ai_rules_cases{{choice="{choice}"}} '
+                f"{_count(stats.get('rules_' + choice))}"
+                for choice in ("review", "uncertain")
+            ),
+        ]
+    )
     deferred = triage.get("deferred")
     lines.extend(
         [
@@ -105,7 +118,7 @@ def _ai_lines(report: dict[str, Any]) -> list[str]:
             ]
         )
         for row in usage:
-            if isinstance(row, dict) and row.get("provider") in ("jev", "llm"):
+            if isinstance(row, dict) and row.get("provider") in ("jev", "llm", "haiku"):
                 lines.append(
                     f'hardshell_watch_ai_calls_total{{provider="{row["provider"]}"}} '
                     f"{_count(row.get('calls'))}"

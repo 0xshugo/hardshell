@@ -192,17 +192,17 @@ watch 自身の Discord 通知（HIGH / digest）が失敗しているか webhoo
 
 ### HardshellAIUnavailable
 
-AI（Jev / ローカル LLM）の準備確認（`ai_readiness`）が、予算消化以外の理由で 2 時間続けて失敗している。AI は助言のみで、
+AI（ローカル LLM と、有効にした場合の Jev / Haiku）の準備確認（`ai_readiness`）が、予算消化以外の理由で 2 時間続けて失敗している。AI は助言のみで、
 検知・共有・通知には影響しない（watch は exit 3 で終わるが `early-warning.json` などは公開され、unit は
-`SuccessExitStatus=2 3` なので failed にならない）。準備できているプロバイダだけで AI は動く
-（Jev 不可なら LLM のみ、LLM 不可なら Jev のみ）。`ai_review` が付かないのは両方不可のときだけ。
-理由は orca-control から読める。
+`SuccessExitStatus=2 3` なので failed にならない）。決定表の助言はモデルが全部不可でも付く。
+止まるのは表で決まらない（`uncertain`）ケースへのモデルの助言だけ。理由は orca-control から読める。
 
 ```bash
 jq .ai /var/lib/hardshell-shared/version.json
 ```
 
-`providers.<jev|llm>.reason` が原因。Jev の `funding_authentication_required` / `provider_funds_insufficient` /
+`providers.<llm|jev|haiku>.reason` が原因。Haiku の主な値は `provider_key_missing` /
+`price_quote_expired`。Jev の `funding_authentication_required` / `provider_funds_insufficient` /
 `provider_funds_expiring` / `price_quote_expired` / `organization_binding_missing_or_mismatch`、LLM の `local_model_unavailable` /
 `invalid_local_model_config` が主な値。LLM は `docker ps` で `hardshell-llm` コンテナの状態を確認する。
 Tier とコマンドは [`runbook-alerts.md`](runbook-alerts.md#hardshellaiunavailable)。
@@ -554,40 +554,40 @@ curl -s http://127.0.0.1:9099/api/v1/rules \
 - Prometheus は `web.enable-lifecycle=false` なので、リロードは `docker kill -s HUP task-prometheus`。
 - ロールバック手順は `apply-monitoring.sh --rollback` で表示される。
 
-## AI トリアージ（Jev first）
+## AI トリアージ（決定表が主）
 
-`hardshell watch --ai` は **Jev を先に呼び、ローカル LLM は Jev が `review` / `uncertain` と答えたケースだけ**
-に使う。Jev は 1 回約 $0.003（日次 $0.10・月次 $1 で上限）で関連性判定が得意、ローカル LLM は
-qwen3:1.7b を 1 CPU で動かすため最大 60 秒/回かかり関連性判定は弱いので、安く速い方で絞ってから
-遅い方に回す。対象は `potentially_affected` / `needs_evidence` の php・nginx ケース（Debian 版 nginx の
-`distro_backport_unverified` を含む）。
+`hardshell watch --ai` の対象は `potentially_affected` / `needs_evidence` の php・nginx ケース。
+まず決定表（`src/hardshell/analysis/rules.py`）が根拠（`reason`、`packaging`、`exposure`、
+`distro_evidence`、KEV、EPSS）から `choice` と手順を決め、`ai_review.rules` に記録する。モデルも予算も
+使わない。表に行がない形（未知の `reason`、露出不明、distro の行がない等）は `uncertain` で、
+そのケースだけがモデルに回る。2026-12-14 時点の LLM 回答 46 件との一致は choice 46/46、手順 40/46
+（`tests/test_advice_rules.py` で固定）。一致しない 6 件のうち 3 件は、根拠が同一の件に LLM が別の
+手順を返したもの。watch が作るケースには今のところ KEV / EPSS がないので、その行は発火しない。
 
-- Jev が `unrelated` なら LLM は呼ばず `llm: {"status": "skipped", "reason": "jev_not_relevant"}` を記録する。
-- Jev が未設定・失敗・予算切れ（deferred）のときは判定不能なので、盲目にならないよう LLM を従来どおり
-  実行してよい（フェイルオープンは「助言を出す」側だけ）。
+順序は 決定表 → ローカル qwen3 → Haiku（任意）。
+
+- **ローカル LLM**: `uncertain` だけ。入力は根拠のみ（キャッシュキーは根拠が変わらない限り同じ）。
+- **Haiku 5.5**（`providers.haiku`、既定 `enabled: false`、`ANTHROPIC_API_KEY` が必要）: ローカル LLM が
+  不可、`timeout` / `http_error` で失敗、または同じ要求の過去の失敗で再送しないときだけ。
+  `parse_error`、1 回の実行の上限、日次・月次の消化では使わない。送るのは検証済みの `model_state`
+  フィールドだけ。
+- **Jev**（`providers.jev`、既定 `enabled: false`）: 有効にすると `uncertain` をローカル LLM より先に
+  判定し、`unrelated` なら LLM を呼ばない（`llm.reason = jev_not_relevant`）。無効なら呼ばず、残高も
+  確認せず、`ai_readiness` にも出さない。有効で不可の間は、台帳にある回答だけを再生する。
 - **準備確認はプロバイダごと**。`ai_readiness` で ready なプロバイダだけで実行する（`*_budget_exhausted` は
   キャッシュ再生のため ready 扱い）。
-  - Jev だけ不可（例: `typesafe_login_missing`）→ LLM だけで実行する。Jev は呼ばず `jev: {"status": "skipped",
-    "reason": "jev_unavailable"}` を記録し、LLM は自身の日次・月次上限と 1 回の実行あたりの上限
-    （下記）の範囲で、公開露出 → severity → priority の順に処理する。ただし **Jev が停止前に判定済みの
-    ケースは台帳の回答を再生する**（`ai_run_events{provider="jev",event="cache_hit"}`。送信・予約・価格期限の
-    確認はしない）。Jev の回答は LLM への入力に含まれるので、外すと LLM のキャッシュキーが変わり、停止と復帰の
-    たびに判定済みケースで LLM の日次・月次上限を使い直すことになるため。停止中に初めて現れた入力は Jev なしで
-    判定し、復帰後にもう一度だけ判定し直す。
-  - LLM だけ不可 → Jev だけで実行する。Jev が `review` / `uncertain` のケースには
-    `llm: {"status": "skipped", "reason": "llm_unavailable"}` を記録する（`unrelated` は従来どおり
-    `jev_not_relevant`）。
-  - 両方不可のときだけ全ケースを `deferred`（`ai_pipeline_unavailable`）にする。
-  - いずれか 1 つでも不可なら watch は exit 3（「AI degraded」）のまま。`hardshell-watch.service` は
+  - 全部不可のときだけ、`uncertain` のケースを `deferred`（`ai_pipeline_unavailable`）にする。
+    決定表で決まるケースには助言が付く。
+  - 使う設定のプロバイダが 1 つでも不可なら watch は exit 3（「AI degraded」）。`hardshell-watch.service` は
     `SuccessExitStatus=2 3` なので unit は failed にならない（exit 1・シグナル・タイムアウトは failed）。
     劣化は `hardshell_watch_ai_ready == 0` / `HardshellAIUnavailable` で見る。
 - **1 回の watch 実行あたりの上限はプロバイダごと**（`ai-policy.json` の `providers.<name>` で上書き可）:
 
-  | キー | Jev 既定 | LLM 既定 | 意味 |
-  | --- | --- | --- | --- |
-  | `timeout_seconds` | 10 | 90 | 1 回の呼び出しの上限（全体のデッドライン） |
-  | `run_budget_seconds` | 30 | = timeout × `max_calls_per_run` | その実行で使える時間。timeout 未満にはならない |
-  | `max_calls_per_run` | なし | 1 | キャッシュに無い呼び出しの回数 |
+  | キー | Jev 既定 | LLM 既定 | Haiku 既定 | 意味 |
+  | --- | --- | --- | --- | --- |
+  | `timeout_seconds` | 10 | 90 | 20 | 1 回の呼び出しの上限（全体のデッドライン） |
+  | `run_budget_seconds` | 30 | = timeout × `max_calls_per_run` | = 同左 | その実行で使える時間。timeout 未満にはならない |
+  | `max_calls_per_run` | なし | 1 | 1 | キャッシュに無い呼び出しの回数 |
 
   呼び出しは「その timeout 全体が残り予算に収まる」ときだけ開始する。収まらない・上限に達したケースは
   `deferred`（`run_time_budget` / `run_call_limit`）で次の実行に回り、予約は取り消すので日次上限も
@@ -599,17 +599,19 @@ qwen3:1.7b を 1 CPU で動かすため最大 60 秒/回かかり関連性判定
   収まらないケースは `deferred`（`watch_deadline`）にする。unit の `TimeoutStartSec`（旧 240 秒）で watch が
   kill されて共有が止まるのを、unit の更新前でも防ぐための上限。Jev も同じ判定を受ける。
 - 失敗した呼び出しは `ai_review.<provider> == "failed"` のまま `ai_review.failure_reasons.<provider>` に
-  `timeout` / `http_error` / `parse_error` を記録する。
+  `timeout` / `http_error` / `refusal`（Haiku が回答を拒否）/ `parse_error` を記録する。
 - AI の出力は助言のみ。`ai_review` 以外は書き換えず、ケースの削除・severity/priority の引き下げ・実行はしない。
-- モデルに出るのは正規化済みの product / version / packaging / codename / dpkg バージョン / 公開 advisory ID
-  のみ（ホスト名・コンテナ名・digest・パス・自由文は出さない）。
-- 順序は公開露出 → severity → priority。日次上限（各 10 回）を超えた分は `deferred`（理由付き）として
+- モデルに出るのは正規化済みの product / version / packaging / codename / dpkg バージョン / 公開 advisory ID と
+  本文、固定の区分値 `web_exposure` / `vendor_backport`（根拠がなければ送らない）だけ（ホスト名・コンテナ名・
+  digest・パスは出さない）。
+- 順序は公開露出 → severity → priority。日次上限を超えた分は `deferred`（理由付き）として
   レポートに残し、翌日以降に回す。同じ入力（advisory・product・version・packaging、`cache_revision`）は
   台帳のキャッシュから再生されるので、watch を繰り返しても再課金されない。
 
 メトリクス（Pushgateway、`ai_triage` が無い実行では出さない）: `hardshell_watch_ai_run_events{provider,event}`
 （call / cache_hit / failed）、`hardshell_watch_ai_run_failures{provider,reason}`
-（reason = timeout / http_error / parse_error）、`hardshell_watch_ai_run_skips{provider,reason}`、
+（reason = timeout / http_error / refusal / parse_error）、`hardshell_watch_ai_rules_cases{choice}`
+（review = 決定表で決まった件、uncertain = モデルに回した件）、`hardshell_watch_ai_run_skips{provider,reason}`、
 `hardshell_watch_ai_run_deferrals{reason}`、`hardshell_watch_ai_deferred_cases`、台帳の累計
 `hardshell_watch_ai_calls_total{provider}`。プロバイダ不可で呼ばなかった分は
 `ai_run_skips{provider="jev",reason="jev_unavailable"}` / `{provider="llm",reason="llm_unavailable"}`、

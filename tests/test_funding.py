@@ -149,12 +149,42 @@ def test_watch_writes_budget_failure_and_keeps_detection_report(tmp_path, monkey
     monkeypatch.setattr(warning, "collect_inventory", lambda: {"assets": [], "gaps": []})
     monkeypatch.setattr(warning, "collect_php", lambda: {"assets": [], "gaps": []})
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    _jev_enabled_home(tmp_path, monkeypatch)
     output = tmp_path / "report.json"
     result = CliRunner().invoke(app, ["watch", "--ai", "-o", str(output)])
     assert result.exit_code == 3
     report = json.loads(output.read_text())
     assert report["ai_readiness"]["jev"]["reason"] == "provider_funding_credentials_missing"
     assert "cases" in report
+
+
+def _jev_enabled_home(tmp_path, monkeypatch, config=None):
+    """Guardian state under tmp_path with a policy that enables Jev (off by default)."""
+    state = tmp_path / "build" / "state" / "ai"
+    state.mkdir(parents=True)
+    (state / "policy.json").write_text(json.dumps(config or policy()))
+    monkeypatch.setenv("HARDSHELL_HOME", str(tmp_path))
+
+
+def test_watch_neither_checks_nor_reports_a_disabled_jev(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    import hardshell.analysis.funding as funding
+    from hardshell.cli import app
+
+    output = _watch_offline(tmp_path, monkeypatch)
+    config = policy()
+    config["providers"]["jev"]["enabled"] = False
+    _jev_enabled_home(tmp_path, monkeypatch, config)
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("funding check ran for a disabled provider")
+
+    monkeypatch.setattr(funding, "check_funding", forbidden)
+    result = CliRunner().invoke(app, ["watch", "--ai", "-o", str(output)])
+    assert result.exit_code == 3  # the local LLM is not configured here
+    assert set(json.loads(output.read_text())["ai_readiness"]) == {"llm"}
+    assert "AI unavailable (jev)" not in result.output
 
 
 def _watch_offline(tmp_path, monkeypatch):
@@ -186,6 +216,7 @@ def test_watch_pushes_ai_ready_and_exit_status_before_exiting_3(tmp_path, monkey
     from hardshell.cli import app
 
     output = _watch_offline(tmp_path, monkeypatch)
+    _jev_enabled_home(tmp_path, monkeypatch)
     pushed = []
 
     async def fake_push(report, url, **kwargs):

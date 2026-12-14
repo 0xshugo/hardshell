@@ -39,7 +39,7 @@
 |---|---|---|
 | `early-warning.json` | `build/early-warning.json` のコピー | watch の終了後（exit 0 / 2 / 3 のとき）の `ExecStopPost=+ share-report finish`。exit 3 は「AI 利用不可」で、AI は助言のみなので公開する。exit 1・シグナル・タイムアウトは公開しない |
 | `daily-latest.json` / `weekly-latest.json` | `reports/` の最新日付レポートのコピー（元ファイル名は `.daily-source` / `.weekly-source`） | 同上（scan は cron なので最大 1 watch 周期遅れ） |
-| `version.json` | 本番ツリーの git commit / branch / dirty、最後の watch の `SERVICE_RESULT` / `EXIT_STATUS` / 公開判断 `share_decision` と時刻、AI の準備状況 `ai`（`providers.<jev\|llm>.status/reason`、`unavailable`、`call_failed`）、各ファイルの共有結果 `share_results` | watch 毎回（失敗時も）の `ExecStopPost=+ share-report finish` |
+| `version.json` | 本番ツリーの git commit / branch / dirty、最後の watch の `SERVICE_RESULT` / `EXIT_STATUS` / 公開判断 `share_decision` と時刻、AI の準備状況 `ai`（`providers.<llm\|jev\|haiku>.status/reason`、`unavailable`、`call_failed`）、各ファイルの共有結果 `share_results` | watch 毎回（失敗時も）の `ExecStopPost=+ share-report finish` |
 
 - 1 ファイルの上限は `HARDSHELL_SHARE_MAX_BYTES`（既定 256 MiB。`score_report.py` の読み込み上限と同じ）。本番のレポートは daily 約 35 MB、weekly 約 116 MB（2026-12-10 時点）。超えたファイルは切り詰めずにコピー自体をスキップし、古いコピーを残す。weekly は 8 日を超えると `HardshellSharedStale` が発火する。
 - 共有ディレクトリの使用量は 3 レポートの合計＋コピー中の一時ファイル 1 つで、全て上限でも約 1 GiB（2026-12-10 の実使用は約 150 MB、`/` の空き約 200 GB）。

@@ -1,4 +1,10 @@
-"""Jev relevance judgment followed by bounded local LLM review; advice only."""
+"""Advice on early-warning cases; advice only.
+
+Pipeline: the deterministic table (``rules.py``) answers every case it has a row for. Only
+``uncertain`` cases go to a model: the local LLM, and, when that is unavailable or times
+out, optionally Claude Haiku (off by default, bring your own key). Jev is kept but off by
+default; when a policy enables it, it filters the uncertain cases before the local LLM.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +18,8 @@ from urllib.parse import urlparse
 
 import httpx
 
-from hardshell.analysis.budget import BudgetDeniedError
+from hardshell.analysis import rules
+from hardshell.analysis.budget import HAIKU_MAX_TOKENS, HAIKU_MODEL, BudgetDeniedError
 
 STEPS = {
     "verify_vendor_patch",
@@ -36,11 +43,21 @@ CVE_RE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,19}")
 DPKG_RE = re.compile(r"(?:[0-9]+:)?[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.+~]{1,40}")
 DEB_CODENAMES = {"deb11": "bullseye", "deb12": "bookworm", "deb13": "trixie"}
 CODENAMES = set(DEB_CODENAMES.values()) | {"focal", "jammy", "noble"}
-TRIAGE_PROVIDERS = ("jev", "llm")
+TRIAGE_PROVIDERS = ("jev", "llm", "haiku")
+HAIKU_URL = "https://api.anthropic.com/v1/messages"
+ANTHROPIC_VERSION = "2026-10-21"
+
+
+def policy_enabled(policy, provider):
+    """True only for an explicit ``providers.<provider>.enabled: true``; default is off."""
+    providers = (policy or {}).get("providers")
+    config = providers.get(provider) if isinstance(providers, dict) else None
+    return isinstance(config, dict) and config.get("enabled") is True
 
 
 def model_state(case):
-    # Only normalized product/version/packaging and public advisory IDs leave the host.
+    # Only normalized product/version/packaging, fixed-vocabulary exposure and vendor patch
+    # state, and public advisory IDs/text leave the host.
     # Never pass host/container identities, digests, paths, scanner prose, secrets or logs:
     # the state is rebuilt from allowlisted, regex-validated fields only.
     product = case.get("product")
@@ -53,6 +70,7 @@ def model_state(case):
         or not CVE_RE.fullmatch(case["advisory_id"])
         or (fixed is not None and not (isinstance(fixed, str) and VERSION_RE.fullmatch(fixed)))
         or case.get("status") not in EVIDENCE_STATUSES
+        or case.get("exposure", "unknown") not in ("public", "local", "unknown")
     ):
         raise ValueError("untrusted_model_state")
     state = {
@@ -61,10 +79,15 @@ def model_state(case):
         "fixed": fixed,
         "advisory_id": case["advisory_id"],
         "evidence_status": case["status"],
-        "vendor_backport_verified": False,
-        "web_exposure": "unknown",
         "public_advisory": str(case.get("public_summary", ""))[:2000],
     }
+    # Sent only when the evidence says something: an absent field means unknown.
+    for key, value in (
+        ("web_exposure", rules.web_exposure(case)),
+        ("vendor_backport", rules.vendor_backport(case)),
+    ):
+        if value is not None:
+            state[key] = value
     if product == "php":
         return state
     packaging = PACKAGINGS.get(case.get("packaging", "official_image"))
@@ -100,8 +123,15 @@ def new_stats():
         "llm_cache_hits": 0,
         "llm_failed": 0,
         "llm_skips": {},
+        "haiku_calls": 0,
+        "haiku_cache_hits": 0,
+        "haiku_failed": 0,
+        "haiku_skips": {},
+        "rules_review": 0,
+        "rules_uncertain": 0,
         "jev_fail_reasons": {},
         "llm_fail_reasons": {},
+        "haiku_fail_reasons": {},
         "deferrals": {},
     }
 
@@ -111,9 +141,11 @@ def new_stats():
 # Jev answers in about a second, so its budget allows a few calls. The local LLM
 # (qwen3:1.7b on 1 CPU) needs up to ~60 s per call: its timeout has to clear that with room to
 # spare, and it gets one call per run so the whole AI phase stays far below TimeoutStartSec.
+# Haiku only stands in for a local call that could not answer, so it also gets one per run.
 DEFAULT_LIMITS = {
     "jev": {"timeout_seconds": 10.0, "run_budget_seconds": 30.0, "max_calls_per_run": None},
     "llm": {"timeout_seconds": 90.0, "run_budget_seconds": None, "max_calls_per_run": 1},
+    "haiku": {"timeout_seconds": 20.0, "run_budget_seconds": None, "max_calls_per_run": 1},
 }
 MAX_TIMEOUT_SECONDS = 180.0
 MAX_RUN_BUDGET_SECONDS = 600.0
@@ -195,8 +227,14 @@ class RunLimits:
         return None
 
 
+class ModelRefusalError(ValueError):
+    """The provider declined the request (``stop_reason: refusal``)."""
+
+
 def failure_reason(exc):
-    """Bounded label for a failed provider call: timeout, http_error or parse_error."""
+    """Bounded label for a failed call: timeout, http_error, refusal or parse_error."""
+    if isinstance(exc, ModelRefusalError):
+        return "refusal"
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return "timeout"
     if isinstance(exc, httpx.HTTPError):
@@ -272,7 +310,7 @@ async def metered_json(client, url, *, budget, provider, stats=None, run=None, *
             budget.release(ticket)
             raise BudgetDeniedError(denied)
         run.calls[provider] += 1
-    _bump(stats, "jev_calls" if provider == "jev" else "llm_runs")
+    _bump(stats, {"jev": "jev_calls", "llm": "llm_runs", "haiku": "haiku_calls"}[provider])
     started = run.monotonic() if run is not None else 0.0
     try:
         body = await post_json(client, url, deadline=timeout, timeout=timeout, **kwargs)
@@ -329,8 +367,14 @@ async def review(
     stats=None,
     unavailable=(),
     run=None,
+    haiku_key=None,
+    llm_faulty=False,
 ):
-    """Judge one case. ``unavailable`` lists providers whose readiness check failed.
+    """Ask the models about one case the table could not decide.
+
+    ``unavailable`` lists providers whose readiness check failed. ``haiku_key`` enables the
+    fallback (the policy must enable ``haiku`` too). ``llm_faulty`` means the local model
+    failed its check although its cached answers may still be replayed.
 
     An unavailable provider is not called; the case records ``skipped`` for it so the
     remaining provider can still produce advice (see ``triage_batch``). An unavailable Jev
@@ -349,6 +393,8 @@ async def review(
                 stats=stats,
                 unavailable=unavailable,
                 run=run,
+                haiku_key=haiku_key,
+                llm_faulty=llm_faulty,
             )
     state = model_state(case)
     decision = {
@@ -410,126 +456,238 @@ async def review(
                 _apply_jev_answer(decision, stats, body)
     else:
         _count(stats, "jev_skips", "not_configured")
-    # Jev is the cheap relevance filter: the slow local LLM runs only when Jev says
-    # review/uncertain. When Jev is not configured, failed, deferred or out of budget its
+    # Jev, when enabled, is a cheap relevance filter: the slow local LLM runs only when Jev
+    # says review/uncertain. When Jev is not configured, failed, deferred or out of budget its
     # answer is unknown, so the LLM may still run (fail open to advice, never to silence).
-    # Neither answer may discard, downgrade or execute a deterministic case: both are advice.
+    # Neither answer may discard, downgrade or execute a deterministic case: all are advice.
     jev = decision["jev"]
     if isinstance(jev, dict) and jev.get("choice") == "unrelated":
         decision["llm"] = {"status": "skipped", "reason": "jev_not_relevant"}
         _count(stats, "llm_skips", "jev_not_relevant")
-    elif "llm" in unavailable:
+        return decision
+    if "llm" in unavailable:
         decision["llm"] = {"status": "skipped", "reason": "llm_unavailable"}
         _count(stats, "llm_skips", "llm_unavailable")
     elif not (llm_url and llm_model):
         _count(stats, "llm_skips", "not_configured")
     else:
-        parsed = urlparse(llm_url)
-        if (
-            parsed.scheme != "http"
-            or parsed.hostname not in ("localhost", "127.0.0.1", "::1")
-            or parsed.username
-            or parsed.password
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError("local_llm_endpoint_required")
-        try:
-            schema = {
-                "type": "object",
-                "properties": {
-                    "advisory_id": {"type": "string", "const": case["advisory_id"]},
-                    "steps": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 5,
-                        "items": {"type": "string", "enum": sorted(STEPS)},
-                    },
-                    "summary": {"type": "string", "maxLength": 2000},
-                },
-                "required": ["advisory_id", "steps", "summary"],
-                "additionalProperties": False,
-            }
-            reasoning = (
-                budget.policy.get("providers", {}).get("llm", {}).get("reasoning_effort")
-                if budget is not None
-                else None
-            )
-            body = await metered_json(
-                client,
-                llm_url.rstrip("/") + "/chat/completions",
-                budget=budget,
-                provider="llm",
-                stats=stats,
-                run=run,
-                json={
-                    "model": llm_model,
-                    "max_tokens": 256,
-                    "temperature": 0,
-                    "response_format": {
-                        "type": "json_schema",
-                        "json_schema": {"name": "security_plan", "strict": True, "schema": schema},
-                    },
-                    **({"reasoning_effort": reasoning} if reasoning else {}),
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "Review security evidence. Return JSON with "
-                            "advisory_id, steps (array), and summary. Allowed steps: "
-                            + ", ".join(sorted(STEPS))
-                            + ". Keep summary to one short sentence. "
-                            "No execution. No claim of safety. "
-                            "Account for vendor backports and unknown web exposure.",
-                        },
-                        {
-                            "role": "user",
-                            "content": json.dumps({"evidence": state, "jev": decision["jev"]}),
-                        },
-                    ],
-                },
-            )
-            content = body["choices"][0]["message"]["content"]
-            if len(content) > 8000:
-                raise ValueError("model_output_too_large")
-            plan = json.loads(content)
-            if (
-                set(plan) != {"advisory_id", "steps", "summary"}
-                or plan["advisory_id"] != case["advisory_id"]
-                or not isinstance(plan["steps"], list)
-                or not 1 <= len(plan["steps"]) <= 5
-                or any(not isinstance(s, str) or s not in STEPS for s in plan["steps"])
-                or not isinstance(plan["summary"], str)
-                or len(plan["summary"]) > 2000
-            ):
-                raise ValueError("invalid_plan")
-            # Free model prose is not a trusted instruction or approval artifact.
-            decision["llm"] = {
-                "status": "advice_ready",
-                "steps": plan["steps"],
-                "model": body.get("model"),
-                "usage": body.get("usage", {}),
-            }
-        except BudgetDeniedError as exc:
-            decision["llm"] = {"status": "deferred", "reason": exc.code}
-            _count(stats, "deferrals", "llm:" + exc.code)
-        except (
-            httpx.HTTPError,
-            TimeoutError,
-            KeyError,
-            IndexError,
-            TypeError,
-            ValueError,
-        ) as exc:
-            decision["llm"] = "failed"
-            _record_failure(decision, stats, "llm", exc)
+        await _ask_local(
+            decision,
+            state,
+            llm_url=llm_url,
+            llm_model=llm_model,
+            client=client,
+            budget=budget,
+            stats=stats,
+            run=run,
+        )
     if (
-        isinstance(decision["jev"], dict)
-        and "choice" in decision["jev"]
-        and isinstance(decision["llm"], dict)
-        and decision["llm"].get("status") == "advice_ready"
+        haiku_key
+        and "haiku" not in unavailable
+        and budget is not None
+        and policy_enabled(budget.policy, "haiku")
+        and _local_gave_no_answer(decision, llm_faulty)
+    ):
+        await _ask_haiku(
+            decision, state, key=haiku_key, client=client, budget=budget, stats=stats, run=run
+        )
+    if any(
+        isinstance(decision.get(p), dict) and decision[p].get("status") == "advice_ready"
+        for p in ("llm", "haiku")
     ):
         decision["pipeline_status"] = "advice_ready"
     return decision
+
+
+def _local_gave_no_answer(decision, llm_faulty):
+    """The local LLM is unavailable or timed out for this evidence (not: answered badly).
+
+    ``previous_attempt_requires_review`` is the same request after an attempt that never
+    returned an answer: the ledger does not retry it, so the fallback's cached answer has to
+    be reachable on later runs too.
+    """
+    llm = decision["llm"]
+    if llm == "not_configured":
+        return True
+    if llm == "failed":
+        return decision.get("failure_reasons", {}).get("llm") in ("timeout", "http_error")
+    if llm.get("status") == "skipped":
+        return llm.get("reason") == "llm_unavailable"
+    if llm.get("status") == "deferred":
+        return llm_faulty or llm.get("reason") == "previous_attempt_requires_review"
+    return False
+
+
+SYSTEM_PROMPT = (
+    "Review security evidence. Return JSON with advisory_id and steps (array). "
+    "Allowed steps: " + ", ".join(sorted(STEPS)) + ". "
+    "No execution. No claim of safety. "
+    "Account for vendor backports and web exposure; an absent field means unknown."
+)
+
+
+def _plan_schema(advisory_id, *, summary):
+    """Response schema. The local model also writes a summary (checked, then discarded)."""
+    properties = {
+        "advisory_id": {"type": "string", "const": advisory_id},
+        "steps": {"type": "array", "items": {"type": "string", "enum": sorted(STEPS)}},
+    }
+    if summary:
+        properties["steps"].update(minItems=1, maxItems=5)
+        properties["summary"] = {"type": "string", "maxLength": 2000}
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+def _checked_steps(content, advisory_id, keys):
+    if len(content) > 8000:
+        raise ValueError("model_output_too_large")
+    plan = json.loads(content)
+    if (
+        set(plan) != keys
+        or plan["advisory_id"] != advisory_id
+        or not isinstance(plan["steps"], list)
+        or not 1 <= len(plan["steps"]) <= 5
+        or any(not isinstance(s, str) or s not in STEPS for s in plan["steps"])
+        or ("summary" in keys and not isinstance(plan["summary"], str))
+        or len(plan.get("summary", "")) > 2000
+    ):
+        raise ValueError("invalid_plan")
+    return plan["steps"]
+
+
+MODEL_ERRORS = (
+    httpx.HTTPError,
+    TimeoutError,
+    KeyError,
+    IndexError,
+    TypeError,
+    ValueError,
+    AttributeError,
+)
+
+
+async def _ask_local(decision, state, *, llm_url, llm_model, client, budget, stats, run):
+    parsed = urlparse(llm_url)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in ("localhost", "127.0.0.1", "::1")
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("local_llm_endpoint_required")
+    try:
+        reasoning = (
+            budget.policy.get("providers", {}).get("llm", {}).get("reasoning_effort")
+            if budget is not None
+            else None
+        )
+        body = await metered_json(
+            client,
+            llm_url.rstrip("/") + "/chat/completions",
+            budget=budget,
+            provider="llm",
+            stats=stats,
+            run=run,
+            json={
+                "model": llm_model,
+                "max_tokens": 256,
+                "temperature": 0,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "security_plan",
+                        "strict": True,
+                        "schema": _plan_schema(state["advisory_id"], summary=True),
+                    },
+                },
+                **({"reasoning_effort": reasoning} if reasoning else {}),
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": SYSTEM_PROMPT + " Also return summary: one short sentence.",
+                    },
+                    # Evidence only: no other provider's state, so the cache key changes only
+                    # when the evidence does.
+                    {
+                        "role": "user",
+                        "content": json.dumps({"evidence": state}, sort_keys=True),
+                    },
+                ],
+            },
+        )
+        steps = _checked_steps(
+            body["choices"][0]["message"]["content"],
+            state["advisory_id"],
+            {"advisory_id", "steps", "summary"},
+        )
+        # Free model prose is not a trusted instruction or approval artifact.
+        decision["llm"] = {
+            "status": "advice_ready",
+            "steps": steps,
+            "model": body.get("model"),
+            "usage": body.get("usage", {}),
+        }
+    except BudgetDeniedError as exc:
+        decision["llm"] = {"status": "deferred", "reason": exc.code}
+        _count(stats, "deferrals", "llm:" + exc.code)
+    except MODEL_ERRORS as exc:
+        decision["llm"] = "failed"
+        _record_failure(decision, stats, "llm", exc)
+
+
+async def _ask_haiku(decision, state, *, key, client, budget, stats, run):
+    """Claude Messages API over the same metered client; only ``model_state`` leaves the host."""
+    try:
+        body = await metered_json(
+            client,
+            HAIKU_URL,
+            budget=budget,
+            provider="haiku",
+            stats=stats,
+            run=run,
+            headers={"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION},
+            json={
+                "model": HAIKU_MODEL,
+                # Covers the (adaptive) thinking as well as the short JSON answer.
+                "max_tokens": HAIKU_MAX_TOKENS,
+                "output_config": {
+                    "effort": "low",
+                    "format": {
+                        "type": "json_schema",
+                        "schema": _plan_schema(state["advisory_id"], summary=False),
+                    },
+                },
+                "system": SYSTEM_PROMPT,
+                "messages": [
+                    {"role": "user", "content": json.dumps({"evidence": state}, sort_keys=True)}
+                ],
+            },
+        )
+        if body["stop_reason"] == "refusal":
+            raise ModelRefusalError("model_refused")
+        if body["stop_reason"] != "end_turn":
+            raise ValueError("incomplete_answer")
+        # A response may start with thinking blocks: read text blocks by type.
+        content = "".join(b["text"] for b in body["content"] if b.get("type") == "text")
+        decision["haiku"] = {
+            "status": "advice_ready",
+            "steps": _checked_steps(content, state["advisory_id"], {"advisory_id", "steps"}),
+            "model": body.get("model"),
+            "usage": body.get("usage", {}),
+        }
+    except BudgetDeniedError as exc:
+        decision["haiku"] = {"status": "deferred", "reason": exc.code}
+        _count(stats, "deferrals", "haiku:" + exc.code)
+    except MODEL_ERRORS as exc:
+        decision["haiku"] = "failed"
+        _record_failure(decision, stats, "haiku", exc)
 
 
 REVIEWABLE_STATUSES = ("potentially_affected", "needs_evidence")
@@ -556,6 +714,7 @@ async def triage_batch(
     jev_model="jev-1.13.0",
     llm_url=None,
     llm_model=None,
+    haiku_key=None,
     client=None,
     monotonic=time.monotonic,
     watch_started=None,
@@ -563,42 +722,51 @@ async def triage_batch(
     """Attach advice-only ``ai_review`` to cases, highest priority first.
 
     Only ``case["ai_review"]`` is written; status, priority, severity and membership of
-    ``cases`` are never changed, so no model answer can remove or downgrade a case. A backlog
-    larger than the daily provider caps is spread over days: cases past the cap are deferred
-    (reason ``daily_budget_exhausted``) and reported, while cases already answered cost
-    nothing again because the ledger replays the cached response (same advisory, product,
-    version, packaging, cache_revision).
+    ``cases`` are never changed, so neither the table nor a model can remove or downgrade a
+    case. The table (``rules.decide``) runs first and needs no provider: a case it decides is
+    done, with its steps in ``ai_review.rules``. Only ``uncertain`` cases reach a model. A
+    backlog of those larger than the daily caps is spread over days: cases past the cap are
+    deferred (reason ``daily_budget_exhausted``) and reported, while cases already answered
+    cost nothing again because the ledger replays the cached response (same evidence and
+    cache_revision).
 
-    Readiness is per provider: with one provider unavailable the other still runs (the
-    unavailable one is recorded as ``skipped``); ``ai_pipeline_unavailable`` is only for a
-    run where no provider is ready. The LLM-only path is bounded by the LLM's own ledger
-    caps and by its per-run allowance (``RunLimits``), in the same priority order. Jev answers
-    already in the ledger are replayed while Jev is down, so those cases keep the same LLM
-    request and cache key.
+    Jev and Haiku take part only when the policy enables them. Readiness is per provider:
+    with one unavailable the others still run; ``ai_pipeline_unavailable`` is only for an
+    uncertain case in a run where no provider is ready.
 
     The allowance is per provider: a call starts only if its full timeout fits in that
-    provider's remaining run budget, and the local LLM gets ``max_calls_per_run`` (default 1)
-    uncached calls per run. A call also needs its full timeout plus a margin to fit before
-    ``watch_deadline_seconds`` (from process start, ``watch_started``). Cases it cannot reach
-    are deferred (``run_time_budget`` / ``run_call_limit`` / ``watch_deadline``) and picked up
-    by later runs, highest priority first.
+    provider's remaining run budget, and a provider gets ``max_calls_per_run`` (LLM and Haiku
+    default 1) uncached calls per run. A call also needs its full timeout plus a margin to fit
+    before ``watch_deadline_seconds`` (from process start, ``watch_started``). Cases it cannot
+    reach are deferred (``run_time_budget`` / ``run_call_limit`` / ``watch_deadline``) and
+    picked up by later runs, highest priority first.
     """
     stats, deferred = new_stats(), []
-    run = RunLimits(budget.policy if budget is not None else None, monotonic, watch_started)
+    policy = budget.policy if budget is not None else None
+    run = RunLimits(policy, monotonic, watch_started)
+    if not policy_enabled(policy, "jev"):
+        jev_key = None
+    if not policy_enabled(policy, "haiku"):
+        haiku_key = None
 
-    def defer(case, reason):
+    def defer(case, reason, verdict=None):
         case["ai_review"] = {"status": "deferred", "reason": reason, "executable": False}
+        if verdict is not None:
+            case["ai_review"]["rules"] = verdict
         _count(stats, "deferrals", reason)
         deferred.append({"case_id": case.get("case_id"), "reason": reason})
 
     # Readiness is judged per provider. A spent daily/monthly cap does not block replaying
     # cached answers; any other failure (or a missing check) makes that provider unavailable.
-    # The pipeline runs with whichever providers are usable: Jev down -> the LLM may run
-    # alone (never blind); LLM down -> Jev still filters. Only when none is usable is every
-    # case deferred. The caller still exits 3 while any provider is unavailable.
+    # The caller still exits 3 while any provider is unavailable.
+    providers = ["llm"]
+    if policy_enabled(policy, "jev"):
+        providers.append("jev")
+    if haiku_key:
+        providers.append("haiku")
     down = tuple(
         p
-        for p in TRIAGE_PROVIDERS
+        for p in providers
         if not (
             isinstance(readiness.get(p), dict)
             and (
@@ -608,42 +776,62 @@ async def triage_batch(
             )
         )
     )
-    none_ready = len(down) == len(TRIAGE_PROVIDERS)
+    none_ready = len(down) == len(providers)
+    llm_state = readiness.get("llm")
+    llm_faulty = isinstance(llm_state, dict) and bool(llm_state.get("budget_reason"))
     for case in sorted(cases, key=priority_key):
-        if none_ready:
-            defer(case, "ai_pipeline_unavailable")
-        elif (
+        if (
             feed_gaps
             or case.get("status") not in REVIEWABLE_STATUSES
             or case.get("product") not in PRODUCTS
         ):
             defer(case, "evidence_incomplete")
-        else:
-            try:
-                case["ai_review"] = await review(
-                    case,
-                    jev_key=jev_key,
-                    jev_model=jev_model,
-                    budget=budget,
-                    llm_url=llm_url,
-                    llm_model=llm_model,
-                    client=client,
-                    stats=stats,
-                    unavailable=down,
-                    run=run,
-                )
-            except ValueError:
-                case["ai_review"] = {
-                    "status": "needs_review",
-                    "error": "invalid_ai_config_or_state",
-                    "executable": False,
-                }
-                _count(stats, "deferrals", "untrusted_state")
-                deferred.append({"case_id": case.get("case_id"), "reason": "untrusted_state"})
-                continue
-            review_state = case["ai_review"]
-            for provider in TRIAGE_PROVIDERS:
-                answer = review_state.get(provider)
-                if isinstance(answer, dict) and answer.get("status") == "deferred":
-                    deferred.append({"case_id": case.get("case_id"), "reason": answer["reason"]})
+            continue
+        verdict = rules.decide(case)
+        _bump(stats, "rules_" + verdict["choice"])
+        if verdict["choice"] == rules.REVIEW:
+            case["ai_review"] = {
+                "status": "needs_review",
+                "rules": verdict,
+                "llm": {"status": "skipped", "reason": "decided_by_rules"},
+                "executable": False,
+                "requires_approval": True,
+                "pipeline_status": "advice_ready",
+            }
+            _count(stats, "llm_skips", "decided_by_rules")
+            continue
+        if none_ready:
+            defer(case, "ai_pipeline_unavailable", verdict)
+            continue
+        try:
+            case["ai_review"] = await review(
+                case,
+                jev_key=jev_key,
+                jev_model=jev_model,
+                budget=budget,
+                llm_url=llm_url,
+                llm_model=llm_model,
+                client=client,
+                stats=stats,
+                unavailable=down,
+                run=run,
+                haiku_key=haiku_key,
+                llm_faulty=llm_faulty,
+            )
+        except ValueError:
+            case["ai_review"] = {
+                "status": "needs_review",
+                "rules": verdict,
+                "error": "invalid_ai_config_or_state",
+                "executable": False,
+            }
+            _count(stats, "deferrals", "untrusted_state")
+            deferred.append({"case_id": case.get("case_id"), "reason": "untrusted_state"})
+            continue
+        review_state = case["ai_review"]
+        review_state["rules"] = verdict
+        for provider in TRIAGE_PROVIDERS:
+            answer = review_state.get(provider)
+            if isinstance(answer, dict) and answer.get("status") == "deferred":
+                deferred.append({"case_id": case.get("case_id"), "reason": answer["reason"]})
     return {"stats": stats, "deferred": deferred}
