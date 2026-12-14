@@ -172,6 +172,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Evidence pack `hardshell.evidence-pack/v0`** (2026-12-15): `scripts/feedback/evidence_pack.py`
+  computes six measures (verified defence outcomes, MTTD, MTTR, false-positive rate, cost per
+  case, owner burden per week) from local records. A measure without a source stays
+  `{"value": "unknown", "gap": ...}`; the pack holds no identifiers and is rebuilt through the
+  redaction before it is written. Schema: `schemas/evidence-pack.v0.schema.json`. Signing and
+  the Trust Page stay with Solo Guardian (`--canonical-out` writes the bytes to sign).
 - **Feedback issue filer** (2026-12-15): `scripts/feedback/filer.py` files `proposed` queue rows
   as issues. The repository and labels come from each signal's fixed route, never from the row:
   generic product defects (rule logic, install friction) to `0xshugo/hardshell` with
