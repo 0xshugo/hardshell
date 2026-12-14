@@ -8,6 +8,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **`install-hardshell-opsd.sh --verify` accepts the live unit's exposure score** (2026-12-14):
+  the default `--threshold` is now 2.3 (was 2.0). The live unit scores 2.3 because
+  `IPAddressAllow` stays limited to `127.0.0.1` (owner decision).
 - **A leftover opsd drop-in no longer hides `/home` unnoticed** (2026-12-14): with the current
   unit the legacy `60-home-mode.conf` leaves `/home` an empty tmpfs (the cause of
   `runner_not_found`). `install-hardshell-opsd.sh` removes it (or stops if its content differs),

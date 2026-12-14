@@ -163,7 +163,7 @@ symlink なし」であることを検査し、満たさなければ実行せず
 
 ### 4.6 Tier 2 のまま残す判断
 
-- ユニットのネットワークを広げる（`sync-hardshell` が外向き通信必須と判明した場合）。`--verify` の露出スコアが 2.0 を超えるので、閾値を上げる判断も Shugo。
+- ユニットのネットワークを広げる（`sync-hardshell` が外向き通信必須と判明した場合）。`--verify` の露出スコアが 2.3 を超えるなら、閾値を上げる判断も Shugo。
 - verb の追加。コード変更と本ドキュメントの脅威モデル更新が必須。
 - `orca-control` 以外を許可 owner に追加する。
 
@@ -260,7 +260,7 @@ config（無ければ example）→ 監査ログ（`chattr +a`）→ ユニッ�
 sshd・firewall・sudoers・パッケージへの変更、`--enable-queue` なしの enable。
 
 `--verify` のレシート（`/var/lib/hardshell-opsd/hardening-receipt.json`、失敗時 exit 6）:
-`systemd-analyze security` ≤ 閾値（既定 2.0、本番は `--threshold 2.2`。現ユニットの実測は 2.3、7 節）かつ OK ／ oneshot・root ／ verb テーブル自己検査 ／ トリガーユニット（既定は inert、
+`systemd-analyze security` ≤ 閾値（既定 2.3、現ユニットの実測も 2.3、7 節）かつ OK ／ oneshot・root ／ verb テーブル自己検査 ／ トリガーユニット（既定は inert、
 `--enable-queue` なら enabled・active・requests を監視。稼働中のキューには `--enable-queue` が必要）／ spool の owner・group・mode（requests 1730、results 2750、private 0700）／
 `hardshell-ops-req` が許可アカウントのみ（root・ログインユーザー不可）／ STOP パス ／ 監査ログ append-only ／
 wrapper・systemctl・`apply-monitoring.sh` が root 管理（スクリプトは `/` までの親ディレクトリも検査、4.2）／
@@ -312,14 +312,13 @@ sudo systemctl restart orca-server.service
 | 稼働中ユニットの `systemd-analyze security`（`--verify` が使う） | **2.3 OK** | 未実測 |
 
 オフラインと稼働中の差は `IPAddressDeny=` の項目だけ。稼働中の判定は IPv4 の localhost を `127.0.0.0/8` でしか数えないので、
-`IPAddressAllow=127.0.0.1`（/32）は「non-localhost」扱いになる。このため `--verify` の `systemd_analyze_security` は、
-既定の閾値 2.0 でも `--threshold 2.2` でも **fail する**。既定の閾値は上げない。本番で 2.3 を受け入れるか、`IPAddressAllow` を
-`127.0.0.0/8` に広げるか（2.2 になる見込み。未実測で、許可範囲は広がる）は Shugo の判断。
+`IPAddressAllow=127.0.0.1`（/32）は「non-localhost」扱いになる。2026-12-14 の Shugo の判断で、`--verify` の既定の閾値は **2.3**、
+`IPAddressAllow` は `127.0.0.1` のみのまま（`127.0.0.0/8` には広げない）。
 
 稼働中のキューを検査するときは `--enable-queue` を付ける。付けないと「inert であること」を検査するので `trigger_units` が fail する。
 
 ```sh
-sudo operations/install-hardshell-opsd.sh --verify --enable-queue --threshold 2.2
+sudo operations/install-hardshell-opsd.sh --verify --enable-queue
 ```
 
 `CAP_KILL` を追加した（タイムアウト時の `killpg` が uid を切り替えた子に対して EPERM にならないように。root は有効な ambient を必要としないので `AmbientCapabilities=` は空のまま）。
@@ -333,7 +332,7 @@ sudo operations/install-hardshell-opsd.sh --verify --enable-queue --threshold 2.
 
 - **対応**: `ProtectHome=read-only`。`/home` はホストの実ディレクトリの read-only 表示（実際の所有者・mode のまま）で、書込は `ReadWritePaths` の 2 つのツリーのみ。`BindPaths` は不要になったので削除した。
 - **信頼チェック自体は緩めていない**: sticky でも world-writable な親は拒否する（`test_a_sticky_world_writable_parent_is_still_untrusted`）。ホストの `/home` のモードも、auto-sync の umask も変えていない。
-- **代案（採用せず）**: `ProtectHome=no` ＋ `TemporaryFileSystem=/home:mode=0755` ＋ `BindPaths`。信頼チェックは通るがスコアは **2.3** で、基準 2.2 を超える（`ProtectHome=no` は 0.2、`read-only`/`tmpfs` は 0.1 の減点で、`TemporaryFileSystem` は加点されない）。
+- **代案（採用せず）**: `ProtectHome=no` ＋ `TemporaryFileSystem=/home:mode=0755` ＋ `BindPaths`。信頼チェックは通るがスコアは **2.3** で、選定時の基準 2.2 を超える（`ProtectHome=no` は 0.2、`read-only`/`tmpfs` は 0.1 の減点で、`TemporaryFileSystem` は加点されない）。
 - 露出スコア（同一ユニットで home 関連の行だけ変更、`systemd-analyze security --offline`）: 旧 `tmpfs` 2.1 ／ **`read-only` 2.2（採用）** ／ 代案 2.3。
 - 副作用: root の本ユニットから他ユーザーの `/home/*` が **読める**（書けない）ようになる。実行できるのは固定の Tier-1 verb のみで、capability は上記の範囲に限られる。
 
@@ -363,8 +362,8 @@ group/other 書込可の `TemporaryFileSystem=` が `/home` 配下のスクリ�
 - [ ] **`sudo -u shugo` と `NoNewPrivileges=yes`**: wrapper が `sudo -u shugo` で git/compose を実行する場合、`NoNewPrivileges` 下では setuid/sudoers の昇格が効かず失敗する。
       wrapper の実装（`sudo`/`setpriv`/`su` のどれか）を確認し、必要なら `NoNewPrivileges` を外す（Tier 2）か wrapper を直接 uid 切替に変える。
 - [ ] 初回は `ref` 付きの無害な verb（例 `timer-start hardshell-watch.timer`）で通し、`output_tail` と監査ログで sandbox の影響が無いことを確認する。
-- [ ] `--verify --enable-queue --threshold 2.2` のレシートが全て pass（サンドボックス内の `sandbox_script_chain` と `sandbox_needed_paths` を含む。
-      露出スコアは現状 2.3 なので `systemd_analyze_security` は fail する。扱いは 7 節）。
+- [ ] `--verify --enable-queue` のレシートが全て pass（サンドボックス内の `sandbox_script_chain` と `sandbox_needed_paths` を含む。
+      露出スコアの閾値は 2.3、7 節）。
 
 **未検証事項（ホスト未適用）**: この環境では wrapper を実行できないため、sandbox が wrapper の実際の動作
 （git as shugo、docker.sock、`/etc/systemd/system` への書込など）を妨げないかは、有効化後の最初の実行で確認が必要。
