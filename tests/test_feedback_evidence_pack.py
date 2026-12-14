@@ -150,6 +150,62 @@ def test_empty_sources_are_unknown_not_zero() -> None:
     assert m["mttr_seconds"]["value"] == "unknown"
 
 
+def test_remediated_case_is_found_through_the_local_index() -> None:
+    # c1 was fixed, so the latest early-warning report no longer lists it.
+    index = ep.update_case_index({}, CASES)
+    pack = ep.build_pack(
+        month="2026-12",
+        now=NOW,
+        receipts=RECEIPTS,
+        scores=[score("2026-12-02", ["c1"])],
+        early_warning={**EARLY_WARNING, "cases": [CASES[1]]},
+        labels=None,
+        selfeval=None,
+        case_index=index,
+    )
+    assert pack["measures"]["mttr_seconds"] == {"value": 172800.0, "max": 172800.0, "sample": 1}
+    assert pack["measures"]["mttd_seconds"]["sample"] == 1
+
+
+def test_skipped_or_deferred_providers_are_not_reviews() -> None:
+    skipped = {
+        "case_id": "c3",
+        "ai_review": {
+            "status": "needs_review",
+            "jev": {"status": "deferred", "reason": "monthly_budget_exhausted"},
+            "llm": {"status": "skipped", "reason": "llm_unavailable"},
+        },
+    }
+    pack = ep.build_pack(
+        month="2026-12",
+        now=NOW,
+        receipts=None,
+        scores=[],
+        early_warning={**EARLY_WARNING, "cases": [skipped, CASES[1]]},
+        labels=None,
+        selfeval=None,
+    )
+    assert pack["measures"]["cost_per_case_usd"] == {
+        "value": "unknown",
+        "gap": "no_case_with_ai_review",
+    }
+
+
+def test_budget_counters_of_the_previous_utc_month_are_unknown() -> None:
+    # 2026-12-01 05:00 JST is still November in UTC, where the budget ledger counts.
+    early = {**EARLY_WARNING, "generated_at": "2026-11-30T20:00:00Z"}
+    pack = ep.build_pack(
+        month="2026-12",
+        now=NOW,
+        receipts=None,
+        scores=[],
+        early_warning=early,
+        labels=None,
+        selfeval=None,
+    )
+    assert pack["measures"]["cost_per_case_usd"]["gap"] == "budget_month_differs"
+
+
 def test_budget_of_another_month_is_unknown() -> None:
     pack = ep.build_pack(
         month="2026-11",
@@ -201,7 +257,11 @@ def test_main_writes_pack_and_canonical_bytes(tmp_path: Path, capsys) -> None:
     canon = tmp_path / "sign" / "pack.bytes"
     args = ["--month", "2026-12", "--receipts", str(receipts), "--early-warning", str(ew)]
     args += ["--out", str(out), "--canonical-out", str(canon)]
+    args += ["--case-index", str(tmp_path / "idx" / "case-index.json")]
     assert ep.main(args, now=NOW, stop_file=tmp_path / "STOP") == 0
+    index = json.loads((tmp_path / "idx" / "case-index.json").read_text())
+    assert set(index) == {"c1", "c2"}
+    assert (tmp_path / "idx" / "case-index.json").stat().st_mode & 0o777 == 0o600
     written = out / "evidence-pack-2026-12.json"
     pack = json.loads(written.read_text())
     assert written.stat().st_mode & 0o777 == 0o600
@@ -215,7 +275,9 @@ def test_main_stops_on_stop_switch(tmp_path: Path, capsys) -> None:
     stop.write_text("")
     out = tmp_path / "out"
     args = ["--month", "2026-12", "--out", str(out), "--early-warning", str(tmp_path / "x")]
+    args += ["--case-index", str(tmp_path / "idx.json")]
     assert ep.main(args, now=NOW, stop_file=stop) == 4
+    assert not (tmp_path / "idx.json").exists()
     assert not out.exists()
     assert "halted by stop switch" in capsys.readouterr().err
 
@@ -226,11 +288,13 @@ def test_default_stop_file_is_the_shared_one() -> None:
 
 @pytest.mark.parametrize("month", ["2027-01", "2026-1", "x"])
 def test_main_rejects_bad_or_future_month(tmp_path: Path, month: str) -> None:
-    assert ep.main(["--month", month], now=NOW, stop_file=tmp_path / "S") == 2
+    args = ["--month", month, "--case-index", str(tmp_path / "i.json")]
+    assert ep.main(args, now=NOW, stop_file=tmp_path / "S") == 2
 
 
 def test_main_refuses_production_output(tmp_path: Path) -> None:
     args = ["--out", "/var/lib/hardshell-shared", "--early-warning", str(tmp_path / "x")]
+    args += ["--case-index", str(tmp_path / "i.json")]
     assert ep.main(args, now=NOW, stop_file=tmp_path / "S") == 2
 
 

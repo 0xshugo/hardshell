@@ -183,13 +183,18 @@ The six measures (definitions follow the business roadmap §9):
 | `mttd_seconds` | case's first appearance in the score history − advisory publication, median and max over cases first seen in the month | rsi-score `cases.case_status`, early-warning `cases[].advisory_published_at` | `value` (median s), `max`, `sample` |
 | `mttr_seconds` | first appearance of the case → `verified_at` of a completed receipt for the same advisory and asset | score history, early-warning cases, receipts | as above |
 | `false_positive_rate` | labels `not_real` / (`real` + `not_real`); `real_unreachable` and `unknown` are left out of both (label method of 2026-12-14) | `--labels FILE`, JSONL of `{date, label}` | `value`, `not_real`, `labelled` |
-| `cost_per_case_usd` | AI spend reserved this month (all providers) / cases with a provider review | early-warning `ai_budget_usage[].monthly.nano_usd_reserved`, `cases[].ai_review` | `value`, `usd_reserved`, `cases` |
+| `cost_per_case_usd` | AI spend reserved this month (all providers) / cases a provider actually answered (a provider entry that is deferred, skipped or failed does not count). The budget ledger counts by UTC month, so the value is used only when the report's UTC and JST months are both the pack's month | early-warning `ai_budget_usage[].monthly.nano_usd_reserved`, `cases[].ai_review` | `value`, `usd_reserved`, `cases` |
 | `owner_burden_per_week` | owner manual steps + decision requests, per 7 recorded days; needs at least 7 days | selfeval `manual`, `asks` | `value`, `exceptions`, `days_recorded` |
 
 A measure without a source, or with nothing in the month, is `{"value": "unknown", "gap": <code>}`
 with a code from a fixed list (for example `no_receipt_source`, `no_advisory_publication_time`,
 `fewer_than_7_days_recorded`). It is never zero and never shown as good. `coverage` is the
 number and share of measures that are not unknown; it feeds `evidence_pack_coverage` (§6).
+
+A remediated case drops out of the next early-warning report, so the generator keeps a local
+case index (`--case-index`, default `~/feedback/case-index.json`, 0600): case id → advisory id,
+asset id and publication time, merged on every run. It is only used to join receipts and the
+score history to their cases; it is never part of a pack.
 
 What the pack never holds: case, asset, advisory or image identifiers, host names, digests, or
 any text. Identifiers are used on the host only to join sources; the pack is rebuilt by

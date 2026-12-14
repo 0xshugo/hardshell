@@ -248,7 +248,10 @@ def cost_per_case(early_warning: dict | None, period: Period) -> dict[str, Any]:
         generated = files.parse_time(early_warning["generated_at"])
     except (KeyError, ValueError):
         return unknown("no_budget_source")
-    if files.jst_date(generated)[:7] != period.month:
+    # The budget ledger keeps monthly counters by UTC month (analysis/budget.py). They are
+    # used only when that UTC month is also the pack's JST month at generation time, so the
+    # first nine hours of a JST month (still the previous UTC month) report unknown.
+    if files.jst_date(generated)[:7] != period.month or generated.strftime("%Y-%m") != period.month:
         return unknown("budget_month_differs")
     nano = 0
     for usage in early_warning["ai_budget_usage"]:
@@ -263,10 +266,25 @@ def cost_per_case(early_warning: dict | None, period: Period) -> dict[str, Any]:
     return {"value": round(usd / judged, 6), "usd_reserved": round(usd, 6), "cases": judged}
 
 
+NOT_REVIEWED = frozenset({"deferred", "skipped", "failed", "unavailable", "error"})
+
+
 def _judged(case: Any) -> bool:
-    """A case that an AI provider actually reviewed (deferred cases have no provider entry)."""
+    """A case that an AI provider actually answered.
+
+    Deferred cases have no provider entry; a provider entry that is itself deferred, skipped
+    or failed (budget exhausted, provider unavailable) is not a review either.
+    """
     review = case.get("ai_review") if isinstance(case, dict) else None
-    return isinstance(review, dict) and any(isinstance(review.get(p), dict) for p in r.AI_PROVIDERS)
+    if not isinstance(review, dict):
+        return False
+    for provider in r.AI_PROVIDERS:
+        answer = review.get(provider)
+        if not isinstance(answer, dict) or answer.get("status") in NOT_REVIEWED:
+            continue
+        if "choice" in answer or "steps" in answer or "usage" in answer:
+            return True
+    return False
 
 
 def owner_burden(selfeval: list[Any] | None, period: Period) -> dict[str, Any]:
@@ -293,6 +311,23 @@ def owner_burden(selfeval: list[Any] | None, period: Period) -> dict[str, Any]:
 # --- pack --------------------------------------------------------------------------------------
 
 
+CASE_INDEX_KEYS = ("advisory_id", "asset_id", "advisory_published_at")
+
+
+def update_case_index(index: dict[str, Any] | None, cases: list[Any]) -> dict[str, Any]:
+    """Local ``case_id -> {advisory_id, asset_id, advisory_published_at}`` map, kept across runs.
+
+    A remediated case drops out of the next early-warning report, so the join between a
+    receipt and the case's first appearance needs the case as it was. The index stays on the
+    host (0600 next to the packs) and is never part of a pack.
+    """
+    out = {k: v for k, v in (index or {}).items() if isinstance(k, str) and isinstance(v, dict)}
+    for case in cases:
+        if isinstance(case, dict) and isinstance(case.get("case_id"), str):
+            out[case["case_id"]] = {k: case.get(k) for k in CASE_INDEX_KEYS if k in case}
+    return out
+
+
 def build_pack(
     *,
     month: str,
@@ -302,10 +337,12 @@ def build_pack(
     early_warning: dict | None,
     labels: list[Any] | None,
     selfeval: list[Any] | None,
+    case_index: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     period = Period.of(month, now)
     first = case_first_seen(scores)
-    cases = (early_warning or {}).get("cases") or []
+    index = update_case_index(case_index, (early_warning or {}).get("cases") or [])
+    cases = [{"case_id": case_id, **fields} for case_id, fields in index.items()]
     measures = {
         "verified_defense_outcomes": verified_outcomes(receipts, period),
         "mttd_seconds": mttd(cases, first, period),
@@ -396,6 +433,12 @@ def main(
     parser.add_argument("--selfeval", type=Path)
     parser.add_argument("--out", type=Path, help="write DIR/evidence-pack-YYYY-MM.json")
     parser.add_argument("--canonical-out", type=Path, help="write the bytes to sign")
+    parser.add_argument(
+        "--case-index",
+        type=Path,
+        default=files.DEFAULT_HOME / "case-index.json",
+        help="local case map kept across runs (never exported)",
+    )
     args = parser.parse_args(argv)
     now = (now or datetime.now(UTC)).astimezone(UTC).replace(microsecond=0)
     month = args.month or files.jst_date(now)[:7]
@@ -408,15 +451,22 @@ def main(
         return 4
     try:
         outs = [files.check_out_path(p) for p in (args.out, args.canonical_out) if p]
+        index_path = files.check_out_path(args.case_index)
+        early_warning = _optional_json(args.early_warning)
+        index = update_case_index(
+            _optional_json(index_path), (early_warning or {}).get("cases") or []
+        )
         pack = build_pack(
             month=month,
             now=now,
             receipts=load_receipts(args.receipts),
             scores=load_scores(args.scores),
-            early_warning=_optional_json(args.early_warning),
+            early_warning=early_warning,
             labels=_optional_jsonl(args.labels),
             selfeval=_optional_jsonl(args.selfeval),
+            case_index=index,
         )
+        files.write_atomic(index_path, json.dumps(index, sort_keys=True) + "\n")
     except r.RedactionError as exc:
         print(f"evidence-pack: pack failed redaction, nothing written: {exc}", file=sys.stderr)
         return 3
