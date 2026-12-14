@@ -34,6 +34,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A local user can no longer stall `runtime-eol` or hide a Node.js from it** (2026-12-15): the
+  scanner read every file named `node` to its end, so one huge sparse executable could keep the
+  scan from finishing, and it silently dropped all but the first 200 paths. Reads are now limited
+  per binary (512 MiB) and in total (600 s), a file swapped for a FIFO, device or symlink is
+  refused, and up to 1000 binaries are taken one per file owner in turn. Anything left out is in
+  `scanner_evidence.runtime-eol` (`not_fully_read`, `dropped_binaries`, `incomplete_roots`) and
+  marks the scanner `failed` (report `partial`, `HardshellScannerFailed`). Unlike before, the
+  findings from the binaries that were read stay in that report, also when a root's walk times out.
 - **`install-hardshell-opsd.sh --verify` accepts the live unit's exposure score** (2026-12-14):
   the default `--threshold` is now 2.3 (was 2.0). The live unit scores 2.3 because
   `IPAddressAllow` stays limited to `127.0.0.1` (owner decision).

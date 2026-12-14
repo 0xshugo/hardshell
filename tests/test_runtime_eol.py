@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import time
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
+import typer
 
+from hardshell.cli import _run_scan
 from hardshell.config import ScanConfig
 from hardshell.scanners import SCANNER_CLASSES
 from hardshell.scanners import runtime_eol as rt
+from hardshell.scanners.base import ScanIncompleteError
 from hardshell.scanners.runtime_eol import (
     ReleaseData,
     RuntimeEolScanner,
@@ -239,8 +244,6 @@ def test_binary_evidence_wins_over_stale_headers(tmp_path: Path) -> None:
 def test_find_reports_roots_whose_walk_timed_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import subprocess
-
     def slow(cmd, **kwargs):
         raise subprocess.TimeoutExpired(cmd, 1, output=str(tmp_path / "a" / "node").encode())
 
@@ -253,7 +256,7 @@ def test_find_reports_roots_whose_walk_timed_out(
 async def test_scan_fails_when_the_inventory_is_incomplete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def partial(roots, timeout, timed_out=None):
+    def partial(roots, timeout, timed_out=None, dropped=None):
         if timed_out is not None:
             timed_out.extend(roots)
         return []
@@ -268,3 +271,215 @@ async def test_scan_fails_when_the_inventory_is_incomplete(
     with pytest.raises(RuntimeError, match="inventory_incomplete"):
         await scanner.scan(cfg, today=TODAY)
     assert scanner.evidence["incomplete_roots"] == [str(tmp_path)]
+
+
+URL = b"nodejs.org/download/release/v%s/"
+
+
+def _config(tmp_path: Path) -> ScanConfig:
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "node-index.json").write_text(json.dumps(INDEX))
+    (cache / "node-eol.json").write_text(json.dumps(EOL))
+    return ScanConfig(runtime_eol_roots=[str(tmp_path / "root")], runtime_eol_cache_dir=str(cache))
+
+
+async def _incomplete(cfg: ScanConfig) -> tuple[list, dict]:
+    scanner = RuntimeEolScanner()
+    with pytest.raises(ScanIncompleteError, match="inventory_incomplete") as exc:
+        await scanner.scan(cfg, today=TODAY)
+    assert scanner.evidence["failure"] == "inventory_incomplete"
+    return exc.value.findings, scanner.evidence
+
+
+async def test_a_huge_sparse_file_is_cut_off_and_the_rest_is_judged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rt, "MAX_BINARY_BYTES", 3 * rt._CHUNK)
+    cfg = _config(tmp_path)
+    huge = _node(tmp_path / "root" / "a")
+    os.truncate(huge, 1 << 40)  # 1 TiB of holes
+    _node(tmp_path / "root" / "b", URL % b"20.1.0")
+    findings, evidence = await _incomplete(cfg)
+    assert [f.current_version for f in findings] == ["20.1.0"]
+    assert evidence["not_fully_read"] == {"truncated": [str(huge)]}
+    assert evidence["unknown_version"] == []
+
+
+def test_the_per_binary_limit_covers_real_binaries_and_is_exact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert rt.MAX_BINARY_BYTES >= 3 * 130 * 1000 * 1000
+    url = URL % b"22.22.2"
+    body = b"\0" * (2 * rt._CHUNK) + url
+    monkeypatch.setattr(rt, "MAX_BINARY_BYTES", len(body))
+    issues: list[str] = []
+    assert read_node_version(_node(tmp_path / "fits", body), issues) == (22, 22, 2)
+    assert read_node_version(_node(tmp_path / "exact", b"x" * len(body)), issues) is None
+    assert issues == []
+    assert read_node_version(_node(tmp_path / "over", b"x" * len(url) + body), issues) is None
+    assert issues == ["truncated"]
+
+
+def test_a_truncated_binary_still_uses_its_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rt, "MAX_BINARY_BYTES", 8)
+    header = "".join(
+        f"#define NODE_{part}_VERSION {n}\n"
+        for part, n in (("MAJOR", 20), ("MINOR", 1), ("PATCH", 0))
+    )
+    issues: list[str] = []
+    assert read_node_version(_node(tmp_path / "a", b"x" * 9, header), issues) == (20, 1, 0)
+    assert issues == ["truncated"]
+
+
+async def test_the_total_read_time_is_limited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _config(tmp_path)
+    paths = [_node(tmp_path / "root" / n, URL % b"20.1.0") for n in "ab"]
+    now = [0.0]
+    real_read = os.read
+
+    def slow_read(fd: int, n: int) -> bytes:
+        now[0] += rt.READ_BUDGET_SECONDS  # the first read uses up the whole budget
+        return real_read(fd, n)
+
+    clock = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
+    monkeypatch.setattr(rt, "time", clock)  # this module's clock only, not the event loop's
+    monkeypatch.setattr(rt.os, "read", slow_read)
+    findings, evidence = await _incomplete(cfg)
+    assert [f.location for f in findings] == [str(paths[0]).lstrip("/")]
+    assert evidence["not_fully_read"] == {"time_budget": [str(paths[1])]}
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "device_symlink", "directory"])
+def test_a_file_swapped_after_find_does_not_block(tmp_path: Path, kind: str) -> None:
+    binary = tmp_path / "bin" / "node"
+    binary.parent.mkdir()
+    if kind == "fifo":
+        os.mkfifo(binary)  # a plain open() would wait for a writer forever
+    elif kind == "symlink":
+        binary.symlink_to(_node(tmp_path / "real", URL % b"20.1.0"))
+    elif kind == "device_symlink":
+        binary.symlink_to("/dev/zero")
+    else:
+        binary.mkdir()
+    issues: list[str] = []
+    assert read_node_version(binary, issues) is None
+    assert issues == ["not_regular"]
+
+
+def test_a_device_reached_through_a_swapped_directory_is_not_read(tmp_path: Path) -> None:
+    # O_NOFOLLOW only guards the last component; the file type check has to catch this.
+    (tmp_path / "bin").symlink_to("/dev")
+    issues: list[str] = []
+    assert read_node_version(tmp_path / "bin" / "zero", issues) is None
+    assert issues == ["not_regular"]
+
+
+def test_a_fifo_or_endless_header_does_not_block(tmp_path: Path) -> None:
+    for name, make in (("fifo", os.mkfifo), ("zero", lambda p: p.symlink_to("/dev/zero"))):
+        binary = _node(tmp_path / name)
+        header = tmp_path / name / "include" / "node" / "node_version.h"
+        header.parent.mkdir(parents=True)
+        make(header)
+        assert read_node_version(binary) is None
+
+
+def test_a_file_gone_since_find_is_only_unknown(tmp_path: Path) -> None:
+    issues: list[str] = []
+    assert read_node_version(tmp_path / "bin" / "node", issues) is None
+    assert issues == []
+
+
+def test_absurd_version_numbers_do_not_crash_the_scan(tmp_path: Path) -> None:
+    digits = "9" * 5000  # int() raises ValueError past 4300 digits
+    header = "".join(
+        f"#define NODE_{part}_VERSION {digits}\n" for part in ("MAJOR", "MINOR", "PATCH")
+    )
+    url = URL % f"{digits}.0.0".encode()
+    assert read_node_version(_node(tmp_path / "a", url, header)) is None
+
+
+def _owners(monkeypatch: pytest.MonkeyPatch, uid_of) -> None:
+    """Pretend the files under tmp_path belong to several users."""
+    real = Path.lstat
+
+    def lstat(self: Path) -> os.stat_result:
+        fields = list(real(self))
+        fields[4] = uid_of(self)
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+
+
+async def test_one_users_early_paths_cannot_hide_anothers_node(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rt, "MAX_BINARIES", 4)
+    cfg = _config(tmp_path)
+    fakes = [_node(tmp_path / "root" / f"0fake{i}", URL % b"26.15.0") for i in range(8)]
+    victim = _node(tmp_path / "root" / "zz-victim", URL % b"20.1.0")
+    system = _node(tmp_path / "root" / "zz-system", URL % b"22.22.2")
+    uids = {victim: 1001, system: 0}
+    _owners(monkeypatch, lambda p: uids.get(p, 1000))
+    findings, evidence = await _incomplete(cfg)
+    assert sorted(f.current_version for f in findings) == ["20.1.0", "22.22.2"]
+    assert evidence["binaries"] == 4
+    assert evidence["dropped_binaries"] == 6
+    assert evidence["dropped_sample"] == [str(p) for p in fakes[2:]]
+
+
+def test_subordinate_uids_share_one_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rt, "MAX_BINARIES", 3)
+    fakes = [_node(tmp_path / f"0fake{i}") for i in range(4)]
+    mine = [_node(tmp_path / f"zz-mine{i}") for i in range(2)]
+    _owners(monkeypatch, lambda p: 1000 if p in mine else 100_000 + fakes.index(p))
+    assert find_node_binaries([str(tmp_path)], 30) == [mine[0], fakes[0], mine[1]]
+
+
+def test_nothing_is_dropped_at_the_old_limit(tmp_path: Path) -> None:
+    for i in range(201):
+        _node(tmp_path / f"{i:03}")
+    dropped: list[str] = []
+    assert len(find_node_binaries([str(tmp_path)], 30, dropped=dropped)) == 201
+    assert dropped == []
+
+
+async def test_a_timed_out_root_keeps_the_findings_that_were_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _config(tmp_path)
+    binary = _node(tmp_path / "root" / "a", URL % b"20.1.0")
+
+    def slow(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, 1, output=str(binary).encode() + b"\0")
+
+    monkeypatch.setattr(rt.subprocess, "run", slow)
+    findings, evidence = await _incomplete(cfg)
+    assert [f.current_version for f in findings] == ["20.1.0"]
+    assert evidence["incomplete_roots"] == cfg.runtime_eol_roots
+
+
+async def test_an_incomplete_scan_is_partial_and_keeps_its_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _config(tmp_path)
+    monkeypatch.setattr(rt, "MAX_BINARY_BYTES", 64)
+    _node(tmp_path / "root" / "a", b"x" * 65)
+    _node(tmp_path / "root" / "b", URL % b"16.0.0")
+    output = tmp_path / "scan.json"
+    cfg = cfg.model_copy(
+        update={"scanners": ["runtime-eol"], "format": "json", "output": str(output)}
+    )
+    with pytest.raises(typer.Exit) as exc:
+        await _run_scan(cfg)
+    assert exc.value.exit_code == 2
+    report = json.loads(output.read_text())
+    assert report["status"] == "partial"
+    assert report["scanner_status"] == {"runtime-eol": "failed"}
+    assert [f["id"] for f in report["findings"]] == ["RUNTIME-NODE-EOL"]
+    assert report["summary"]["total"] == 1
+    assert list(report["scanner_evidence"]["runtime-eol"]["not_fully_read"]) == ["truncated"]

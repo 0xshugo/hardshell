@@ -5,7 +5,8 @@ No other scanner covers the ``node`` binary itself (SOC report ``soc-autoremedia
 against Ubuntu advisories, and runner / nvm / brew / IDE copies are plain files.
 
 - **Inventory**: ``find <roots> -xdev -type f -name node -perm -u+x``, pruning container
-  storage (image layers are trivy-image's job) and pseudo filesystems.
+  storage (image layers are trivy-image's job) and pseudo filesystems. Any local user can
+  create such files, so binaries are taken one per file owner in turn (root first).
 - **Version**: read, never executed (the scan runs as root and these binaries may be writable
   by their users): ``<prefix>/include/node/node_version.h`` when present, else the release URL
   that every release build embeds (``nodejs.org/download/release/vX.Y.Z``).
@@ -13,6 +14,10 @@ against Ubuntu advisories, and runner / nvm / brew / IDE copies are plain files.
   ``endoflife.date/api/nodejs.json`` (EOL date per major), cached for a day. Offline, a stale
   cache is used; with no data at all the scanner fails open: no findings, and the reason is
   recorded in ``scanner_evidence["runtime-eol"]``.
+- **Limits**: at most ``MAX_BINARIES`` binaries, ``MAX_BINARY_BYTES`` of each and
+  ``READ_BUDGET_SECONDS`` for all reads. Whatever a limit (or a timed-out walk) leaves out is
+  listed in the evidence and raises ``ScanIncompleteError``: the findings stay in the report and the
+  scanner is recorded as failed.
 - **Findings**: ``RUNTIME-NODE-EOL`` (critical) when the major line is past its EOL date,
   otherwise ``RUNTIME-NODE-OUTDATED`` (high) when the binary is older than the newest security
   release of its major line. ``location`` is the binary path, ``metadata.owner`` says who
@@ -22,8 +27,11 @@ against Ubuntu advisories, and runner / nvm / brew / IDE copies are plain files.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import os
 import re
+import stat
 import subprocess
 import time
 from dataclasses import dataclass
@@ -34,12 +42,19 @@ import httpx
 
 from hardshell.config import ScanConfig
 from hardshell.models import Finding, Severity
+from hardshell.scanners.base import ScanIncompleteError
 
 INDEX_URL = "https://nodejs.org/dist/index.json"
 EOL_URL = "https://endoflife.date/api/nodejs.json"
 CACHE_TTL_SECONDS = 24 * 3600
 FETCH_TIMEOUT_SECONDS = 20.0
-MAX_BINARIES = 200
+MAX_BINARIES = 1000
+# Release binaries are 100-130 MB; a larger file is searched up to here and reported as truncated.
+MAX_BINARY_BYTES = 512 * 1024 * 1024
+READ_BUDGET_SECONDS = 600.0  # all binaries together
+MAX_HEADER_BYTES = 64 * 1024
+SUBUID_MIN = 100_000  # subordinate uids share one turn: one user can own files as many of them
+EVIDENCE_SAMPLE = 20
 # Container storage holds image layers (trivy-image covers images); the rest are not files.
 PRUNE = (
     "/proc",
@@ -51,8 +66,9 @@ PRUNE = (
     "/snap",
 )
 _VERSION = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
-_RELEASE_URL = re.compile(rb"nodejs\.org/download/release/v(\d+\.\d+\.\d+)")
-_HEADER_DEFINE = re.compile(r"#define\s+NODE_(MAJOR|MINOR|PATCH)_VERSION\s+(\d+)")
+# Bounded digit runs: int() raises on thousands of digits, and the files are untrusted.
+_RELEASE_URL = re.compile(rb"nodejs\.org/download/release/v(\d{1,4}\.\d{1,4}\.\d{1,4})")
+_HEADER_DEFINE = re.compile(r"#define\s+NODE_(MAJOR|MINOR|PATCH)_VERSION\s+(\d{1,4})\b")
 _CHUNK = 4 * 1024 * 1024
 
 
@@ -179,13 +195,34 @@ async def load_release_data(
 # --- inventory -----------------------------------------------------------------------------
 
 
+def _by_owner(paths: set[Path]) -> list[Path]:
+    """Read order: one binary per file owner in turn, root first.
+
+    Whatever a limit cuts off then comes from the owner with the most files, so one user's
+    files cannot push another's out.
+    """
+    groups: dict[int, list[Path]] = {}
+    for path in sorted(paths):
+        try:
+            uid = min(path.lstat().st_uid, SUBUID_MIN)
+        except OSError:
+            uid = SUBUID_MIN
+        groups.setdefault(uid, []).append(path)
+    turns = [(turn, uid, path) for uid, group in groups.items() for turn, path in enumerate(group)]
+    return [path for _, _, path in sorted(turns)]
+
+
 def find_node_binaries(
-    roots: list[str], timeout: int, timed_out: list[str] | None = None
+    roots: list[str],
+    timeout: int,
+    timed_out: list[str] | None = None,
+    dropped: list[str] | None = None,
 ) -> list[Path]:
     """Regular executable files named ``node`` (symlinks are skipped: their target is found).
 
     A root whose walk hits ``timeout`` is appended to ``timed_out``: what it returned is only
-    part of that root, and the caller must not report the inventory as complete.
+    part of that root, and the caller must not report the inventory as complete. The same
+    holds for the paths over ``MAX_BINARIES``, which are appended to ``dropped``.
     """
     prune: list[str] = []
     for p in PRUNE:
@@ -220,36 +257,90 @@ def find_node_binaries(
         for raw in out.split(b"\0"):
             if raw:
                 found.append(Path(raw.decode(errors="replace")))
-    unique = sorted(set(found))
-    return unique[:MAX_BINARIES]
+    ordered = _by_owner(set(found))
+    if dropped is not None:
+        dropped.extend(str(p) for p in ordered[MAX_BINARIES:])
+    return ordered[:MAX_BINARIES]
 
 
-def read_node_version(binary: Path) -> tuple[int, int, int] | None:
+def _open_regular(path: Path, *, follow: bool = False) -> int:
+    """A read-only descriptor of a regular file, never blocking.
+
+    The path may have been swapped since it was listed: O_NONBLOCK keeps a FIFO or device from
+    blocking the open, O_NOFOLLOW refuses a symlink, and nothing but a regular file is read.
+    """
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | (0 if follow else os.O_NOFOLLOW)
+    fd = os.open(path, flags)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(errno.ELOOP, "not a regular file", str(path))
+    return fd
+
+
+def _search_binary(
+    binary: Path, deadline: float | None
+) -> tuple[tuple[int, int, int] | None, str | None]:
+    """The version in the binary's release URL, or why the file was not read to the end."""
+    fd = _open_regular(binary)
+    try:
+        tail = b""
+        left = MAX_BINARY_BYTES
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                return None, "time_budget"
+            chunk = os.read(fd, min(_CHUNK, left))
+            if not chunk:
+                truncated = left == 0 and os.fstat(fd).st_size > MAX_BINARY_BYTES
+                return None, "truncated" if truncated else None
+            left -= len(chunk)
+            if m := _RELEASE_URL.search(tail + chunk):
+                if version := parse_version(m.group(1).decode()):
+                    return version, None
+            tail = chunk[-64:]
+    finally:
+        os.close(fd)
+
+
+def _header_version(header: Path) -> tuple[int, int, int] | None:
+    try:
+        fd = _open_regular(header, follow=True)
+        try:
+            text = os.read(fd, MAX_HEADER_BYTES).decode(errors="replace")
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+    parts = dict(_HEADER_DEFINE.findall(text))
+    if {"MAJOR", "MINOR", "PATCH"} <= parts.keys():
+        return (int(parts["MAJOR"]), int(parts["MINOR"]), int(parts["PATCH"]))
+    return None
+
+
+def read_node_version(
+    binary: Path, issues: list[str] | None = None, deadline: float | None = None
+) -> tuple[int, int, int] | None:
     """The version of a node binary without running it.
 
     The release URL compiled into the binary is the evidence. The adjacent
     ``include/node/node_version.h`` is only a fallback for builds without that URL: headers
     can be installed separately or outlive a replaced binary, and trusting them first could
     report a newer version than the one that runs (hiding an EOL finding).
+
+    When the file was not fully searched, the reason (``truncated``, ``time_budget``,
+    ``not_regular`` or ``unreadable``) is appended to ``issues``. A file gone since it was
+    listed is just unknown.
     """
     try:
-        with binary.open("rb") as fh:
-            tail = b""
-            while chunk := fh.read(_CHUNK):
-                if m := _RELEASE_URL.search(tail + chunk):
-                    if version := parse_version(m.group(1).decode()):
-                        return version
-                tail = chunk[-64:]
-    except OSError:
+        version, issue = _search_binary(binary, deadline)
+    except FileNotFoundError:
         return None
-    header = binary.parent.parent / "include" / "node" / "node_version.h"
-    try:
-        parts = dict(_HEADER_DEFINE.findall(header.read_text(encoding="utf-8", errors="replace")))
-        if {"MAJOR", "MINOR", "PATCH"} <= parts.keys():
-            return (int(parts["MAJOR"]), int(parts["MINOR"]), int(parts["PATCH"]))
-    except OSError:
-        pass
-    return None
+    except OSError as exc:
+        version, issue = None, "not_regular" if exc.errno == errno.ELOOP else "unreadable"
+    if issue and issues is not None:
+        issues.append(issue)
+    if version or issue not in (None, "truncated"):
+        return version
+    return _header_version(binary.parent.parent / "include" / "node" / "node_version.h")
 
 
 def owner_of(path: Path) -> str:
@@ -350,35 +441,51 @@ class RuntimeEolScanner:
         )
         data, sources = await load_release_data(cache_dir)
         timed_out: list[str] = []
+        dropped: list[str] = []
         binaries = await asyncio.to_thread(
             find_node_binaries,
             config.runtime_eol_roots,
             config.runtime_eol_timeout_seconds,
             timed_out,
+            dropped,
         )
+        unknown: list[str] = []
         evidence: dict[str, object] = {
             "release_data": sources,
             "binaries": len(binaries),
-            "unknown_version": [],
+            "unknown_version": unknown,
         }
         self.evidence = evidence
         if timed_out:
-            # A partial walk is not coverage: fail the scanner (HardshellScannerFailed) instead
-            # of reporting the binaries found so far as the whole inventory.
             evidence["incomplete_roots"] = timed_out
             evidence["timeout_seconds"] = config.runtime_eol_timeout_seconds
-            raise RuntimeError("inventory_incomplete")
+        if dropped:
+            evidence["dropped_binaries"] = len(dropped)
+            evidence["dropped_sample"] = dropped[:EVIDENCE_SAMPLE]
+        findings: list[Finding] = []
+        not_read: dict[str, list[str]] = {}
         if not data.has_index and not data.has_eol:
             # Fail open: without release data nothing can be judged, and the scan goes on.
             evidence["skipped"] = "release_data_unavailable"
-            return []
-        findings: list[Finding] = []
-        for path in binaries:
-            version = await asyncio.to_thread(read_node_version, path)
-            if version is None:
-                evidence["unknown_version"].append(str(path))  # type: ignore[union-attr]
-                continue
-            if finding := judge(path, version, data, today):
-                findings.append(finding)
-        evidence["findings"] = len(findings)
+        else:
+            deadline = time.monotonic() + READ_BUDGET_SECONDS
+            for path in binaries:
+                issues: list[str] = []
+                version = await asyncio.to_thread(read_node_version, path, issues, deadline)
+                for issue in issues:
+                    not_read.setdefault(issue, []).append(str(path))
+                if version is None:
+                    if not issues:
+                        unknown.append(str(path))
+                    continue
+                if finding := judge(path, version, data, today):
+                    findings.append(finding)
+            evidence["findings"] = len(findings)
+        if not_read:
+            evidence["not_fully_read"] = not_read
+        if timed_out or dropped or not_read:
+            # Partial coverage is not coverage: the scanner is recorded as failed. The findings
+            # stay, so that one planted file cannot hide every other binary's.
+            evidence["failure"] = "inventory_incomplete"
+            raise ScanIncompleteError("inventory_incomplete", findings)
         return findings
