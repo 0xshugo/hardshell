@@ -9,6 +9,8 @@ title and summary are sent, after one more redaction check. The filer:
 - is a dry run unless --apply is given;
 - creates at most --max new issues per run (default 5);
 - skips a row whose dedupe marker is already in an open issue (marks it ``duplicate``);
+- sends only a row's title and summary, and only if they are exactly the template rendering
+  of the row's validated evidence;
 - never creates labels, releases or anything other than issues.
 """
 
@@ -178,10 +180,18 @@ def file_rows(
         which = DESTINATION_REPO[row["proposed_destination"]]
         repo = REPOS[which]
         try:
+            # Only the rendering of the row's validated evidence may be sent: a row whose
+            # stored text differs (an edited queue) is skipped, never filed.
+            fq.check_row(row)
             title = r.check_text(row["title"])
             body = issue_body(row)
-        except r.RedactionError:
-            report.skip("redaction_failed")
+        except r.RedactionError as exc:
+            why = (
+                "text_not_from_template"
+                if "text_not_from_template" in str(exc)
+                else "redaction_failed"
+            )
+            report.skip(why)
             continue
         labels = [label for label in row["labels"] if label in REPO_LABELS[which]]
         try:

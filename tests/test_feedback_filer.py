@@ -216,6 +216,16 @@ def test_first_create_failure_stops_the_run() -> None:
     assert all(row["status"] == "proposed" for row in rows)
 
 
+def test_edited_text_is_never_filed() -> None:
+    row = chronic("HardshellAIUnavailable")
+    row["redacted_summary"] = "Customer Acme has an unpaid balance of 50000 dollars."
+    gh = FakeGh()
+    report = run_file([row], gh, apply=True)
+    assert gh.calls == []
+    assert report.skipped == {"text_not_from_template": 1}
+    assert row["status"] == "proposed"
+
+
 def test_only_proposed_filable_rows_are_considered() -> None:
     held = make_row(
         "unreleased_fix", {"pr": 5, "merged": "2026-12-01"}, "release-notes", (), "2026-12-01"
