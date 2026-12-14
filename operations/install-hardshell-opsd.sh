@@ -107,7 +107,8 @@ OPSD_LOG=/var/log/hardshell-opsd/opsd.jsonl
 REQUESTER_USER=orca-control
 REQUESTER_GROUP=hardshell-ops-req
 RECEIPT=/var/lib/hardshell-opsd/hardening-receipt.json
-THRESHOLD=2.0
+# 2.3: the live unit scores 2.3 because IPAddressAllow is limited to 127.0.0.1 (owner decision 2026-12-14).
+THRESHOLD=2.3
 
 DRY_RUN=0
 VERIFY=0
