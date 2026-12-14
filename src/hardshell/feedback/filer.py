@@ -1,16 +1,22 @@
 """Issue filer: turns redacted feedback-queue rows into GitHub issues (stdlib only).
 
-Community rows go to 0xshugo/hardshell with their labels; business rows go to the private
-0xshugo/hardshell-business (checked to be private before each run). Only the row's redacted
-title and summary are sent, after one more redaction check. The filer:
+The target repository and labels come from the signal's fixed route in code
+(``feedback_queue.ROUTES``), never from the row: a row whose destination, labels, status
+or text differ from what its signal and evidence give is refused. Community rows go to the
+public repository with their labels, and only when the text names nothing of the
+operator's stack and the public delay has passed (7 days after first_seen, or at once for
+merged fixes). Business rows go to the private business repository (checked to be private
+before each run). The filer:
 
-- does nothing while the stop switch /etc/aoifuture/hardshell-ops.STOP exists (checked at
-  start and before every issue), and logs that it was halted;
+- does nothing while the shared ops stop file exists (``--stop-file``, default
+  ``STOP_FILE``; checked at start and before every issue), and logs that it was halted;
 - is a dry run unless --apply is given;
-- creates at most --max new issues per run (default 5);
-- skips a row whose dedupe marker is already in an open issue (marks it ``duplicate``);
-- sends only a row's title and summary, and only if they are exactly the template rendering
-  of the row's validated evidence;
+- creates at most --max new issues per run and --daily-max per JST day (both default 5);
+- marks a row ``filing`` and saves the queue before it creates the issue, so a run that
+  dies before saving ``filed`` never creates it twice; the next run looks for the issue
+  and marks the row ``filed``;
+- skips a row whose dedupe marker is already in an issue it opened (any state), and marks
+  it ``duplicate``; a marker in someone else's issue does not count;
 - never creates labels, releases or anything other than issues.
 """
 
@@ -32,9 +38,10 @@ from hardshell.feedback import feedback_queue as fq
 from hardshell.feedback import files
 from hardshell.feedback import redact as r
 
-# Recorded in the delegation policy (owner decision 2026-12-15): keep these defaults.
-STOP_FILE = Path("/etc/aoifuture/hardshell-ops.STOP")
+# Defaults shared with the other ops tools and the delegation policy; keep them as they are.
+STOP_FILE = Path(os.environ.get("HARDSHELL_OPS_STOP_FILE") or "/etc/aoifuture/hardshell-ops.STOP")
 DEFAULT_MAX = 5
+DEFAULT_DAILY_MAX = 5
 HARD_MAX = 20
 REPOS = {"community": fq.COMMUNITY_REPO, "business": fq.BUSINESS_REPO}
 DESTINATION_REPO = {"community-issue": "community", "business-issue": "business"}
@@ -64,7 +71,8 @@ def issue_body(row: dict[str, Any]) -> str:
         f"Signal: {row['signal']}. First seen: {row['first_seen']}. "
         f"Last seen: {row['last_seen']}.\n\n"
         "Filed automatically from HardShell operations feedback. The text is built from "
-        "redacted counts and HardShell's own names only (docs/feedback-loop.md).\n\n"
+        "redacted counts and HardShell's own names only (see the feedback loop document "
+        "under docs).\n\n"
         f"<!-- {MARKER.format(key=row['dedupe_key'])} -->\n"
     )
     return r.check_text(body)
@@ -75,6 +83,7 @@ class Report:
     dry_run: bool
     planned: list[dict[str, Any]] = field(default_factory=list)
     filed: list[dict[str, Any]] = field(default_factory=list)
+    reconciled: list[dict[str, Any]] = field(default_factory=list)
     duplicates: list[dict[str, Any]] = field(default_factory=list)
     skipped: dict[str, int] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
@@ -89,6 +98,7 @@ class Report:
             "halted": self.halted,
             "planned": self.planned,
             "filed": self.filed,
+            "reconciled": self.reconciled,
             "duplicates": self.duplicates,
             "skipped": self.skipped,
             "errors": self.errors,
@@ -116,7 +126,12 @@ class GitHub:
         out = self._gh("repo", "view", repo, "--json", "visibility")
         return json.loads(out).get("visibility") == "PRIVATE"
 
-    def open_issue_with_marker(self, repo: str, key: str) -> int | None:
+    def own_issue_with_marker(self, repo: str, key: str) -> int | None:
+        """An issue this account opened (open or closed) whose body holds the marker.
+
+        Someone else's issue with the same marker does not count: anyone can paste a marker,
+        and that must not stop a row from being filed.
+        """
         marker = MARKER.format(key=key)
         out = self._gh(
             "issue",
@@ -124,7 +139,9 @@ class GitHub:
             "--repo",
             repo,
             "--state",
-            "open",
+            "all",
+            "--author",
+            "@me",
             "--search",
             f'"{marker}" in:body',
             "--limit",
@@ -148,6 +165,14 @@ class GitHub:
         return int(match.group(1))
 
 
+def _refused(exc: r.RedactionError) -> str:
+    text = str(exc)
+    for why in ("text_not_from_template", "route_not_from_signal", "status_not_for_destination"):
+        if why in text:
+            return why
+    return "redaction_failed"
+
+
 def file_rows(
     rows: list[dict[str, Any]],
     *,
@@ -157,42 +182,83 @@ def file_rows(
     today: str,
     stop_file: Path = STOP_FILE,
     save: Callable[[list[dict[str, Any]]], None] = lambda rows: None,
+    daily_max: int = DEFAULT_DAILY_MAX,
 ) -> Report:
     report = Report(dry_run=not apply)
     halted = stop_engaged(stop_file)
     if halted:
         report.halted = halted
         return report
+    private: dict[str, bool] = {}
+
+    def target(row: dict[str, Any]) -> tuple[str, str] | None:
+        """(which, repo) from the signal's fixed route, after every check of the row."""
+        try:
+            clean = fq.check_row(row)
+            title = r.check_text(clean["title"])
+            body = issue_body(clean)
+        except r.RedactionError as exc:
+            report.skip(_refused(exc))
+            return None
+        which = DESTINATION_REPO.get(clean["proposed_destination"])
+        if which is None:
+            report.skip("not_filable")
+            return None
+        if which == "community" and not r.is_public_safe(f"{title}\n{body}"):
+            report.skip("not_public_safe")
+            return None
+        return which, REPOS[which]
+
+    # Rows left in "filing" by an earlier run: find the issue that run created.
+    for row in rows:
+        if row["status"] != "filing":
+            continue
+        where = target(row)
+        if where is None:
+            continue
+        which, repo = where
+        try:
+            existing = github.own_issue_with_marker(repo, row["dedupe_key"])
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            report.errors.append(f"{row['dedupe_key']}: {exc}")
+            return report
+        if existing is not None:
+            if apply:
+                row["status"] = "filed"
+                row["issue"] = {"repo": which, "number": existing}
+                save(rows)
+            report.reconciled.append({"key": row["dedupe_key"], "issue": existing})
+        elif apply and row["filed_at"] is not None and row["filed_at"] < today:
+            # Not found a day later: the create never happened. File it again.
+            row["status"], row["filed_at"] = "proposed", None
+            save(rows)
+            report.skip("filing_not_found_requeued")
+        else:
+            report.skip("filing_unconfirmed")
+
+    filed_today = sum(
+        1 for row in rows if row["filed_at"] == today and row["status"] in ("filing", "filed")
+    )
     candidates = sorted(
-        (
-            row
-            for row in rows
-            if row["status"] == "proposed" and row["proposed_destination"] in DESTINATION_REPO
-        ),
+        (row for row in rows if row["status"] == "proposed"),
         key=lambda row: (row["first_seen"], row["dedupe_key"]),
     )
-    private: dict[str, bool] = {}
     new = 0
     for row in candidates:
         if new >= max_new:
             report.skip("cap_reached")
             continue
-        which = DESTINATION_REPO[row["proposed_destination"]]
-        repo = REPOS[which]
-        try:
-            # Only the rendering of the row's validated evidence may be sent: a row whose
-            # stored text differs (an edited queue) is skipped, never filed.
-            fq.check_row(row)
-            title = r.check_text(row["title"])
-            body = issue_body(row)
-        except r.RedactionError as exc:
-            why = (
-                "text_not_from_template"
-                if "text_not_from_template" in str(exc)
-                else "redaction_failed"
-            )
-            report.skip(why)
+        if filed_today + new >= daily_max:
+            report.skip("daily_cap_reached")
             continue
+        where = target(row)
+        if where is None:
+            continue
+        which, repo = where
+        if which == "community" and not fq.public_ready(row, today):
+            report.skip("public_delay")
+            continue
+        title, body = row["title"], issue_body(row)
         labels = [label for label in row["labels"] if label in REPO_LABELS[which]]
         try:
             if which == "business":
@@ -201,7 +267,7 @@ def file_rows(
                 if not private[which]:
                     report.skip("business_repo_not_private")
                     continue
-            existing = github.open_issue_with_marker(repo, row["dedupe_key"])
+            existing = github.own_issue_with_marker(repo, row["dedupe_key"])
             if existing is not None:
                 report.duplicates.append({"key": row["dedupe_key"], "issue": existing})
                 if apply:
@@ -218,17 +284,20 @@ def file_rows(
             if halted:
                 report.halted = halted
                 return report
+            # Write ahead: the queue says "filing" before the issue exists.
+            row["status"], row["filed_at"] = "filing", today
+            save(rows)
+            new += 1
             number = github.create_issue(repo, title, body, labels)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             # Stop at the first failure: a missing label or an auth problem hits every row.
+            # A row already marked "filing" stays so; the next run looks for its issue.
             report.errors.append(f"{row['dedupe_key']}: {exc}")
             return report
         row["status"] = "filed"
         row["issue"] = {"repo": which, "number": number}
-        row["filed_at"] = today
         save(rows)
         report.filed.append({**entry, "issue": number})
-        new += 1
     return report
 
 
@@ -238,6 +307,7 @@ def log_line(path: Path, report: Report, now: datetime) -> None:
         "dry_run": report.dry_run,
         "halted": report.halted,
         "filed": [(f["repo"], f["issue"]) for f in report.filed],
+        "reconciled": len(report.reconciled),
         "planned": len(report.planned),
         "duplicates": len(report.duplicates),
         "skipped": report.skipped,
@@ -254,18 +324,28 @@ def main(
     *,
     run: Runner = subprocess.run,
     now: datetime | None = None,
-    stop_file: Path = STOP_FILE,
+    stop_file: Path | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--queue", type=Path, default=files.DEFAULT_HOME / "feedback-queue.jsonl")
     parser.add_argument("--log", type=Path, default=files.DEFAULT_HOME / "filer.log")
     parser.add_argument("--max", type=int, default=DEFAULT_MAX, help="new issues per run")
+    parser.add_argument(
+        "--daily-max", type=int, default=DEFAULT_DAILY_MAX, help="new issues per JST day, total"
+    )
+    parser.add_argument(
+        "--stop-file",
+        type=Path,
+        default=STOP_FILE,
+        help="shared ops stop file (default: %(default)s)",
+    )
     parser.add_argument("--apply", action="store_true", help="really create issues")
     parser.add_argument("--deny-terms", type=Path, default=r.DEFAULT_DENY_TERMS)
     args = parser.parse_args(argv)
     now = (now or datetime.now(UTC)).astimezone(UTC)
-    if not 1 <= args.max <= HARD_MAX:
-        print(f"filer: --max must be between 1 and {HARD_MAX}", file=sys.stderr)
+    stop_file = stop_file or args.stop_file
+    if not 1 <= args.max <= HARD_MAX or not 1 <= args.daily_max <= HARD_MAX:
+        print(f"filer: --max and --daily-max must be between 1 and {HARD_MAX}", file=sys.stderr)
         return 2
     try:
         queue = files.check_out_path(args.queue)
@@ -289,6 +369,7 @@ def main(
                 github=GitHub(run),
                 apply=args.apply,
                 max_new=args.max,
+                daily_max=args.daily_max,
                 today=files.jst_date(now),
                 stop_file=stop_file,
                 save=lambda rows: files.write_jsonl(queue, rows),

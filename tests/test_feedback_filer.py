@@ -19,16 +19,24 @@ from hardshell.feedback import redact as r
 NOW = datetime(2026, 12, 15, 1, 0, 0, tzinfo=UTC)
 
 
-def make_row(signal: str, fields: dict, destination: str, labels: tuple, day: str) -> dict:
-    sig = fq.Signal(
-        signal, (json.dumps(fields, sort_keys=True),), day, destination, labels, fields, fields
-    )
+def make_row(signal: str, fields: dict, day: str) -> dict:
+    sig = fq.Signal(signal, (json.dumps(fields, sort_keys=True),), day, fields, fields)
     return fq.build_row(sig)
 
 
 def chronic(name: str, day: str = "2026-12-10") -> dict:
+    """A business row: chronic alerts go to the private repository only."""
     fields = {"alertname": name, "severity": "warning", "episodes_7d": 5, "firing_hours_7d": 3.0}
-    return make_row("chronic_alert", fields, "community-issue", ("ops-origin",), day)
+    return make_row("chronic_alert", fields, day)
+
+
+REASONS = sorted(r.vocabulary()["reasons"])
+
+
+def reversal(i: int = 0, day: str = "2026-12-01") -> dict:
+    """A community row, past the public delay on 2026-12-15 unless ``day`` is recent."""
+    fields = {"reason": REASONS[i], "reversed": 2, "flagged": 30}
+    return make_row("case_reversal", fields, day)
 
 
 def burden() -> dict:
@@ -40,7 +48,7 @@ def burden() -> dict:
         "roundtrips_3plus": 1,
         "days_recorded": 2,
     }
-    return make_row("owner_burden", fields, "business-issue", ("ops-origin",), "2026-11-01")
+    return make_row("owner_burden", fields, "2026-11-01")
 
 
 ALERTS = [
@@ -72,6 +80,8 @@ class FakeGh:
             vis = "PRIVATE" if self.private else "PUBLIC"
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"visibility": vis}), "")
         if sub == ["issue", "list"]:
+            assert cmd[cmd.index("--state") + 1] == "all"
+            assert cmd[cmd.index("--author") + 1] == "@me"
             search = cmd[cmd.index("--search") + 1]
             hits = [
                 {"number": n, "body": f"x <!-- {m} -->"}
@@ -92,24 +102,37 @@ class FakeGh:
         return [c for c in self.calls if c[1:3] == ["issue", "create"]]
 
 
-def run_file(rows, gh: FakeGh, *, apply: bool, max_new: int = 5, stop: Path | None = None):
+def run_file(
+    rows,
+    gh: FakeGh,
+    *,
+    apply: bool,
+    max_new: int = 5,
+    daily_max: int = 20,
+    stop: Path | None = None,
+    today: str = "2026-12-15",
+    save=lambda rows: None,
+):
     return filer.file_rows(
         rows,
         github=filer.GitHub(gh),
         apply=apply,
         max_new=max_new,
-        today="2026-12-15",
+        daily_max=daily_max,
+        today=today,
         stop_file=stop or Path("/nonexistent/STOP"),
+        save=save,
     )
 
 
-def test_default_stop_file_and_cap_match_the_policy() -> None:
+def test_default_stop_file_and_caps_match_the_policy() -> None:
     assert Path("/etc/aoifuture/hardshell-ops.STOP") == filer.STOP_FILE
     assert filer.DEFAULT_MAX == 5
+    assert filer.DEFAULT_DAILY_MAX == 5
 
 
 def test_dry_run_plans_but_never_creates() -> None:
-    rows = [chronic("HardshellAIUnavailable"), burden()]
+    rows = [reversal(), burden()]
     gh = FakeGh()
     report = run_file(rows, gh, apply=False)
     assert [p["repo"] for p in report.planned] == ["business", "community"]
@@ -118,7 +141,7 @@ def test_dry_run_plans_but_never_creates() -> None:
 
 
 def test_apply_files_with_labels_and_marks_rows() -> None:
-    rows = [chronic("HardshellAIUnavailable"), burden()]
+    rows = [reversal(), burden()]
     gh = FakeGh()
     report = run_file(rows, gh, apply=True)
     creates = gh.creates()
@@ -139,6 +162,64 @@ def test_apply_files_with_labels_and_marks_rows() -> None:
     r.check_text(body)
 
 
+def test_posture_signals_only_ever_go_to_the_private_repository() -> None:
+    gh = FakeGh()
+    run_file([chronic("HardshellScannerFailed")], gh, apply=True)
+    (create,) = gh.creates()
+    assert create[create.index("--repo") + 1] == "0xshugo/hardshell-business"
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(lambda: chronic("HardshellAIUnavailable"), id="business-row"),
+        pytest.param(
+            lambda: make_row("missed_proactive", {"missed": 2}, "2026-12-01"), id="held-row"
+        ),
+    ],
+)
+def test_edited_destination_and_status_never_reach_the_public_repo(row) -> None:
+    edited = row()
+    edited.update(proposed_destination="community-issue", labels=["ops-origin"], status="proposed")
+    gh = FakeGh()
+    report = run_file([edited], gh, apply=True)
+    assert gh.calls == []
+    assert report.skipped == {"route_not_from_signal": 1}
+    assert edited["status"] == "proposed"
+
+
+def test_public_rows_wait_seven_days_after_first_seen() -> None:
+    fresh = reversal(0, day="2026-12-10")
+    ready = reversal(1, day="2026-12-08")
+    gh = FakeGh()
+    report = run_file([fresh, ready], gh, apply=True)
+    assert len(gh.creates()) == 1
+    assert report.skipped == {"public_delay": 1}
+    assert (fresh["status"], ready["status"]) == ("proposed", "filed")
+
+
+def test_merged_fixes_are_public_at_once() -> None:
+    fields = {"scope": "opsd", "count": 3, "window": 14, "prs": [111, 118, 119]}
+    evidence = {"scope": "opsd", "prs": [111, 118, 119]}
+    sig = fq.Signal("install_friction", ("opsd", "2026-W51"), "2026-12-15", fields, evidence)
+    row = fq.build_row(sig)
+    gh = FakeGh()
+    run_file([row], gh, apply=True)
+    (create,) = gh.creates()
+    assert create[create.index("--repo") + 1] == "0xshugo/hardshell"
+    assert "install-friction" in create
+
+
+def test_public_text_naming_the_stack_is_not_filed(monkeypatch: pytest.MonkeyPatch) -> None:
+    row = reversal()
+    monkeypatch.setattr(fq, "route", lambda signal, evidence: fq.ROUTES[signal])
+    monkeypatch.setattr(r, "is_public_safe", lambda text: False)
+    gh = FakeGh()
+    report = run_file([row], gh, apply=True)
+    assert gh.calls == []
+    assert report.skipped == {"not_public_safe": 1}
+
+
 def test_cap_limits_new_issues_per_run() -> None:
     rows = [chronic(name, f"2026-12-{10 + i:02d}") for i, name in enumerate(ALERTS)]
     gh = FakeGh()
@@ -152,14 +233,27 @@ def test_cap_limits_new_issues_per_run() -> None:
     assert len(gh2.creates()) == 1
 
 
-def test_open_issue_with_the_marker_is_a_duplicate() -> None:
+def test_daily_cap_counts_issues_filed_earlier_the_same_day() -> None:
+    rows = [chronic(name, f"2026-12-{10 + i:02d}") for i, name in enumerate(ALERTS)]
+    run_file(rows, FakeGh(), apply=True, max_new=3, daily_max=5)
+    gh = FakeGh()
+    report = run_file(rows, gh, apply=True, max_new=5, daily_max=5)
+    assert len(gh.creates()) == 2
+    assert report.skipped == {"daily_cap_reached": 2}
+    # The next day starts a new count.
+    gh_next = FakeGh()
+    run_file(rows, gh_next, apply=True, daily_max=5, today="2026-12-16")
+    assert len(gh_next.creates()) == 2
+
+
+def test_own_issue_with_the_marker_is_a_duplicate() -> None:
     row = chronic("HardshellAIUnavailable")
     gh = FakeGh(open_markers={f"hardshell-feedback:{row['dedupe_key']}": 77})
     report = run_file([row], gh, apply=True)
     assert not gh.creates()
     assert report.duplicates == [{"key": row["dedupe_key"], "issue": 77}]
     assert row["status"] == "duplicate"
-    assert row["issue"] == {"repo": "community", "number": 77}
+    assert row["issue"] == {"repo": "business", "number": 77}
 
 
 def test_duplicates_do_not_use_up_the_cap() -> None:
@@ -207,13 +301,64 @@ def test_stop_switch_engaged_mid_run_stops_before_the_next_issue(tmp_path: Path)
     assert report.halted == str(stop)
 
 
-def test_first_create_failure_stops_the_run() -> None:
+def test_the_row_is_saved_as_filing_before_the_issue_is_created() -> None:
+    row = chronic("HardshellAIUnavailable")
+    saved: list[str] = []
+    gh = FakeGh()
+
+    class Watching(FakeGh):
+        def __call__(self, cmd, **kw):
+            if cmd[1:3] == ["issue", "create"]:
+                assert saved[-1] == "filing"
+            return super().__call__(cmd, **kw)
+
+    gh = Watching()
+    run_file([row], gh, apply=True, save=lambda rows: saved.append(rows[0]["status"]))
+    assert saved == ["filing", "filed"]
+
+
+def test_a_failed_save_after_create_never_files_twice() -> None:
+    row = chronic("HardshellAIUnavailable")
+    stored: list[dict] = []
+
+    def save(rows):
+        if rows[0]["status"] == "filed":
+            raise OSError("disk full")
+        stored[:] = [json.loads(json.dumps(x)) for x in rows]
+
+    gh = FakeGh()
+    with pytest.raises(OSError):
+        run_file([row], gh, apply=True, save=save)
+    assert len(gh.creates()) == 1
+    (persisted,) = stored
+    assert persisted["status"] == "filing"
+    # The next run finds the issue it created and marks the row filed without a new one.
+    marker = f"hardshell-feedback:{persisted['dedupe_key']}"
+    gh2 = FakeGh(open_markers={marker: 201})
+    report = run_file([persisted], gh2, apply=True)
+    assert not gh2.creates()
+    assert report.reconciled == [{"key": persisted["dedupe_key"], "issue": 201}]
+    assert persisted["status"] == "filed"
+    assert persisted["issue"] == {"repo": "business", "number": 201}
+
+
+def test_first_create_failure_stops_the_run_and_keeps_the_row_filing() -> None:
     rows = [chronic(name, f"2026-12-{10 + i:02d}") for i, name in enumerate(ALERTS[:3])]
     gh = FakeGh(fail_create=True)
     report = run_file(rows, gh, apply=True)
     assert len(gh.creates()) == 1
     assert len(report.errors) == 1
-    assert all(row["status"] == "proposed" for row in rows)
+    assert [row["status"] for row in rows] == ["filing", "proposed", "proposed"]
+    # Same day, issue not found: left alone, never created again.
+    gh2 = FakeGh()
+    report2 = run_file(rows[:1], gh2, apply=True)
+    assert not gh2.creates()
+    assert report2.skipped == {"filing_unconfirmed": 1}
+    # A day later and still not found: the create never happened, so it is filed again.
+    gh3 = FakeGh()
+    run_file(rows[:1], gh3, apply=True, today="2026-12-16")
+    assert len(gh3.creates()) == 1
+    assert rows[0]["status"] == "filed"
 
 
 def test_edited_text_is_never_filed() -> None:
@@ -227,9 +372,7 @@ def test_edited_text_is_never_filed() -> None:
 
 
 def test_only_proposed_filable_rows_are_considered() -> None:
-    held = make_row(
-        "unreleased_fix", {"pr": 5, "merged": "2026-12-01"}, "release-notes", (), "2026-12-01"
-    )
+    held = make_row("unreleased_fix", {"pr": 5, "merged": "2026-12-01"}, "2026-12-01")
     filed = chronic("HardshellFeedGaps")
     filed["status"] = "filed"
     gh = FakeGh()
@@ -318,10 +461,22 @@ def test_main_deny_terms_block_a_local_name(tmp_path: Path) -> None:
     assert gh.calls == []
 
 
+@pytest.mark.parametrize("flag", ["--max", "--daily-max"])
 @pytest.mark.parametrize("value", ["0", "21", "-1"])
-def test_main_rejects_out_of_range_cap(tmp_path: Path, value: str) -> None:
-    args = ["--queue", str(tmp_path / "q"), "--log", str(tmp_path / "l"), "--max", value]
+def test_main_rejects_out_of_range_cap(tmp_path: Path, flag: str, value: str) -> None:
+    args = ["--queue", str(tmp_path / "q"), "--log", str(tmp_path / "l"), flag, value]
     assert filer.main(args, run=FakeGh(), now=NOW, stop_file=tmp_path / "S") == 2
+
+
+def test_main_stop_file_is_configurable(tmp_path: Path) -> None:
+    queue = tmp_path / "q.jsonl"
+    write_queue(queue, [chronic("HardshellAIUnavailable")])
+    stop = tmp_path / "custom.STOP"
+    stop.write_text("")
+    gh = FakeGh()
+    args = ["--queue", str(queue), "--log", str(tmp_path / "l"), "--apply"]
+    assert filer.main([*args, "--stop-file", str(stop)], run=gh, now=NOW) == 4
+    assert gh.calls == []
 
 
 def test_main_refuses_production_paths(tmp_path: Path) -> None:
