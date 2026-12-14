@@ -172,6 +172,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Monthly release preparation** (2026-12-15): `scripts/release/prepare_release.py` moves the
+  Unreleased changelog into the next minor version, bumps `pyproject.toml`, `__version__` and
+  `uv.lock`, and with `--open-pr` opens the release PR listing the merged PRs since the last tag.
+  It never tags, releases or merges. Docs: `docs/feedback-loop.md` §5.
 - **Evidence pack `hardshell.evidence-pack/v0`** (2026-12-15): `scripts/feedback/evidence_pack.py`
   computes six measures (verified defence outcomes, MTTD, MTTR, false-positive rate, cost per
   case, owner burden per week) from local records. A measure without a source stays
