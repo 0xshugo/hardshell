@@ -15,7 +15,8 @@
 #
 # A sandboxed requester (a service with ProtectSystem=strict, e.g. the Orca bot) can only
 # write where its unit allows. Give its unit name to install a drop-in that makes only the
-# requests/ dir writable for it (never the spool root or results/); restart that unit after:
+# requests/ dir writable for it (never the spool root or results/); restart that unit after
+# (this script never restarts it; the owner has to approve the restart):
 #   sudo operations/install-hardshell-opsd.sh --requester-unit orca-server.service
 #
 # What it does (idempotent):
@@ -38,7 +39,16 @@
 #      /usr/local/libexec/hardshell/opsd-*, and the orca-control trigger units
 #      hardshell-autoremediate.service/.timer (installed, NOT enabled)
 #   6. adds orca-control (and only orca-control) to hardshell-ops-req. Running
-#      processes keep their old groups: restart the Orca bot service afterwards.
+#      processes keep their old groups. Restart orca-server.service afterwards
+#      (not done here). Confirm the main process, not one group name and not
+#      `id` / `sudo -u` (those start a new process and already see the account):
+#        pid=$(systemctl show -p MainPID --value orca-server.service)
+#        # /proc/$pid/status Groups plus Gid, against: id -G orca-control
+#      --verify warns in running_groups when they differ and still exits 0.
+#      The same restart and compare apply to any other group added to that
+#      account (for example nexus-outcome). journalctl -u orca-server does not
+#      show bot reconnects (the unit discards stdout). See
+#      docs/ops/ops-request-queue.md for the reconnect check.
 #      After the last daemon-reload, starts again the triggers from 0b that were active
 #      or enabled. If the install fails in between they stay stopped (it says so); rerun.
 #   6b. with --requester-unit UNIT only: drop-in /etc/systemd/system/UNIT.d/50-hardshell-ops-queue.conf
@@ -492,7 +502,13 @@ fi)
 $REQUESTER_NOTE
 
 Next:
-  1. restart the Orca bot service so $REQUESTER_USER picks up the new group
+  1. restart orca-server.service so $REQUESTER_USER picks up every current group
+     (not done here; needs the owner). Then compare /proc/<MainPID>/status
+     Groups plus Gid with: id -G $REQUESTER_USER
+     id and sudo -u are not that check. --verify prints a running_groups warning
+     when they differ and does not fail for that warning.
+     Also confirm the VPS bots reconnected (docs/ops/ops-request-queue.md).
+     journalctl -u orca-server only shows systemd start/stop.
   2. sudo $0 --verify$([[ "$ENABLE_QUEUE" -eq 1 ]] && echo " --enable-queue")   (writes $RECEIPT)$([[ "$ENABLE_QUEUE" -eq 0 ]] && printf '\n  3. to turn the queue on:  sudo %s --enable-queue --dry-run, then without --dry-run' "$0")
 
 Stop Switch (either file halts the runner before the next request; docs/ops/ops-request-queue.md):

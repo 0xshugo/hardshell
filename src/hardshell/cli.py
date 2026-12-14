@@ -1274,6 +1274,8 @@ def opsd_hardening_receipt_command(
     except OSError as exc:
         typer.echo(f"cannot write receipt {receipt}: {exc}", err=True)
         raise typer.Exit(7) from exc
+    for warning in result.get("warnings") or []:
+        typer.echo(warning, err=True)
     typer.echo(f"receipt: {receipt} ({result['result']})", err=True)
     if result["result"] != "pass":
         raise typer.Exit(6)

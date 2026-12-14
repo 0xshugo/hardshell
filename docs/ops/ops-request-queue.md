@@ -263,6 +263,7 @@ sshd・firewall・sudoers・パッケージへの変更、`--enable-queue` な�
 `systemd-analyze security` ≤ 閾値（既定 2.3、現ユニットの実測も 2.3、7 節）かつ OK ／ oneshot・root ／ verb テーブル自己検査 ／ トリガーユニット（既定は inert、
 `--enable-queue` なら enabled・active・requests を監視。稼働中のキューには `--enable-queue` が必要）／ spool の owner・group・mode（requests 1730、results 2750、private 0700）／
 `hardshell-ops-req` が許可アカウントのみ（root・ログインユーザー不可）／ STOP パス ／ 監査ログ append-only ／
+`running_groups`（`orca-server` の稼働中グループとアカウントの `id -G` の差。警告だけで、fail にはしない。下記）／
 wrapper・systemctl・`apply-monitoring.sh` が root 管理（スクリプトは `/` までの親ディレクトリも検査、4.2）／
 ユニットの設定が `apply-monitoring.sh` と runner ディレクトリを隠していない（`sandbox_needed_paths`、7.1）／
 同じ信頼チェックを**ユニットのサンドボックス内**で実行（`sandbox_script_chain`、7.1）。
@@ -278,9 +279,33 @@ daemon-reload する。ユニットは再起動しない（インストーラが
 ```sh
 sudo operations/install-hardshell-opsd.sh --requester-unit orca-server.service --dry-run
 sudo operations/install-hardshell-opsd.sh --requester-unit orca-server.service
-sudo systemctl restart orca-server.service                  # drop-in を有効にする（インストーラは行わない）
-sudo operations/install-hardshell-opsd.sh --verify --requester-unit orca-server.service   # ReadWritePaths を確認（警告のみ）
+sudo systemctl restart orca-server.service                  # drop-in とグループの両方（インストーラは行わない。オーナー承認）
+sudo operations/install-hardshell-opsd.sh --verify --requester-unit orca-server.service   # ReadWritePaths は警告のみ
 ```
+
+**グループはアカウントではなく、稼働中のメインプロセスで見る。** `usermod` のあと `id` や `sudo -u orca-control` は新しいプロセスなので、今のグループを持っている。`orca-server.service` は起動時の補助グループのままである。2026-12-13 16:35 に `nexus-outcome` を足した作業は `nexus-core` だけ再起動し、`sudo -u` の読み取り確認で終わった。その直後の再起動判断は、プロセスが `hardshell-ops-req` を持っていることだけを見て反映済みとした。アカウント側の `id` には `nexus-outcome` があり、`/proc/<MainPID>/status` の `Groups` には無かった。
+
+再起動は自動化しない。オーナーが承認してから `sudo systemctl restart orca-server.service` する。再起動後:
+
+```sh
+pid=$(systemctl show -p MainPID --value orca-server.service)
+id -G orca-control
+grep -E '^(Gid|Groups):' /proc/"$pid"/status
+```
+
+期待する集合は `id -G`（プライマリと補助）。ハードコードしたグループ名の一覧ではない。`Groups` に無くても `Gid` にあるプライマリは差に数えない。`--verify` の `running_groups` がこの差を警告にする。レシートの `result` は pass のまま（exit 6 にしない）。警告はレシートの `warnings` と stderr に出る。
+
+**再起動後のボット再接続。** `orca-server.service` は `StandardOutput=null` と `StandardError=null` なので、`journalctl -u orca-server` には systemd の Started/Stopped しか残らない。ボット名（Security check VPS、dailynews VPS、Contabo-Fleet）はそこでは確認できない。
+
+サーバ自身のログで、Started より後の `client-hello-accepted` を数える。表示名は無く、role は `control` と `stream` である。2026-12-14 19:13 の再起動では 19:13:38 JST に control 5 件と stream 4 件が出た。
+
+```sh
+sudo grep client-hello-accepted /var/lib/orca-control/.config/orca/logs/daemon.log
+```
+
+名前まで見るには、同じユーザーで現在のリリースの `orca-ide agent list --json` を使い、workspace または title が対象ボットで、`updatedAt` が再起動以降か、`state` が再起動後に working か waiting になっていることを見る。done のチャットは再起動後も一覧に残り、`updatedAt` は最後の発言時刻なので、再起動より前の行は再接続の証拠にならない。2026-12-14 19:13 の直後、Security check VPS の最新行は 18:24 のままで、この方法では再接続を証明できなかった。一覧に古い done しか無いときは、再接続済みと書かない。
+
+`:6768` の確立ソケットはクライアントが Tailscale 経由で戻ったことまで分かる。ローカル側のプロセスは `orca-server.service` で、相手のボット名は出ない。
 
 ロールバック（インストーラも表示する）:
 
