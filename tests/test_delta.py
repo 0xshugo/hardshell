@@ -123,7 +123,7 @@ def report(path: Path, findings: list[dict], *, failed: tuple[str, ...] = ()) ->
             "app:home/shugo/app/.venv",
         ),
         ("usr/local/bin/trivy", "usr/local/bin/trivy"),
-        ("vmi2888035 (ubuntu 24.04)", "os:ubuntu 24.04"),
+        ("vmi123 (ubuntu 24.04)", "os:ubuntu 24.04"),
         (None, None),
     ],
 )
