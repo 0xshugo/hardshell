@@ -23,7 +23,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +36,15 @@ BUSINESS_REPO = "0xshugo/hardshell-business"
 
 DESTINATIONS = ("community-issue", "business-issue", "release-notes", "weekly-review")
 FILABLE = ("community-issue", "business-issue")
-STATUSES = ("proposed", "held", "filed", "duplicate", "rejected", "released")
+# "filing" is written before the issue is created, so a run that dies after creating the
+# issue but before saving "filed" can never create it a second time.
+STATUSES = ("proposed", "held", "filing", "filed", "duplicate", "rejected", "released")
+STATUSES_BY_DESTINATION = {
+    "community-issue": frozenset({"proposed", "filing", "filed", "duplicate", "rejected"}),
+    "business-issue": frozenset({"proposed", "filing", "filed", "duplicate", "rejected"}),
+    "release-notes": frozenset({"held", "released", "rejected"}),
+    "weekly-review": frozenset({"held", "rejected"}),
+}
 LABELS = ("ops-origin", "missed-detection", "install-friction")
 SIGNALS = (
     "chronic_alert",
@@ -49,6 +57,27 @@ SIGNALS = (
     "unreleased_fix",
 )
 SEVERITIES = ("critical", "warning", "info", "none")
+
+# Where each signal goes, fixed in code. A queue row whose destination or labels differ is
+# rejected (``check_row``): editing the queue cannot send a row to another repository.
+# Anything that shows the live security posture of the host (a detection blind spot, an
+# unavailable AI provider, a chronic alert, the operator's stack) goes only to the private
+# business repository. The public repository gets generic product defects only: rule logic
+# (case reversals) and install friction (repeated merged fixes).
+ROUTES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "chronic_alert": ("business-issue", ("ops-origin",)),
+    "case_reversal": ("community-issue", ("ops-origin",)),
+    "scanner_silent_failure": ("business-issue", ("ops-origin", "missed-detection")),
+    "ai_unavailable": ("business-issue", ("ops-origin",)),
+    "missed_proactive": ("weekly-review", ()),
+    "owner_burden": ("business-issue", ("ops-origin",)),
+    "install_friction": ("community-issue", ("ops-origin", "install-friction")),
+    "unreleased_fix": ("release-notes", ()),
+}
+# A public issue is filed no earlier than PUBLIC_DELAY_DAYS after first_seen, unless the
+# signal itself is made of merged fixes (then the fix is already public).
+PUBLIC_DELAY_DAYS = 7
+FIX_MERGED_SIGNALS = frozenset({"install_friction"})
 
 HISTORY_DAYS = 30
 CHRONIC_EPISODES_7D = 3  # spec section 1.4: three or more times in seven days
@@ -242,8 +271,6 @@ class Signal:
     signal: str
     key_parts: tuple[str, ...]
     seen: str  # ISO date (JST)
-    destination: str
-    labels: tuple[str, ...]
     fields: dict[str, Any]
     evidence: dict[str, Any]
 
@@ -274,6 +301,31 @@ def template_fields(signal: str, evidence: dict[str, Any]) -> dict[str, Any]:
     return dict(evidence)
 
 
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, dict):
+        return [s for k, v in value.items() for s in (str(k), *_strings(v))]
+    if isinstance(value, list | tuple):
+        return [s for v in value for s in _strings(v)]
+    return [str(value)]
+
+
+def route(signal: str, evidence: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
+    """Destination and labels of a signal: the fixed ``ROUTES`` entry, except that a public
+    signal whose evidence names the operator's stack goes to the business repository."""
+    destination, labels = ROUTES[signal]
+    if destination == "community-issue" and not r.is_public_safe(" ".join(_strings(evidence))):
+        destination = "business-issue"
+    return destination, labels
+
+
+def public_ready(row: dict[str, Any], today: str) -> bool:
+    """True once a public row may be filed: its fix is merged, or 7 days have passed."""
+    if row["signal"] in FIX_MERGED_SIGNALS:
+        return True
+    ready = date.fromisoformat(row["first_seen"]) + timedelta(days=PUBLIC_DELAY_DAYS)
+    return today >= ready.isoformat()
+
+
 def render_texts(signal: str, evidence: dict[str, Any]) -> tuple[str, str]:
     """Title and summary rendered from the fixed templates and the row's evidence.
 
@@ -290,8 +342,15 @@ def render_texts(signal: str, evidence: dict[str, Any]) -> tuple[str, str]:
 
 
 def check_row(row: Any, path: str = "$row") -> dict[str, Any]:
-    """ROW_SPEC plus: the title and summary are exactly the rendering of the evidence."""
+    """ROW_SPEC plus: the title and summary are exactly the rendering of the evidence, the
+    destination and labels are the signal's fixed route, and the status fits the
+    destination. Anything else is an edited queue and the row is refused."""
     clean = r.redact(row, ROW_SPEC, path)
+    destination, labels = route(clean["signal"], clean["evidence"])
+    if clean["proposed_destination"] != destination or tuple(clean["labels"]) != labels:
+        raise r.RedactionError(f"untrusted_export:{path}:route_not_from_signal")
+    if clean["status"] not in STATUSES_BY_DESTINATION[destination]:
+        raise r.RedactionError(f"untrusted_export:{path}:status_not_for_destination")
     if (clean["title"], clean["redacted_summary"]) != render_texts(
         clean["signal"], clean["evidence"]
     ):
@@ -301,15 +360,16 @@ def check_row(row: Any, path: str = "$row") -> dict[str, Any]:
 
 def build_row(sig: Signal) -> dict[str, Any]:
     title, body = render_texts(sig.signal, sig.evidence)
-    status = "proposed" if sig.destination in FILABLE else "held"
+    destination, labels = route(sig.signal, sig.evidence)
+    status = "proposed" if destination in FILABLE else "held"
     row = {
         "schema": SCHEMA,
         "dedupe_key": dedupe(sig.signal, sig.key_parts),
         "signal": sig.signal,
         "first_seen": sig.seen,
         "last_seen": sig.seen,
-        "proposed_destination": sig.destination,
-        "labels": list(sig.labels),
+        "proposed_destination": destination,
+        "labels": list(labels),
         "title": title,
         "redacted_summary": body,
         "status": status,
@@ -404,8 +464,6 @@ def alert_signals(day: str, volume: Any) -> list[Signal]:
                 "chronic_alert",
                 (str(fields["alertname"]),),
                 day,
-                "community-issue",
-                ("ops-origin",),
                 fields,
                 fields,
             )
@@ -428,8 +486,6 @@ def score_signals(day: str, record: dict[str, Any]) -> list[Signal]:
                         "case_reversal",
                         (str(reason),),
                         day,
-                        "community-issue",
-                        ("ops-origin",),
                         fields,
                         fields,
                     )
@@ -452,8 +508,6 @@ def score_signals(day: str, record: dict[str, Any]) -> list[Signal]:
                     "scanner_silent_failure",
                     (str(fields["scanner"]),),
                     day,
-                    "community-issue",
-                    ("ops-origin", "missed-detection"),
                     fields,
                     fields,
                 )
@@ -476,8 +530,6 @@ def score_signals(day: str, record: dict[str, Any]) -> list[Signal]:
                         "ai_unavailable",
                         (str(provider),),
                         day,
-                        "community-issue",
-                        ("ops-origin",),
                         fields,
                         fields,
                     )
@@ -577,8 +629,6 @@ def selfeval_signals(rows: list[Any], now: datetime) -> list[Signal]:
                 "owner_burden",
                 (month,),
                 f"{month}-01",
-                "business-issue",
-                ("ops-origin",),
                 fields,
                 fields,
             )
@@ -590,8 +640,6 @@ def selfeval_signals(rows: list[Any], now: datetime) -> list[Signal]:
                 "missed_proactive",
                 (week,),
                 last,
-                "weekly-review",
-                (),
                 fields,
                 fields,
             )
@@ -621,8 +669,6 @@ def pr_signals(prs: list[Any], released: set[int], now: datetime) -> list[Signal
                 "unreleased_fix",
                 (str(number),),
                 files.jst_date(merged),
-                "release-notes",
-                (),
                 fields,
                 fields,
             )
@@ -650,8 +696,6 @@ def pr_signals(prs: list[Any], released: set[int], now: datetime) -> list[Signal
                 "install_friction",
                 (scope, f"{week.year}-W{week.week:02d}"),
                 files.jst_date(items[-1][0]),
-                "community-issue",
-                ("ops-origin", "install-friction"),
                 fields,
                 {"scope": scope, "prs": numbers},
             )
@@ -818,10 +862,14 @@ def generate(
     for i, row in enumerate(existing):
         clean = r.redact(row, ROW_SPEC, f"$queue[{i}]")  # a bad queue stops the run
         if clean["status"] in ("proposed", "held"):
-            # Unfiled text is always derived from the evidence, never kept as stored.
+            # Unfiled rows are always derived from the evidence and the signal's fixed
+            # route, never kept as stored (an edited or older queue is corrected here).
             clean["title"], clean["redacted_summary"] = render_texts(
                 clean["signal"], clean["evidence"]
             )
+            destination, labels = route(clean["signal"], clean["evidence"])
+            clean["proposed_destination"], clean["labels"] = destination, list(labels)
+            clean["status"] = "proposed" if destination in FILABLE else "held"
         checked.append(clean)
     released = released_prs(prs, release, contains)
     signals: list[Signal] = []

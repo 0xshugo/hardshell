@@ -124,7 +124,8 @@ def test_signals_become_rows_with_destinations(tmp_path: Path) -> None:
     rows = by_signal(result)
     chronic = rows["chronic_alert"]
     assert [row["evidence"]["alertname"] for row in chronic] == ["HardshellAIUnavailable"]
-    assert chronic[0]["proposed_destination"] == "community-issue"
+    # Chronic alerts show the host's live posture: private repository only.
+    assert chronic[0]["proposed_destination"] == "business-issue"
     assert chronic[0]["labels"] == ["ops-origin"]
     assert chronic[0]["status"] == "proposed"
     assert "11 times in 7 days" in chronic[0]["redacted_summary"]
@@ -137,7 +138,11 @@ def test_signals_become_rows_with_destinations(tmp_path: Path) -> None:
     silent = rows["scanner_silent_failure"]
     assert [row["evidence"]["scanner"] for row in silent] == ["grype"]
     assert silent[0]["labels"] == ["ops-origin", "missed-detection"]
-    assert [row["evidence"]["provider"] for row in rows["ai_unavailable"]] == ["jev"]
+    assert silent[0]["proposed_destination"] == "business-issue"
+    ai = rows["ai_unavailable"]
+    assert [row["evidence"]["provider"] for row in ai] == ["jev"]
+    assert ai[0]["proposed_destination"] == "business-issue"
+    assert rows["case_reversal"][0]["proposed_destination"] == "community-issue"
 
     burden = rows["owner_burden"]
     assert len(burden) == 1  # November is over; December is still running
@@ -158,6 +163,7 @@ def test_signals_become_rows_with_destinations(tmp_path: Path) -> None:
     friction = rows["install_friction"][0]
     assert friction["evidence"] == {"scope": "opsd", "prs": [111, 118, 119]}
     assert friction["labels"] == ["ops-origin", "install-friction"]
+    assert friction["proposed_destination"] == "community-issue"
     assert "#111, #118, #119" in friction["redacted_summary"]
 
     fixes = {row["evidence"]["pr"]: row for row in rows["unreleased_fix"]}
@@ -192,7 +198,7 @@ def test_rows_merge_by_dedupe_key_and_keep_status(tmp_path: Path) -> None:
     assert chronic["last_seen"] == "2026-12-14"
 
     chronic["status"] = "filed"
-    chronic["issue"] = {"repo": "community", "number": 130}
+    chronic["issue"] = {"repo": "business", "number": 130}
     chronic["filed_at"] = "2026-12-14"
     later = score_record("2026-12-15")
     later["scores"]["alert_volume"]["last_7d"]["by_alert"][0]["episodes"] = 20
@@ -200,7 +206,7 @@ def test_rows_merge_by_dedupe_key_and_keep_status(tmp_path: Path) -> None:
     again = by_signal(second)["chronic_alert"]
     assert len(again) == 1
     assert again[0]["status"] == "filed"
-    assert again[0]["issue"] == {"repo": "community", "number": 130}
+    assert again[0]["issue"] == {"repo": "business", "number": 130}
     assert again[0]["last_seen"] == "2026-12-15"
     # A filed row keeps the text that was filed.
     assert "11 times" in again[0]["redacted_summary"]
@@ -430,3 +436,50 @@ def test_latest_release_reads_tags(tmp_path: Path) -> None:
     tag, moment = fq.latest_release(tmp_path, run=fake)
     assert tag == "v0.2.0"
     assert moment == datetime(2026, 12, 31, 1, 0, tzinfo=UTC)
+
+
+def test_every_row_takes_its_signals_fixed_route(tmp_path: Path) -> None:
+    for row in run(tmp_path).rows:
+        destination, labels = fq.ROUTES[row["signal"]]
+        assert row["proposed_destination"] == destination
+        assert row["labels"] == list(labels)
+        assert fq.check_row(row) == row
+
+
+@pytest.mark.parametrize("signal", ["chronic_alert", "missed_proactive", "ai_unavailable"])
+def test_edited_destination_and_status_are_refused(tmp_path: Path, signal: str) -> None:
+    rows = run(tmp_path).rows
+    row = next(row for row in rows if row["signal"] == signal)
+    edited = {
+        **row,
+        "proposed_destination": "community-issue",
+        "labels": ["ops-origin"],
+        "status": "proposed",
+    }
+    with pytest.raises(r.RedactionError, match="route_not_from_signal"):
+        fq.check_row(edited)
+    # The generator puts an unfiled row back on its fixed route.
+    again = run(tmp_path, existing=[edited if x is row else x for x in rows]).rows
+    fixed = next(x for x in again if x["dedupe_key"] == row["dedupe_key"])
+    assert fixed["proposed_destination"] == fq.ROUTES[signal][0]
+    assert fq.check_row(fixed) == fixed
+
+
+def test_status_must_fit_the_destination(tmp_path: Path) -> None:
+    row = by_signal(run(tmp_path))["missed_proactive"][0]
+    with pytest.raises(r.RedactionError, match="status_not_for_destination"):
+        fq.check_row({**row, "status": "proposed"})
+
+
+def test_public_signal_naming_the_stack_goes_private() -> None:
+    assert fq.route("case_reversal", {"reason": "distro_backport_fixed"})[0] == "community-issue"
+    assert fq.route("case_reversal", {"reason": "coolify_proxy_exposed"})[0] == "business-issue"
+    assert fq.route("install_friction", {"scope": "opsd", "prs": [1]})[0] == "community-issue"
+
+
+def test_public_rows_wait_seven_days_unless_the_fix_is_merged() -> None:
+    reversal = {"signal": "case_reversal", "first_seen": "2026-12-10"}
+    assert not fq.public_ready(reversal, "2026-12-16")
+    assert fq.public_ready(reversal, "2026-12-17")
+    friction = {"signal": "install_friction", "first_seen": "2026-12-15"}
+    assert fq.public_ready(friction, "2026-12-15")
