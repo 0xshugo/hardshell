@@ -747,11 +747,13 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
     parser.add_argument("--merged-prs", help="JSON file, or 'gh' to ask GitHub (read-only)")
     parser.add_argument("--alerts", type=Path, help="Prometheus query_range JSON for ALERTS")
     parser.add_argument("--repo", type=Path, default=r.REPO_ROOT)
+    parser.add_argument("--deny-terms", type=Path, default=r.DEFAULT_DENY_TERMS)
     parser.add_argument("--dry-run", action="store_true", help="print rows, do not write")
     args = parser.parse_args(argv)
     now = (now or datetime.now(UTC)).astimezone(UTC)
     result = Result(rows=[])
     try:
+        r.use_deny_terms(r.load_deny_terms(args.deny_terms))
         queue = files.check_out_path(args.queue)
         with files.locked(queue):
             existing = files.read_jsonl(queue)
