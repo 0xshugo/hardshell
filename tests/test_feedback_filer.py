@@ -17,6 +17,17 @@ from hardshell.feedback import filer
 from hardshell.feedback import redact as r
 
 NOW = datetime(2026, 12, 15, 1, 0, 0, tzinfo=UTC)
+DEFAULT_STOP = Path("/etc/aoifuture/hardshell-ops.STOP")
+STOP_FILE_AT_IMPORT = filer.STOP_FILE
+
+
+@pytest.fixture(autouse=True)
+def default_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The always-checked default stop file, moved into tmp_path for the test."""
+    path = tmp_path / "default-hardshell-ops.STOP"
+    monkeypatch.setattr(filer, "STOP_FILE", path)
+    monkeypatch.delenv(filer.STOP_ENV, raising=False)
+    return path
 
 
 def make_row(signal: str, fields: dict, day: str) -> dict:
@@ -126,7 +137,7 @@ def run_file(
 
 
 def test_default_stop_file_and_caps_match_the_policy() -> None:
-    assert Path("/etc/aoifuture/hardshell-ops.STOP") == filer.STOP_FILE
+    assert STOP_FILE_AT_IMPORT == DEFAULT_STOP
     assert filer.DEFAULT_MAX == 5
     assert filer.DEFAULT_DAILY_MAX == 5
 
@@ -468,14 +479,42 @@ def test_main_rejects_out_of_range_cap(tmp_path: Path, flag: str, value: str) ->
     assert filer.main(args, run=FakeGh(), now=NOW, stop_file=tmp_path / "S") == 2
 
 
-def test_main_stop_file_is_configurable(tmp_path: Path) -> None:
+def test_default_stop_file_halts_even_with_another_stop_file(
+    tmp_path: Path, default_stop: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    queue = tmp_path / "q.jsonl"
+    write_queue(queue, [chronic("HardshellAIUnavailable")])
+    before = queue.read_text()
+    default_stop.write_text("")
+    monkeypatch.setenv(filer.STOP_ENV, str(tmp_path / "env.STOP"))
+    gh = FakeGh()
+    args = ["--queue", str(queue), "--log", str(tmp_path / "l"), "--apply"]
+    args += ["--stop-file", str(tmp_path / "elsewhere.STOP")]
+    assert filer.main(args, run=gh, now=NOW) == 4
+    assert gh.calls == []
+    assert queue.read_text() == before
+    assert str(default_stop) in capsys.readouterr().err
+    # file_rows checks it too, whatever extra file it is given.
+    report = run_file([chronic("HardshellFeedGaps")], gh, apply=True, stop=tmp_path / "x")
+    assert report.halted == str(default_stop)
+    assert gh.calls == []
+
+
+@pytest.mark.parametrize("how", ["flag", "env"])
+def test_an_extra_stop_file_also_halts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
     queue = tmp_path / "q.jsonl"
     write_queue(queue, [chronic("HardshellAIUnavailable")])
     stop = tmp_path / "custom.STOP"
     stop.write_text("")
     gh = FakeGh()
     args = ["--queue", str(queue), "--log", str(tmp_path / "l"), "--apply"]
-    assert filer.main([*args, "--stop-file", str(stop)], run=gh, now=NOW) == 4
+    if how == "flag":
+        args += ["--stop-file", str(stop)]
+    else:
+        monkeypatch.setenv(filer.STOP_ENV, str(stop))
+    assert filer.main(args, run=gh, now=NOW) == 4
     assert gh.calls == []
 
 

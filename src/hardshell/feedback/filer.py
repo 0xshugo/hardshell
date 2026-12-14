@@ -8,8 +8,9 @@ operator's stack and the public delay has passed (7 days after first_seen, or at
 merged fixes). Business rows go to the private business repository (checked to be private
 before each run). The filer:
 
-- does nothing while the shared ops stop file exists (``--stop-file``, default
-  ``STOP_FILE``; checked at start and before every issue), and logs that it was halted;
+- does nothing while the shared ops stop file ``STOP_FILE`` exists (always checked, like the
+  broker, executor and ops queue do), or an extra stop file given with ``--stop-file`` or
+  ``HARDSHELL_OPS_STOP_FILE``; checked at start and before every issue, and logged;
 - is a dry run unless --apply is given;
 - creates at most --max new issues per run and --daily-max per JST day (both default 5);
 - marks a row ``filing`` and saves the queue before it creates the issue, so a run that
@@ -39,7 +40,9 @@ from hardshell.feedback import files
 from hardshell.feedback import redact as r
 
 # Defaults shared with the other ops tools and the delegation policy; keep them as they are.
-STOP_FILE = Path(os.environ.get("HARDSHELL_OPS_STOP_FILE") or "/etc/aoifuture/hardshell-ops.STOP")
+# STOP_FILE is always checked. An override can only add a file to check, never replace it.
+STOP_FILE = Path("/etc/aoifuture/hardshell-ops.STOP")
+STOP_ENV = "HARDSHELL_OPS_STOP_FILE"
 DEFAULT_MAX = 5
 DEFAULT_DAILY_MAX = 5
 HARD_MAX = 20
@@ -55,14 +58,27 @@ MARKER = "hardshell-feedback:{key}"
 Runner = Callable[..., subprocess.CompletedProcess]
 
 
-def stop_engaged(path: Path = STOP_FILE) -> str | None:
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return f"{path} (uninspectable)"
-    return str(path)
+def stop_files(extra: Path | None = None) -> tuple[Path, ...]:
+    """The shared STOP_FILE, then HARDSHELL_OPS_STOP_FILE and ``extra`` if given."""
+    paths = [STOP_FILE]
+    if os.environ.get(STOP_ENV):
+        paths.append(Path(os.environ[STOP_ENV]))
+    if extra is not None:
+        paths.append(extra)
+    return tuple(paths)
+
+
+def stop_engaged(extra: Path | None = None) -> str | None:
+    """The first stop file that exists (or cannot be inspected), else None."""
+    for path in stop_files(extra):
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return f"{path} (uninspectable)"
+        return str(path)
+    return None
 
 
 def issue_body(row: dict[str, Any]) -> str:
@@ -180,7 +196,7 @@ def file_rows(
     apply: bool,
     max_new: int,
     today: str,
-    stop_file: Path = STOP_FILE,
+    stop_file: Path | None = None,
     save: Callable[[list[dict[str, Any]]], None] = lambda rows: None,
     daily_max: int = DEFAULT_DAILY_MAX,
 ) -> Report:
@@ -336,8 +352,7 @@ def main(
     parser.add_argument(
         "--stop-file",
         type=Path,
-        default=STOP_FILE,
-        help="shared ops stop file (default: %(default)s)",
+        help=f"an extra stop file, checked in addition to {STOP_FILE}",
     )
     parser.add_argument("--apply", action="store_true", help="really create issues")
     parser.add_argument("--deny-terms", type=Path, default=r.DEFAULT_DENY_TERMS)

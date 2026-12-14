@@ -141,7 +141,7 @@ python3 -I scripts/feedback/filer.py --queue "$HOME/feedback/feedback-queue.json
 
 | Rule | Value |
 |---|---|
-| Stop switch | the shared ops stop file (`--stop-file`; default `STOP_FILE` in `filer.py`, overridable with `HARDSHELL_OPS_STOP_FILE`). While it exists the filer exits 4 before reading the queue or calling GitHub, and writes a `halted` line to its log. It is checked again before every issue |
+| Stop switch | the shared ops stop file (`STOP_FILE` in `filer.py`, the same file the broker, executor and ops queue check), always checked; `--stop-file` or `HARDSHELL_OPS_STOP_FILE` can only add another file to check. While it exists the filer exits 4 before reading the queue or calling GitHub, and writes a `halted` line to its log. It is checked again before every issue |
 | Per-run cap | `--max`, default **5** new issues (1–20). Duplicates do not count |
 | Daily cap | `--daily-max`, default **5** new issues per JST day across both repositories, counting rows already `filing` or `filed` that day |
 | Dry run | the default; `--apply` files for real |
