@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 from datetime import datetime
 from decimal import Decimal
@@ -70,6 +71,20 @@ def parse_billing(text, now):
         except (KeyError, TypeError, ValueError, AttributeError):
             raise FundingUnavailableError("invalid_funding_response") from None
     raise FundingUnavailableError("invalid_funding_response")
+
+
+def cache_identity(budget, api_key, cookie):
+    """Local cache key for this credential pair, derived with a per-install salt.
+
+    scrypt keeps a copy of the ledger from being a cheap oracle for the credentials.
+    Changing the salt or parameters only makes the existing cache rows miss once.
+    """
+    with budget.connect() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS funding_salt (id INTEGER PRIMARY KEY, salt BLOB)")
+        db.execute("INSERT OR IGNORE INTO funding_salt VALUES (1,?)", (secrets.token_bytes(16),))
+        salt = db.execute("SELECT salt FROM funding_salt WHERE id=1").fetchone()["salt"]
+    material = (api_key + "\0" + cookie).encode()
+    return hashlib.scrypt(material, salt=salt, n=2**14, r=8, p=1, dklen=32).hex()
 
 
 async def bounded_text(client, method, url, **kwargs):
@@ -134,7 +149,7 @@ async def _check_funding(budget, *, api_key=None, cookie=None, client=None, for_
     now = budget.clock()
     if not api_key or not cookie:
         return {"status": "unavailable", "reason": "provider_funding_credentials_missing"}
-    identity = hashlib.sha256((api_key + "\0" + cookie).encode()).hexdigest()
+    identity = cache_identity(budget, api_key, cookie)
     with budget.connect() as db:
         db.execute("CREATE TABLE IF NOT EXISTS funding (key TEXT PRIMARY KEY, at REAL, body TEXT)")
         db.execute(
