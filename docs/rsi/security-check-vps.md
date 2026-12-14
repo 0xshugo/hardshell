@@ -105,7 +105,7 @@ Does what operations teach reach the product? Six **review records**, kept next 
 
 `scripts/rsi/upstream_metrics.py` prints them as one `hardshell.rsi-upstream/v0` record (read-only; `gh` is used for `view` calls only). The bot adds the record to the Monday review, next to the §1.4 checks. Values when this section was added (2026-12-15): `ops_issues_filed` 0, `biz_requirements_raised` 0, `unreleased_fix_age_days` about 16 (v0.1.0 of 2026-11-29 is the only release).
 
-Origin: owner decision 2026-12-15 (Orca item 115), full automation of the feedback loop. Ledger: `rsi-20261215-002`.
+Origin: owner decision 2026-12-15, full automation of the feedback loop. Ledger: `rsi-20261215-002`.
 
 ## 2. Improvement ledger
 
