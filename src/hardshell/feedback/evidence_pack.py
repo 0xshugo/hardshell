@@ -462,7 +462,7 @@ def main(
         return 2
     halted = filer.stop_engaged(stop_file or args.stop_file)
     if halted:
-        print(f"evidence-pack: halted by stop switch {halted}; nothing done", file=sys.stderr)
+        print("evidence-pack: halted by stop switch; nothing done", file=sys.stderr)
         return 4
     try:
         outs = [files.check_out_path(p) for p in (args.out, args.canonical_out) if p]
@@ -483,10 +483,11 @@ def main(
         )
         files.write_atomic(index_path, json.dumps(index, sort_keys=True) + "\n")
     except r.RedactionError as exc:
-        print(f"evidence-pack: pack failed redaction, nothing written: {exc}", file=sys.stderr)
+        reason = files.scrub_paths(exc)
+        print(f"evidence-pack: pack failed redaction, nothing written: {reason}", file=sys.stderr)
         return 3
     except (OSError, ValueError) as exc:
-        print(f"evidence-pack: {exc}", file=sys.stderr)
+        print(f"evidence-pack: {files.scrub_paths(exc)}", file=sys.stderr)
         return 2
     text = json.dumps(pack, indent=2, sort_keys=True) + "\n"
     print(text, end="")

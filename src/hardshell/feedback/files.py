@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
@@ -24,6 +25,19 @@ PRODUCTION_PREFIXES = (
 )
 DEFAULT_HOME = Path(os.environ.get("HOME", "/nonexistent")) / "feedback"
 MAX_INPUT_BYTES = 64 * 1024 * 1024
+
+
+# An absolute path token: a "/" that does not continue a word, URL or relative path.
+_ABS_PATH = re.compile(r"(?<![\w./:~-])/[^\s'\"<>|,;)\]}]+")
+
+
+def scrub_paths(text: object) -> str:
+    """``text`` with absolute (host-local) paths replaced by ``<path>``.
+
+    Everything these tools print goes into a run log that may be passed on, so a message must
+    never carry a host path (an ``OSError`` names its file, for example).
+    """
+    return _ABS_PATH.sub("<path>", str(text))
 
 
 def check_out_path(path: Path) -> Path:

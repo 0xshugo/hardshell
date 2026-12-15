@@ -935,12 +935,13 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
                 files.write_jsonl(queue, result.rows)
     except r.RedactionError as exc:
         print(
-            f"feedback-queue: existing queue failed validation, not rewritten: {exc}",
+            f"feedback-queue: existing queue failed validation, not rewritten: "
+            f"{files.scrub_paths(exc)}",
             file=sys.stderr,
         )
         return 3
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        print(f"feedback-queue: {exc}", file=sys.stderr)
+        print(f"feedback-queue: {files.scrub_paths(exc)}", file=sys.stderr)
         return 2
     summary = {
         "rows": len(result.rows),

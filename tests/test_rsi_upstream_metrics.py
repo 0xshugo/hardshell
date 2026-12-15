@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -176,3 +177,26 @@ def test_never_writes_to_github(tmp_path: Path) -> None:
             assert cmd[2] in ("view",), cmd
         else:
             assert cmd[3] in ("tag", "log", "merge-base"), cmd
+
+
+ABSOLUTE_PATH = re.compile(r"(?<![\w./:~-])/[\w.-]+")
+
+
+def test_output_carries_no_absolute_path(tmp_path: Path, capsys) -> None:
+    """The daily loop must not pass host paths on: stdout and stderr hold none."""
+    out = tmp_path / "out"
+    args = ["--queue", str(tmp_path / "none"), "--repo", str(tmp_path), "--out", str(out)]
+    assert um.main(args, run=Fake(), now=NOW) == 0
+    seen = capsys.readouterr()
+    assert (out / "rsi-upstream-20261215.json").exists()  # the file really was written
+    assert "wrote rsi-upstream-20261215.json" in seen.err
+    for text in (seen.out, seen.err):
+        assert str(tmp_path) not in text
+        assert not ABSOLUTE_PATH.search(text), text
+
+
+def test_error_message_carries_no_absolute_path(tmp_path: Path, capsys) -> None:
+    assert um.main(["--out", "/home/shugo/hardshell/x"], run=Fake(), now=NOW) == 2
+    seen = capsys.readouterr()
+    assert seen.err.startswith("upstream_metrics: refusing to write under production path")
+    assert "/home/shugo/hardshell/x" not in seen.err
