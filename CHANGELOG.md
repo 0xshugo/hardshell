@@ -22,6 +22,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   The Jev code and the funding broker stay. A host whose `policy.json` enables Jev keeps using it
   until the owner sets `false`.
 
+### Fixed
+
+- **runner-prune says why a delete failed** (2026-12-15): the REPORT now carries `failed_reasons`
+  (per target, the first 200 bytes of `rm` stderr, printable ASCII, absolute paths stripped),
+  `failed_foreign_owned` (files below the target not owned by the runner user), `runner_dir_owner`,
+  `runner_dir_mode`, `setpriv_ok` and `runner_dir_writable` (`test -w` as the runner user). The delete
+  itself is unchanged.
+
 ### Added
 
 - **Optional Claude Haiku 5.5 fallback, off by default** (2026-12-15): used only for `uncertain`
