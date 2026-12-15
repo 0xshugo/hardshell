@@ -185,6 +185,7 @@ def test_replay_evidence_passes_the_outbound_validation():
         state = model_state(c)
         assert state["vendor_backport"] in (
             "unverified",
+            "n/a_official_upstream",
             "unfixed_fix_available",
             "unfixed_no_fix",
         )
