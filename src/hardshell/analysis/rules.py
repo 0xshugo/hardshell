@@ -49,7 +49,7 @@ TABLE = (
         "nginx",
         "official_image",
         "nginx_upstream_version_in_vulnerable_range",
-        "unverified",
+        "n/a_official_upstream",
         REBUILD,
     ),
     (
@@ -99,9 +99,13 @@ def vendor_backport(case) -> str | None:
 
     ``unfixed_fix_available`` / ``unfixed_no_fix``: the distro package in this image is
     listed as affected, with or without a fixed package version. ``unverified``: the
-    scanner could not check backports.
+    scanner could not check backports. ``n/a_official_upstream``: official nginx image, which
+    has no distro backport to verify.
     """
     tokens = reason_tokens(case)
+    if case.get("product") == "nginx" and case.get("packaging") == "official_image":
+        # Upstream build: the version is the effective version, there is no distro backport.
+        return "n/a_official_upstream"
     if "distro_package_unfixed" in tokens:
         evidence = case.get("distro_evidence")
         rows = evidence.get("trivy_image") if isinstance(evidence, dict) else None

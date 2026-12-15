@@ -691,7 +691,15 @@ async def _ask_haiku(decision, state, *, key, client, budget, stats, run):
 
 
 REVIEWABLE_STATUSES = ("potentially_affected", "needs_evidence")
-_SEVERITY_RANK = {"critical": 0, "major": 1, "high": 1, "medium": 2, "moderate": 2, "low": 3}
+_SEVERITY_RANK = {
+    "critical": 0,
+    "major": 1,
+    "high": 1,
+    "medium": 2,
+    "moderate": 2,
+    "unknown": 2,
+    "low": 3,
+}
 
 
 def priority_key(case):

@@ -308,7 +308,8 @@ def nginx_advisories(raw: str) -> list[dict]:
         if not floors or not ranges:
             continue
         sev = NGINX_SEVERITY.search(block) or NGINX_SEVERITY.search(text)
-        severity = sev.group(1).lower() if sev else "medium"
+        # Never guess: an unparsable label must not silently become "medium".
+        severity = sev.group(1).lower() if sev else "unknown"
         title = text.strip().split("\n", 1)[0].strip()[:200]
         refs = ["https://nginx.org/en/security_advisories.html"]
         for match in re.findall(r'href="(https://(?:www\.cve\.org|my\.f5\.com)[^"]+)"', block):
@@ -369,6 +370,15 @@ async def fetch_nginx(client=None, *, cache_dir=None):
         advisories = nginx_advisories(await bounded_text(client, NGINX_ADVISORIES))
     except (httpx.HTTPError, TimeoutError, ValueError, SourceDeferredError):
         gaps.append({"source": NGINX_ADVISORIES, "reason": "nginx_advisories_unavailable"})
+    unparsed = sorted(a["id"] for a in advisories if a.get("severity") == "unknown")
+    if unparsed:
+        gaps.append(
+            {
+                "source": NGINX_ADVISORIES,
+                "reason": "nginx_severity_unparsed",
+                "advisory_ids": unparsed[:20],
+            }
+        )
     if isinstance(client, PoliteSource):
         gaps.extend(
             {"source": o["url"], "reason": o["deferred_reason"]}

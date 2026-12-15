@@ -30,6 +30,18 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   file's path, a production path or the file named by an `OSError` into their output (absolute
   paths become `<path>`; the filer summary says `"halted": "stop_switch"`). The filer log file
   and the redaction allowlist, filing caps and routes are unchanged.
+
+- **early-warning exposure, severity and PHP evidence** (2026-12-16): `_exposure_class()` is now the
+  only place that classifies published ports, using `ipaddress`: loopback, RFC1918/ULA, link-local
+  and Tailscale (100.64.0.0/10) are never `public`, and an nginx published on a global address is
+  `public` on any port (a `0.0.0.0:8080` edge was `local` before). Coolify's Tailscale-only bind is
+  no longer labelled `public_listener`; `host_bindings` gains `private_network`. PHP keeps its 80/443
+  filter. Official nginx images no longer carry `distro_backport_unverified`; the advice table uses
+  `vendor_backport="n/a_official_upstream"` for them. An nginx.org advisory whose `Severity:` cannot be
+  parsed is `unknown` (not `medium`) and raises an `nginx_severity_unparsed` feed gap. PHP cases carry
+  `fixed_versions`, `published_at` and `fix_availability` (`same_branch`, `other_branch_only`,
+  `unreleased`). The actionable severity set, Discord rules and KEV/EPSS handling are unchanged.
+
 - **runner-prune says why a delete failed** (2026-12-15): the REPORT now carries `failed_reasons`
   (per target, the first 200 bytes of `rm` stderr, printable ASCII, absolute paths stripped),
   `failed_foreign_owned` (files below the target not owned by the runner user), `runner_dir_owner`,

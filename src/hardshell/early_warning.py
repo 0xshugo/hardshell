@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import ipaddress
 import json
 import re
 import subprocess
@@ -125,29 +126,67 @@ def _published_bindings(ports) -> list[str]:
     return out
 
 
-def _public_http_exposure(name: str, ports=None) -> str:
-    """Classify published HTTP(S) listeners without reading application config."""
+# Tailscale hands out CGNAT addresses: reachable from the tailnet only, never the internet.
+_TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+HTTP_CONTAINER_PORTS = ("80/", "443/")
+_EXPOSURE_RANK = {"none": 0, "loopback_only": 1, "private_network": 2, "public": 3}
+
+
+def _address_class(host_ip: str) -> str:
+    """``loopback_only`` / ``private_network`` / ``public`` for one published HostIp.
+
+    A wildcard bind (empty, ``0.0.0.0``, ``::``) listens on every interface, so it is
+    public. Loopback, RFC1918/ULA, link-local and Tailscale (100.64.0.0/10) are never
+    public. An address that does not parse is treated as public (fail towards urgency).
+    """
+    try:
+        addr = ipaddress.ip_address(host_ip.strip("[]"))
+    except ValueError:
+        return "public"
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_unspecified:
+        return "public"
+    if addr.is_loopback:
+        return "loopback_only"
+    if addr.is_private or addr.is_link_local or addr in _TAILSCALE_NET:
+        return "private_network"
+    return "public"
+
+
+def _exposure_class(published: list[str], *, container_ports: tuple[str, ...] | None = None) -> str:
+    """none / loopback_only / private_network / public from ``HostIp:HostPort->port`` strings.
+
+    The single source of truth for reachability: ``asset["exposure"]`` (``public`` or
+    ``local``) and ``exposure_context["host_bindings"]`` both derive from it. An
+    HTTP-speaking asset (nginx) published on a non-loopback global address is public on
+    any port; ``container_ports`` limits the check to container ports with those prefixes
+    (PHP containers, where only 80/443 are known to speak HTTP).
+    """
+    worst = "none"
+    for item in published:
+        spec, _, container = item.partition("->")
+        if container_ports is not None and not container.startswith(container_ports):
+            continue
+        cls = _address_class(spec.rsplit(":", 1)[0])
+        if _EXPOSURE_RANK[cls] > _EXPOSURE_RANK[worst]:
+            worst = cls
+    return worst
+
+
+def _asset_exposure(
+    name: str, ports=None, *, container_ports: tuple[str, ...] | None = None
+) -> str:
+    """``public`` / ``local`` / ``unknown`` for status decisions (docker ports unreadable)."""
     ports = ports if ports is not None else _docker_ports(name)
     if ports is None:
         return "unknown"
-    public = False
-    for key, bindings in ports.items():
-        if not isinstance(key, str) or not key.startswith(("80/", "443/")):
-            continue
-        if not bindings:
-            continue
-        for binding in bindings:
-            host_ip = (binding or {}).get("HostIp") or ""
-            host_port = (binding or {}).get("HostPort") or ""
-            if not host_port:
-                continue
-            # Non-loopback publish counts as public for early-warning urgency.
-            if host_ip in ("", "0.0.0.0", "::") or not host_ip.startswith(("127.", "::1")):
-                public = True
-                break
-        if public:
-            break
-    return "public" if public else "local"
+    published = _published_bindings(ports)
+    return (
+        "public"
+        if _exposure_class(published, container_ports=container_ports) == "public"
+        else "local"
+    )
 
 
 def _looks_like_nginx(image_ref: str) -> bool:
@@ -337,7 +376,7 @@ def _probe_nginx_container(
                 "image_ref": image_ref,
                 "packaging": packaging,
                 "packaging_evidence": packaging_evidence,
-                "exposure": _public_http_exposure(name, ports),
+                "exposure": _asset_exposure(name, ports),
                 "published": _published_bindings(ports),
                 "observed_at": datetime.now(UTC).isoformat(),
             }
@@ -386,7 +425,7 @@ def _probe_php_container(name: str, *, image: str | None = None, image_ref: str 
                 "version_source": "exec",
                 "image_digest": image,
                 "image_ref": resolved_ref,
-                "exposure": _public_http_exposure(name),
+                "exposure": _asset_exposure(name, container_ports=HTTP_CONTAINER_PORTS),
                 "observed_at": datetime.now(UTC).isoformat(),
             }, None
         # Absence from PATH does not prove that no embedded PHP runtime exists.
@@ -514,7 +553,7 @@ def _php_env_asset(name: str, image: str, image_ref: str, version: str) -> dict:
         "version_source": "image_env",
         "image_digest": image,
         "image_ref": image_ref,
-        "exposure": _public_http_exposure(name),
+        "exposure": _asset_exposure(name, container_ports=HTTP_CONTAINER_PORTS),
         "observed_at": datetime.now(UTC).isoformat(),
     }
 
@@ -568,17 +607,6 @@ def _tunnel_projects(rows) -> set[str]:
     }
 
 
-def _host_bindings(published: list[str]) -> str:
-    """none / loopback_only / public from ``HostIp:HostPort->port`` strings."""
-    if not published:
-        return "none"
-    for item in published:
-        host_ip = item.split("->", 1)[0].rsplit(":", 1)[0].strip("[]")
-        if not host_ip.startswith(("127.", "::1")):
-            return "public"
-    return "loopback_only"
-
-
 def _matching_proxy(asset: dict, proxies: list[dict]) -> str | None:
     """Running proxy that could route this container's labels (kind + shared network).
 
@@ -614,7 +642,7 @@ def _exposure_context(
     tunnel = "cloudflared" if project and project in tunnels else None
     exposure = asset.get("exposure", "unknown")
     published = asset.get("published", [])
-    bindings = _host_bindings(published)
+    bindings = _exposure_class(published)
     proxy = _matching_proxy(asset, proxies or [])
     networks = asset.get("networks")
     if exposure == "public" or bindings == "public":
@@ -755,6 +783,13 @@ def _php_cases(asset, advisories, now):
             and fresh(asset.get("observed_at"), now)
             and fresh(stamp, now, maximum_age=timedelta(hours=2))
         )
+        all_fixed = [v for v in advisory["fixed_versions"] if VERSION.fullmatch(v)]
+        if fixed:
+            fix_availability = "same_branch"
+        elif all_fixed:
+            fix_availability = "other_branch_only"
+        else:
+            fix_availability = "unreleased"
         if valid and fixed:
             threshold = min(fixed, key=lambda v: tuple(map(int, v.split("."))))
             if tuple(map(int, version.split("."))) >= tuple(map(int, threshold.split("."))):
@@ -785,6 +820,12 @@ def _php_cases(asset, advisories, now):
             "image_digest": asset.get("image_digest"),
             "exposure": exposure,
             "fixed": threshold,
+            "fixed_versions": all_fixed,
+            # same_branch: a release fixes the installed branch. other_branch_only: fixed
+            # only on other branches (the feed has no affected range, so this branch's
+            # state is unknown). unreleased: no fixed release listed yet.
+            "fix_availability": fix_availability,
+            "published_at": advisory.get("published_at"),
             "status": status,
             "priority": "P1",
             "references": advisory["references"],
@@ -960,7 +1001,7 @@ def _nginx_cases(asset, advisories, now, image_scan=None, first_seen=None):
         affected = valid and nginx_version_affected(version, floors, ranges)
         if valid and not affected:
             continue
-        severity = (advisory.get("severity") or "medium").lower()
+        severity = (advisory.get("severity") or "unknown").lower()
         if affected and exposure == "public" and severity in {"critical", "major", "high"}:
             status = "actionable"
             priority = "P1"
@@ -978,7 +1019,11 @@ def _nginx_cases(asset, advisories, now, image_scan=None, first_seen=None):
             ).encode()
         ).hexdigest()
         packaging = asset.get("packaging")
-        reason = "nginx_upstream_version_in_vulnerable_range; distro_backport_unverified"
+        # An official upstream image has no distro backports: its version is the effective
+        # version, so "backport unverified" would be wrong. Other packagings keep the token.
+        reason = "nginx_upstream_version_in_vulnerable_range"
+        if packaging != "official_image":
+            reason += "; distro_backport_unverified"
         next_steps = [
             "verify_vendor_patch",
             "prepare_image_update",
