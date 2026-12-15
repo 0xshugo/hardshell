@@ -198,6 +198,79 @@ def test_prune_refuses_an_unexpected_layout(
     assert (rd / "externals.2.338.0").is_dir()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+def test_prune_reports_why_a_delete_failed(runner: tuple[dict[str, str], Path]) -> None:
+    env, rd = runner
+    env["OPSD_RUNNER_USER"] = rd.owner()  # the files belong to the "runner user"
+    # A read-only directory inside the target: the delete fails with "Permission denied".
+    stuck = rd / "_work" / "_update" / "externals"
+    stuck.chmod(0o555)
+    try:
+        result = _prune(env)
+    finally:
+        stuck.chmod(0o755)
+    assert result.returncode == 1, result.stdout + result.stderr
+    rep = _report(result.stdout)
+    assert rep["ok"] is False and rep["stage"] == "verify_failed"
+    assert rep["failed"] == ["_work/_update"]
+    assert sorted(rep["removed"]) == ["_work/__externals__/node16", "externals.2.338.0"]
+    reasons = rep["failed_reasons"]
+    assert list(reasons) == ["_work/_update"]
+    reason = reasons["_work/_update"]
+    assert "Permission denied" in reason
+    # Absolute paths (the tmp tree, the runner dir) never reach the report; length is capped.
+    assert str(rd) not in reason and "/" not in reason.replace("_work/_update", "")
+    assert len(reason.encode()) <= 200
+    assert rep["failed_foreign_owned"] == {"_work/_update": 0}
+    # Files owned by someone else than the runner user are counted (here: everyone else).
+    env["OPSD_RUNNER_USER"] = "runner-user"
+    stuck.chmod(0o555)
+    try:
+        other = _report(_prune(env).stdout)
+    finally:
+        stuck.chmod(0o755)
+    assert other["failed_foreign_owned"]["_work/_update"] > 0
+    assert rep["setpriv_ok"] is True and rep["runner_dir_writable"] is True
+    assert rep["runner_dir_owner"] == rd.owner()
+    assert rep["runner_dir_mode"] == format(rd.stat().st_mode & 0o7777, "o")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+def test_prune_failure_reason_is_one_clean_printable_line(
+    runner: tuple[dict[str, str], Path], tmp_path: Path
+) -> None:
+    env, rd = runner
+    # A fake rm whose stderr has control characters, newlines, a long path and non-ASCII.
+    fake = _exe(
+        tmp_path / "fakebin" / "rm",
+        "printf \"rm: cannot remove '%s/deep/er/x'\\033[31m: boom\\n\\t\\xff%0300d\\n\" "
+        f'"{rd}" 0 >&2\nexit 1\n',
+    )
+    env["PATH"] = f"{fake.parent}{os.pathsep}{env['PATH']}"
+    result = _prune(env)
+    assert result.returncode == 1, result.stdout + result.stderr
+    rep = _report(result.stdout)
+    assert sorted(rep["failed"]) == [
+        "_work/__externals__/node16",
+        "_work/_update",
+        "externals.2.338.0",
+    ]
+    for reason in rep["failed_reasons"].values():
+        assert reason.startswith("rm: cannot remove 'x'")
+        assert reason.isascii() and reason.isprintable()
+        assert str(rd) not in reason and "\n" not in reason
+        assert len(reason.encode()) <= 200
+
+
+def test_prune_reports_an_empty_reason_map_on_success(
+    runner: tuple[dict[str, str], Path],
+) -> None:
+    env, _ = runner
+    rep = _report(_prune(env).stdout)
+    assert rep["failed"] == [] and rep["failed_reasons"] == {} and rep["failed_foreign_owned"] == {}
+    assert rep["setpriv_ok"] is True and rep["runner_dir_writable"] is True
+
+
 def test_prune_deletes_through_setpriv_as_the_runner_user() -> None:
     code = PRUNE.read_text()
     assert 'AS_RUNNER=(setpriv "--reuid=$RUNNER_USER"' in code

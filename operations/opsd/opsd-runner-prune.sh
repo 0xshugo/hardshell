@@ -20,6 +20,10 @@
 # active and `externals` still resolves.
 #
 # Output: progress lines, then one final line `REPORT {json}` for the completion report.
+# A target that could not be removed is explained in the report: failed_reasons (target ->
+# the first 200 bytes of the delete's stderr, printable ASCII only, absolute-path prefixes
+# stripped), failed_foreign_owned (target -> files inside not owned by the runner user), and
+# runner_dir_owner / runner_dir_mode / setpriv_ok / runner_dir_writable (as the runner user).
 # Exit: 0 pruned or nothing to prune, 1 verify failed, 2 runner not found / unsafe layout,
 # 3 backup failed (nothing deleted), 4 not enough disk for the backup, 75 runner stayed busy.
 #
@@ -28,6 +32,8 @@
 # jq filters are single-quoted on purpose ($vars are jq variables, not shell).
 # shellcheck disable=SC2016
 set -uo pipefail
+# English, ASCII tool messages: the delete's stderr goes into the REPORT.
+export LC_ALL=C
 
 RUNNER_DIR="${OPSD_RUNNER_DIR:-/home/runner-user/actions-runner}"
 RUNNER_USER="${OPSD_RUNNER_USER:-runner-user}"
@@ -54,6 +60,12 @@ else
   AS_RUNNER=(setpriv "--reuid=$RUNNER_USER" "--regid=$RUNNER_USER" --init-groups --)
 fi
 as_runner() { "${AS_RUNNER[@]}" "$@"; }
+# err_clip: stderr text made safe for the REPORT: one line, printable ASCII only, absolute-path
+# prefixes reduced to the last component, at most 200 bytes.
+err_clip() {
+  tr '\n\t' '  ' | LC_ALL=C tr -cd '[:print:]' \
+    | sed -E 's#(^|[^[:alnum:]_.-])(/[^/[:space:]'"'"'"`:]+)+/#\1#g' | head -c 200 | sed -E 's/ +$//'
+}
 
 # --- 1. the runner and its service ---------------------------------------------------------
 real="$(realpath -e -- "$RUNNER_DIR" 2>/dev/null)" || real=""
@@ -156,13 +168,32 @@ fi
 say "backup: $backup"
 
 # --- 5. delete as the runner user ----------------------------------------------------------
+# Diagnostics first (cheap, read-only): can the runner user get through setpriv and write in
+# the runner directory at all? Tells a read-only mount or a permission problem from the rest.
+runner_dir_owner="$(stat -c %U -- "$RUNNER_DIR" 2>/dev/null | err_clip)"
+runner_dir_mode="$(stat -c %a -- "$RUNNER_DIR" 2>/dev/null | err_clip)"
+setpriv_ok=false
+as_runner true >/dev/null 2>&1 && setpriv_ok=true
+runner_dir_writable=false
+as_runner test -w "$RUNNER_DIR" >/dev/null 2>&1 && runner_dir_writable=true
 removed=()
 failed=()
+failed_reasons='{}'
+failed_foreign='{}'
 for t in "${targets[@]}"; do
-  if as_runner rm -rf --one-file-system -- "$RUNNER_DIR/$t" 2>/dev/null && [[ ! -e "$RUNNER_DIR/$t" ]]; then
+  rm_err="$(as_runner rm -rf --one-file-system -- "$RUNNER_DIR/$t" 2>&1 >/dev/null)"
+  rm_rc=$?
+  if (( rm_rc == 0 )) && [[ ! -e "$RUNNER_DIR/$t" ]]; then
     removed+=("$t")
   else
     failed+=("$t")
+    reason="$(printf '%s' "$rm_err" | err_clip)"
+    [[ -n "$reason" ]] || reason="rc=$rm_rc, no stderr"
+    failed_reasons="$("$JQ" -c --arg k "$t" --arg v "$reason" '. + {($k): $v}' <<<"$failed_reasons")"
+    # Files below the target the runner user does not own (root-owned build output, ...).
+    foreign="$(find "$RUNNER_DIR/$t" -xdev ! -user "$RUNNER_USER" -printf . 2>/dev/null | wc -c)"
+    [[ "$foreign" =~ ^[0-9]+$ ]] || foreign=0
+    failed_foreign="$("$JQ" -c --arg k "$t" --argjson v "$foreign" '. + {($k): $v}' <<<"$failed_foreign")"
   fi
 done
 
@@ -178,7 +209,12 @@ fields="$("$JQ" -cn --arg s "$service" --arg c "$current" --arg b0 "$service_bef
     backup: $bk, backup_keep_days: $keep, bytes: $bytes, externals_ok: $e}' \
   | "$JQ" -c --argjson r "$(printf '%s\n' "${removed[@]}" | "$JQ" -R . | "$JQ" -sc 'map(select(length > 0))')" \
     --argjson f "$(printf '%s\n' "${failed[@]}" | "$JQ" -R . | "$JQ" -sc 'map(select(length > 0))')" \
-    '. + {removed: $r, failed: $f}')"
+    '. + {removed: $r, failed: $f}' \
+  | "$JQ" -c --argjson fr "$failed_reasons" --argjson ff "$failed_foreign" \
+    --arg ow "$runner_dir_owner" --arg md "$runner_dir_mode" \
+    --argjson sp "$setpriv_ok" --argjson wr "$runner_dir_writable" \
+    '. + {failed_reasons: $fr, failed_foreign_owned: $ff, runner_dir_owner: $ow,
+          runner_dir_mode: $md, setpriv_ok: $sp, runner_dir_writable: $wr}')"
 if [[ "$service_after" == "active" && "$externals_ok" == true && ${#failed[@]} -eq 0 ]]; then
   say "verified: $service active, externals -> $current, removed ${#removed[@]} directories"
   report true pruned "$fields"
