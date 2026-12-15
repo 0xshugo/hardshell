@@ -166,6 +166,8 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 ### HardshellActionableCase
 
 - **意味**: 公開面の資産が、公式アドバイザリ対象のバージョンで動いている（`cases[].status=="actionable"`）。
+- **actionable になる条件**: (1) 公開（`exposure=="public"`）＋影響あり＋severity が critical/major/high、または PHP の同一ブランチ修正版あり、(2) **CISA KEV に載っている CVE**（`kev: true`、reason に `kev_listed`）は exposure が local でも影響ありなら `actionable`。KEV カタログが 48 時間より古い/取得できないときは昇格せず feed_gap `kev_stale_or_missing`（`HardshellFeedGaps`）。EPSS だけでは昇格しない。
+- **通知 tier（アラートではない）**: 公開（`exposure=="public"`）で `potentially_affected` の case は、severity が low/minor 以外なら Discord に別メッセージ（`early-warning notice`）を **1 日 1 通まで**、case_id で重複排除して送る（状態は `build/state/early-warning-notify-tier.json`、結果は report の `notify_tier`）。`actionable` にはならず、このアラートも鳴らさない。
 - **診断**:
   ```bash
   jq '.cases[] | select(.status=="actionable") | {asset_id, product, installed, fixed, advisory_id, priority, reason, exposure}' /var/lib/hardshell-shared/early-warning.json

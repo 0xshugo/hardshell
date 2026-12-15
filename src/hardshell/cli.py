@@ -1378,6 +1378,12 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
             observed_stamps.append(nginx_intel["observed_at"])
     except Exception:
         gaps.append({"source": "nginx.org", "reason": "acquisition_failed"})
+    from hardshell.intel.kev import fetch_kev_catalog
+
+    try:
+        kev = await fetch_kev_catalog(cache_path=state / "kev" / "kev-catalog.json")
+    except Exception:
+        kev = {"observed_at": None, "cves": {}}
     intel = {
         "observed_at": min(observed_stamps) if observed_stamps else None,
         "advisories": advisories,
@@ -1406,6 +1412,7 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
             now,
             image_scan=_latest_image_scan(_guardian_root() / "reports"),
             advisory_first_seen=first_seen,
+            kev=kev,
         )
     except Exception:
         result = {
@@ -1499,6 +1506,25 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
         result["notification"] = {k: v for k, v in delivery.items() if k != "ok"}
         if result.get("status") == "actionable" and not delivery.get("ok"):
             console.print("[yellow]Discord HIGH notify failed or webhook unset[/yellow]")
+        # Separate daily tier for affected, public-facing cases that are not actionable. Its
+        # outcome is kept apart from ``notification`` so it never feeds the HIGH alert health.
+        from hardshell.reporters.discord import deliver_early_warning_notify_tier
+
+        try:
+            tier = await deliver_early_warning_notify_tier(
+                result,
+                socket.gethostname(),
+                state_path=state / "early-warning-notify-tier.json",
+            )
+            result["notify_tier"] = {k: v for k, v in tier.items() if k != "ok"}
+        except Exception:
+            result["notify_tier"] = {
+                "channel": "discord",
+                "tier": "notify",
+                "status": "failed",
+                "checked_at": datetime.now(UTC).isoformat(),
+                "last_error": "local_notify_error",
+            }
     except Exception:
         result["notification"] = {
             "channel": "discord",
