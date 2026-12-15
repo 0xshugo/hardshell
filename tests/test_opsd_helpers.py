@@ -223,7 +223,7 @@ def test_prune_reports_why_a_delete_failed(runner: tuple[dict[str, str], Path]) 
     assert len(reason.encode()) <= 200
     assert rep["failed_foreign_owned"] == {"_work/_update": 0}
     # Files owned by someone else than the runner user are counted (here: everyone else).
-    env["OPSD_RUNNER_USER"] = "runner-user"
+    env["OPSD_RUNNER_USER"] = str(os.geteuid() + 1)  # a uid that owns none of the files
     stuck.chmod(0o555)
     try:
         other = _report(_prune(env).stdout)
