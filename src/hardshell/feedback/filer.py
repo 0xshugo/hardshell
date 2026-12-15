@@ -111,13 +111,13 @@ class Report:
     def summary(self) -> dict[str, Any]:
         return {
             "dry_run": self.dry_run,
-            "halted": self.halted,
+            "halted": "stop_switch" if self.halted else None,  # never the stop file's path
             "planned": self.planned,
             "filed": self.filed,
             "reconciled": self.reconciled,
             "duplicates": self.duplicates,
             "skipped": self.skipped,
-            "errors": self.errors,
+            "errors": [files.scrub_paths(e) for e in self.errors],
         }
 
 
@@ -366,13 +366,13 @@ def main(
         queue = files.check_out_path(args.queue)
         log = files.check_out_path(args.log)
     except ValueError as exc:
-        print(f"filer: {exc}", file=sys.stderr)
+        print(f"filer: {files.scrub_paths(exc)}", file=sys.stderr)
         return 2
     halted = stop_engaged(stop_file)
     if halted:
         report = Report(dry_run=not args.apply, halted=halted)
         log_line(log, report, now)
-        print(f"filer: halted by stop switch {halted}; nothing done", file=sys.stderr)
+        print("filer: halted by stop switch; nothing done", file=sys.stderr)
         return 4
     r.use_deny_terms(r.load_deny_terms(args.deny_terms))
     try:
@@ -390,15 +390,16 @@ def main(
                 save=lambda rows: files.write_jsonl(queue, rows),
             )
     except r.RedactionError as exc:
-        print(f"filer: queue failed validation, nothing filed: {exc}", file=sys.stderr)
+        reason = files.scrub_paths(exc)
+        print(f"filer: queue failed validation, nothing filed: {reason}", file=sys.stderr)
         return 3
     except (OSError, ValueError) as exc:
-        print(f"filer: {exc}", file=sys.stderr)
+        print(f"filer: {files.scrub_paths(exc)}", file=sys.stderr)
         return 2
     log_line(log, report, now)
     print(json.dumps(report.summary(), ensure_ascii=False, indent=2))
     if report.halted:
-        print(f"filer: halted by stop switch {report.halted}", file=sys.stderr)
+        print("filer: halted by stop switch", file=sys.stderr)
         return 4
     return 1 if report.errors else 0
 

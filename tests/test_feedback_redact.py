@@ -278,3 +278,12 @@ def test_deny_terms_file(tmp_path) -> None:
     assert r.load_deny_terms(path) == ("billing-api",)
     assert r.load_deny_terms(tmp_path / "missing") == ()
     assert r.load_deny_terms(None) == ()
+
+
+def test_scrub_paths_hides_absolute_paths_only() -> None:
+    from hardshell.feedback import files
+
+    text = "[Errno 2] No such file: '/home/x/y.json' and /etc/z, see docs/a.md and https://h.io/p"
+    out = files.scrub_paths(text)
+    assert "/home" not in out and "/etc" not in out
+    assert "docs/a.md" in out and "https://h.io/p" in out

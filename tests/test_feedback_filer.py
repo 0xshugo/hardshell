@@ -493,7 +493,9 @@ def test_default_stop_file_halts_even_with_another_stop_file(
     assert filer.main(args, run=gh, now=NOW) == 4
     assert gh.calls == []
     assert queue.read_text() == before
-    assert str(default_stop) in capsys.readouterr().err
+    seen = capsys.readouterr()
+    assert "halted by stop switch" in seen.err
+    assert str(default_stop) not in seen.out + seen.err  # the stop file's path stays on the host
     # file_rows checks it too, whatever extra file it is given.
     report = run_file([chronic("HardshellFeedGaps")], gh, apply=True, stop=tmp_path / "x")
     assert report.halted == str(default_stop)
@@ -521,3 +523,15 @@ def test_an_extra_stop_file_also_halts(
 def test_main_refuses_production_paths(tmp_path: Path) -> None:
     args = ["--queue", "/var/lib/hardshell-shared/q.jsonl", "--log", str(tmp_path / "l")]
     assert filer.main(args, run=FakeGh(), now=NOW, stop_file=tmp_path / "S") == 2
+
+
+def test_halted_output_names_no_path(tmp_path: Path, capsys) -> None:
+    queue = tmp_path / "q.jsonl"
+    write_queue(queue, [chronic("HardshellAIUnavailable")])
+    stop = tmp_path / "STOP"
+    stop.write_text("")
+    args = ["--queue", str(queue), "--log", str(tmp_path / "filer.log")]
+    assert filer.main(args, run=FakeGh(), now=NOW, stop_file=stop) == 4
+    seen = capsys.readouterr()
+    assert "halted by stop switch" in seen.err
+    assert str(tmp_path) not in seen.out + seen.err

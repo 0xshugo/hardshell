@@ -385,3 +385,12 @@ def test_default_stop_file_halts_even_with_another_stop_file(
     assert not out.exists()
     assert not canon.exists()
     assert not (tmp_path / "i.json").exists()
+
+
+def test_halted_output_names_no_path(tmp_path: Path, capsys) -> None:
+    stop = tmp_path / "STOP"
+    stop.write_text("")
+    args = ["--month", "2026-12", "--out", str(tmp_path / "out")]
+    assert ep.main(args, now=NOW, stop_file=stop) == 4
+    seen = capsys.readouterr()
+    assert str(tmp_path) not in seen.out + seen.err

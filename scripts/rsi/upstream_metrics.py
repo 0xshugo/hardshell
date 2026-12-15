@@ -12,6 +12,7 @@ origin/main as last fetched, read-only `gh` calls (issue and PR state), and the 
 evidence pack. A record whose source cannot be read is {"value": "unknown", "gap": "<why>"};
 it is never zero.
 With --out DIR it also writes DIR/rsi-upstream-YYYYMMDD.json (JST date, mode 0600).
+No output carries an absolute or host-local path: a written file is reported by its name only.
 Exit status: 0 record produced (gaps included), 2 bad usage.
 """
 
@@ -275,14 +276,14 @@ def main(argv: list[str] | None = None, *, run: Run = subprocess.run, now=None) 
             run=run, root=args.repo, queue=args.queue, evidence=args.evidence, now=now
         )
     except (OSError, ValueError) as exc:
-        print(f"upstream_metrics: {exc}", file=sys.stderr)
+        print(f"upstream_metrics: {files.scrub_paths(exc)}", file=sys.stderr)
         return 2
     text = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
     print(text, end="")
     if out is not None:
         target = out / f"rsi-upstream-{files.jst_date(now).replace('-', '')}.json"
         files.write_atomic(target, text)
-        print(f"upstream_metrics: wrote {target}", file=sys.stderr)
+        print(f"upstream_metrics: wrote {target.name}", file=sys.stderr)
     return 0
 
 

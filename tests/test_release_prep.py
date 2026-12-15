@@ -234,3 +234,17 @@ def test_refuses_to_change_a_production_checkout(
     assert (repo / "CHANGELOG.md").read_text() == before
     # A dry run only reads, so it is still allowed there.
     assert pr.main([], now=NOW, root=repo) == 0
+
+
+def test_messages_name_no_absolute_path(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+) -> None:
+    monkeypatch.setattr(pr, "PRODUCTION_PREFIXES", (str(repo),))
+    assert pr.main(["--write"], now=NOW, root=repo) == 2
+    stop = tmp_path / "STOP"
+    stop.write_text("")
+    monkeypatch.setattr(pr, "PRODUCTION_PREFIXES", ("/nonexistent-prefix",))
+    assert pr.main(["--open-pr"], now=NOW, root=repo, stop_file=stop) == 4
+    seen = capsys.readouterr()
+    assert str(repo) not in seen.out + seen.err
+    assert str(tmp_path) not in seen.out + seen.err

@@ -34,7 +34,7 @@ REPO = "0xshugo/hardshell"
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from hardshell.feedback.files import PRODUCTION_PREFIXES  # noqa: E402
+from hardshell.feedback.files import PRODUCTION_PREFIXES, scrub_paths  # noqa: E402
 
 # Same file as the feedback filer, broker, executor and ops queue; always checked. An
 # override can only add a file to check.
@@ -269,8 +269,7 @@ def main(
         production = _production(root)
         if production:
             print(
-                f"prepare-release: refusing to change a checkout under production path "
-                f"{production}",
+                "prepare-release: refusing to change a checkout under a production path",
                 file=sys.stderr,
             )
             return 2
@@ -278,7 +277,7 @@ def main(
         if args.open_pr:
             halted = _stopped(stop_file or args.stop_file)
             if halted:
-                print(f"prepare-release: halted by stop switch {halted}", file=sys.stderr)
+                print("prepare-release: halted by stop switch", file=sys.stderr)
                 return 4
             print(open_pr(run, root, now))
             return 0
@@ -294,7 +293,7 @@ def main(
         print(pr_body(plan))
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"prepare-release: {exc}", file=sys.stderr)
+        print(f"prepare-release: {scrub_paths(exc)}", file=sys.stderr)
         return 2
 
 
