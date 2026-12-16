@@ -20,8 +20,12 @@ SYSTEMD = ROOT / "operations" / "systemd"
 DATA = "/var/lib/orca-control/.orca/bots/security-check-vps"
 
 
-def install(tmp_path: Path, *flags: str) -> subprocess.CompletedProcess[str]:
+def install(
+    tmp_path: Path, *flags: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    extra = env or {}
     env = {
+        **extra,
         "PATH": os.environ["PATH"],
         "EVENTS_INSTALL_UNIT_DIR": str(tmp_path / "units"),
         "EVENTS_INSTALL_ETC_DIR": str(tmp_path / "etc"),
@@ -57,10 +61,12 @@ def test_default_install_is_inert(tmp_path: Path) -> None:
         assert f"/units/{name}" in text
     assert "enable" not in " ".join(ln for ln in text.splitlines() if "systemctl" in ln)
     assert "jobs.env" not in text.split("==> 2.")[1]
-    assert "notify.env.example (mode 0600)" in text
-    # The example carries no values, and nothing ever writes notify.env itself.
+    # The credentials are created empty (never written with a value) when absent.
+    for cred in ("notify-url", "notify-key", "notify-deny-terms"):
+        target = tmp_path / "etc" / cred
+        assert f"install -m 0600 -o root -g root /dev/null {target}" in text
+        assert f"write {target}" not in text
     assert not re.search(r"^\s+[A-Z_]+=\S", text, re.M)
-    assert "write " + str(tmp_path / "etc" / "notify.env") + " " not in text
     assert "nothing changed" in text
 
 
@@ -95,10 +101,42 @@ def test_enable_writes_settings_then_turns_the_timers_on(tmp_path: Path) -> None
     ]
 
 
+def test_enable_records_the_legacy_timer_state_once(tmp_path: Path) -> None:
+    units = tmp_path / "units"
+    units.mkdir()
+    (units / "hardshell-autoremediate.timer").write_text("[Timer]\n")
+    out = install(
+        tmp_path, "--enable", "--data-dir", DATA, env={"EVENTS_INSTALL_LEGACY_STATE": "enabled"}
+    )
+    state = tmp_path / "etc" / "legacy-autoremediate.state"
+    assert f"write {state} (mode 0600):\n    enabled" in out.stdout
+    # Already recorded (a second --enable): the record is kept, not overwritten.
+    (tmp_path / "etc").mkdir()
+    state.write_text("enabled\n")
+    out = install(
+        tmp_path, "--enable", "--data-dir", DATA, env={"EVENTS_INSTALL_LEGACY_STATE": "disabled"}
+    )
+    assert f"write {state}" not in out.stdout and "already recorded: enabled" in out.stdout
+
+
+def test_disable_leaves_the_legacy_timer_off_if_it_was_off(tmp_path: Path) -> None:
+    units = tmp_path / "units"
+    units.mkdir()
+    (units / "hardshell-autoremediate.timer").write_text("[Timer]\n")
+    (tmp_path / "etc").mkdir()
+    (tmp_path / "etc" / "legacy-autoremediate.state").write_text("disabled\n")
+    out = install(tmp_path, "--disable")
+    assert out.returncode == 0, out.stderr
+    assert "enable --now hardshell-autoremediate.timer" not in out.stdout
+    assert "left off" in out.stdout
+
+
 def test_disable_rolls_back_and_clears_the_heartbeats(tmp_path: Path) -> None:
     units = tmp_path / "units"
     units.mkdir()
     (units / "hardshell-autoremediate.timer").write_text("[Timer]\n")
+    (tmp_path / "etc").mkdir()
+    (tmp_path / "etc" / "legacy-autoremediate.state").write_text("enabled\n")
     out = install(tmp_path, "--disable")
     assert out.returncode == 0, out.stderr
     text = out.stdout
@@ -109,22 +147,23 @@ def test_disable_rolls_back_and_clears_the_heartbeats(tmp_path: Path) -> None:
     assert stop < text.index("-X DELETE")
     assert "enable --now hardshell-autoremediate.timer" in text
     assert f"rm -f {tmp_path / 'etc' / 'jobs.env'}" in text
-    assert not re.search(r"rm .*notify\.env", text)  # the owner's file stays
+    assert not re.search(r"rm .*notify-", text)  # the owner's credentials stay
+    assert f"rm -f {tmp_path / 'etc' / 'legacy-autoremediate.state'}" in text
     for task in ["event-core", *_script_jobs()]:
         assert f"http://127.0.0.1:9091/metrics/job/hardshell_jobs/task/{task}" in text
     # Install steps do not run on a rollback.
     assert "unit files" not in text
 
 
-def test_verify_fails_on_a_readable_notify_env(tmp_path: Path) -> None:
+def test_verify_fails_on_a_readable_or_missing_credential(tmp_path: Path) -> None:
     etc = tmp_path / "etc"
     etc.mkdir(mode=0o700)
-    (etc / "notify.env").write_text("X=1\n")
-    (etc / "notify.env").chmod(0o644)
-    (etc / "notify.env.example").write_text("#HARDSHELL_EVENTS_WEBHOOK_URL=\n")
+    (etc / "notify-url").write_text("x\n")
+    (etc / "notify-url").chmod(0o644)
     out = install(tmp_path, "--verify")
     assert out.returncode == 6
-    assert "FAIL  notify.env root:root 0600" in out.stdout
+    assert "FAIL  notice credentials present, root:root 0600" in out.stdout
+    assert f"missing or not root:root 0600: {etc / 'notify-key'}" in out.stdout
     assert "FAIL  unit files equal to this checkout" in out.stdout
 
 
@@ -155,7 +194,10 @@ def test_event_core_units_match_the_core() -> None:
         "User=orca-control",
         "SupplementaryGroups=hardshell-ops-req",
         "ExecStart=/opt/hardshell-executor/venv/bin/hardshell events tick",
-        "EnvironmentFile=-/etc/hardshell-events/notify.env",
+        "LoadCredential=notify-url:/etc/hardshell-events/notify-url",
+        "LoadCredential=notify-key:/etc/hardshell-events/notify-key",
+        "LoadCredential=notify-deny-terms:/etc/hardshell-events/notify-deny-terms",
+        "InaccessiblePaths=-/run/docker.sock -/var/run/docker.sock",
         "SuccessExitStatus=4",
         "StateDirectory=hardshell-events",
         "ReadWritePaths=/var/spool/hardshell-ops/requests",
@@ -168,5 +210,9 @@ def test_event_core_units_match_the_core() -> None:
     # Pull model: no socket unit, nothing listens.
     assert not list(SYSTEMD.glob("hardshell-events.socket"))
     assert "ListenStream" not in service
+    # The notice settings never come from the environment.
+    for unit in ("hardshell-events.service", "hardshell-job@.service"):
+        text = (SYSTEMD / unit).read_text(encoding="utf-8")
+        assert "notify.env" not in text and "HARDSHELL_EVENTS_" not in text
     assert "OnUnitActiveSec=1min" in timer.splitlines()
     assert core.TICK_INTERVAL == 60

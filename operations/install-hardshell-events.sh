@@ -18,26 +18,28 @@
 #   sudo operations/install-hardshell-events.sh --disable [--dry-run]
 #
 # What the inert install does (idempotent):
-#   1. /etc/hardshell-events (root:root 0700) and notify.env.example (root:root 0600,
-#      placeholders only). It never writes notify.env: the owner creates it by hand.
+#   1. /etc/hardshell-events (root:root 0700) and the three notice credentials notify-url,
+#      notify-key, notify-deny-terms, created EMPTY (root:root 0600) if absent and never
+#      written after that: the owner fills them by hand (sudoedit). systemd hands them to the
+#      services with LoadCredential= (readable by the service user only while it runs).
 #   2. unit files: hardshell-events.service/.timer, hardshell-job@.service and one
 #      hardshell-job-<task>.timer per job, then daemon-reload. Nothing is enabled or
 #      started. hardshell-job@.service stays inert without /etc/hardshell-events/jobs.env.
 # With --enable only (after the inert checks pass):
 #   3. jobs.env (HARDSHELL_JOBS_DATA=DIR, root:root 0640) and the drop-in
 #      hardshell-job@.service.d/10-paths.conf (ReadWritePaths=DIR), daemon-reload.
-#   4. disable --now hardshell-autoremediate.timer (the event core replaces it; the opsd
-#      cooldown would refuse a double run anyway), then enable --now hardshell-events.timer
-#      and every job timer.
+#   4. record whether hardshell-autoremediate.timer was enabled (legacy-autoremediate.state,
+#      written once), disable --now it (the event core replaces it; the opsd cooldown would
+#      refuse a double run anyway), then enable --now hardshell-events.timer and every job timer.
 # With --disable only:
 #   disable --now the event core and job timers, stop a run in progress (hardshell-events.service,
 #   hardshell-job@*.service), enable --now hardshell-autoremediate.timer
-#   again if it is installed, delete the heartbeat groups from the Pushgateway (so
+#   again only if it was enabled before --enable (legacy-autoremediate.state), delete the heartbeat groups from the Pushgateway (so
 #   HardshellScheduleStale does not keep firing on old series) and remove jobs.env. Unit
-#   files, state (/var/lib/hardshell-events, /var/lib/hardshell-jobs) and notify.env stay.
+#   files, state (/var/lib/hardshell-events, /var/lib/hardshell-jobs) and the credentials stay.
 #
 # --verify is read-only: units equal to this checkout, /etc/hardshell-events root-owned and
-# not group/other-writable, notify.env (if present) root:root 0600, nothing in it readable
+# not group/other-writable, the notice credentials root:root 0600, nothing in it readable
 # by others, the venv has the events and jobs commands, and the state: inert (no timer
 # enabled or active, no jobs.env) or, with --enable, live (timers enabled and active,
 # jobs.env and the drop-in present, hardshell-autoremediate.timer off). Exit 6 on failure.
@@ -57,8 +59,8 @@ JOBS=(score-report feedback-queue feedback-filer evidence-pack upstream-metrics 
 UNIT_DIR=/etc/systemd/system
 ETC_DIR=/etc/hardshell-events
 JOBS_ENV=$ETC_DIR/jobs.env
-NOTIFY_ENV=$ETC_DIR/notify.env
-NOTIFY_EXAMPLE=$ETC_DIR/notify.env.example
+CREDENTIALS=(notify-url notify-key notify-deny-terms)
+LEGACY_STATE=$ETC_DIR/legacy-autoremediate.state
 VENV=/opt/hardshell-executor/venv
 REQUESTS_DIR=/var/spool/hardshell-ops/requests
 RUN_USER=orca-control
@@ -73,8 +75,7 @@ if [[ " $* " == *" --dry-run "* ]]; then
   UNIT_DIR="${EVENTS_INSTALL_UNIT_DIR:-$UNIT_DIR}"
   ETC_DIR="${EVENTS_INSTALL_ETC_DIR:-$ETC_DIR}"
   JOBS_ENV=$ETC_DIR/jobs.env
-  NOTIFY_ENV=$ETC_DIR/notify.env
-  NOTIFY_EXAMPLE=$ETC_DIR/notify.env.example
+  LEGACY_STATE=$ETC_DIR/legacy-autoremediate.state
 fi
 DROPIN_DIR=$UNIT_DIR/hardshell-job@.service.d
 DROPIN=$DROPIN_DIR/10-paths.conf
@@ -225,26 +226,18 @@ preflight() {
   fi
 }
 
-NOTIFY_EXAMPLE_TEXT='# Outbound notices of the event core and the job timers (docs/ops/event-core.md section 5).
-# Copy to notify.env, fill in, keep it root:root 0600. Never commit the values.
-#   sudo install -m 0600 -o root -g root /dev/null /etc/hardshell-events/notify.env
-#   sudoedit /etc/hardshell-events/notify.env
-# https anywhere, or http only to 127.0.0.1 / ::1; no user:password in the URL.
-#HARDSHELL_EVENTS_WEBHOOK_URL=
-# At least 16 characters; the receiver checks X-Hardshell-Signature (t=<unix>,v1=<hex>).
-#HARDSHELL_EVENTS_WEBHOOK_SECRET=
-# Optional: a root-only file of extra terms that must never leave the host (one per line).
-#HARDSHELL_EVENTS_DENY_TERMS_FILE='
-
 install_inert() {
-  step "1. $ETC_DIR (root:root 0700) and notify.env.example (placeholders only)"
+  step "1. $ETC_DIR (root:root 0700) and empty notice credentials (never filled here)"
   run install -d -m 0700 -o root -g root "$ETC_DIR"
-  printf '%s\n' "$NOTIFY_EXAMPLE_TEXT" | write_file "$NOTIFY_EXAMPLE" 0600
-  if [[ -e "$NOTIFY_ENV" ]]; then
-    echo "    $NOTIFY_ENV exists: left as it is"
-  else
-    echo "    $NOTIFY_ENV absent: notices stay queued in the state file until the owner creates it"
-  fi
+  local cred
+  for cred in "${CREDENTIALS[@]}"; do
+    if [[ -e "$ETC_DIR/$cred" ]]; then
+      echo "    $ETC_DIR/$cred exists: left as it is"
+    else
+      run install -m 0600 -o root -g root /dev/null "$ETC_DIR/$cred"
+    fi
+  done
+  echo "    empty notify-url: notices stay queued in the state file until the owner fills it"
 
   step "2. unit files (installed, NOT enabled) + daemon-reload"
   local name
@@ -272,6 +265,12 @@ enable_live() {
 
   step "4. stop $LEGACY_TIMER (replaced by the event core), enable the timers"
   if [[ -f "$UNIT_DIR/$LEGACY_TIMER" ]]; then
+    # Written once: a second --enable must not record "disabled" over the real prior state.
+    if [[ -e "$LEGACY_STATE" ]]; then
+      echo "    prior state of $LEGACY_TIMER already recorded: $(cat "$LEGACY_STATE")"
+    else
+      printf '%s\n' "$(legacy_prior_state)" | write_file "$LEGACY_STATE" 0600
+    fi
     run systemctl disable --now "$LEGACY_TIMER"
   else
     echo "    $LEGACY_TIMER not installed: nothing to stop"
@@ -293,11 +292,14 @@ disable_live() {
   # issue or opens a PR after the rollback, or pushes a heartbeat after it was deleted.
   step "stop a run in progress (event core, job instances)"
   run systemctl stop hardshell-events.service 'hardshell-job@*.service'
-  if [[ -f "$UNIT_DIR/$LEGACY_TIMER" ]]; then
-    step "start $LEGACY_TIMER again"
+  if [[ -f "$UNIT_DIR/$LEGACY_TIMER" && "$(cat "$LEGACY_STATE" 2>/dev/null)" == enabled ]]; then
+    step "start $LEGACY_TIMER again (it was enabled before --enable)"
     run systemctl enable --now "$LEGACY_TIMER"
+  else
+    echo "    $LEGACY_TIMER was not enabled before --enable (or not recorded): left off"
   fi
-  step "remove jobs.env (job units become inert again; state and notify.env stay)"
+  run rm -f "$LEGACY_STATE"
+  step "remove jobs.env (job units become inert again; state and the credentials stay)"
   run rm -f "$JOBS_ENV"
   step "delete the heartbeat groups from the Pushgateway (best effort)"
   for job in event-core "${JOBS[@]}"; do
@@ -334,14 +336,27 @@ etc_is_private() {
   [[ -z "$(find "$ETC_DIR" ! -user root -print -quit)" ]]
 }
 
-notify_env_ok() {
-  [[ -e "$NOTIFY_ENV" ]] || { echo "    $NOTIFY_ENV absent: notices stay queued"; return 0; }
-  [[ -f "$NOTIFY_ENV" && ! -L "$NOTIFY_ENV" ]] || return 1
-  [[ "$(stat -c '%U:%G %a' "$NOTIFY_ENV")" == "root:root 600" ]]
+credentials_ok() {
+  local cred path bad=0
+  for cred in "${CREDENTIALS[@]}"; do
+    path="$ETC_DIR/$cred"
+    # LoadCredential= fails the unit when a source is missing: all three must exist.
+    if [[ ! -f "$path" || -L "$path" || "$(stat -c '%U:%G %a' "$path")" != "root:root 600" ]]; then
+      echo "    missing or not root:root 0600: $path"
+      bad=1
+    fi
+  done
+  [[ "$bad" -eq 0 ]]
 }
 
-example_has_no_values() {
-  ! grep -Eq '^[A-Z_]+=.+' "$NOTIFY_EXAMPLE"
+legacy_prior_state() { # enabled | disabled
+  if [[ "$DRY_RUN" -eq 1 && -n "${EVENTS_INSTALL_LEGACY_STATE:-}" ]]; then
+    echo "$EVENTS_INSTALL_LEGACY_STATE" # test seam, dry-run only
+  elif systemctl is-enabled --quiet "$LEGACY_TIMER" 2>/dev/null; then
+    echo enabled
+  else
+    echo disabled
+  fi
 }
 
 timer_state() { # prints "enabled active" style words, never fails
@@ -388,8 +403,7 @@ verify() {
   step "verify ($([[ "$ENABLE" -eq 1 ]] && echo live || echo inert))"
   check "unit files equal to this checkout" same_as_checkout
   check "$ETC_DIR root-owned, nothing group/other-writable or other-readable" etc_is_private
-  check "notify.env root:root 0600 (or absent)" notify_env_ok
-  check "notify.env.example carries no values" example_has_no_values
+  check "notice credentials present, root:root 0600" credentials_ok
   check "venv has the events and jobs commands" venv_has_commands
   if [[ "$ENABLE" -eq 1 ]]; then
     check "event core and job timers enabled and active" all_timers_live
@@ -424,7 +438,7 @@ if [[ "$ENABLE" -eq 1 ]]; then
     FAILED=0
     check "unit files equal to this checkout" same_as_checkout
     check "$ETC_DIR root-owned, nothing group/other-writable or other-readable" etc_is_private
-    check "notify.env root:root 0600 (or absent)" notify_env_ok
+    check "notice credentials present, root:root 0600" credentials_ok
     if [[ "$FAILED" -ne 0 ]]; then
       echo "refusing to enable: fix the checks above first" >&2
       exit 6

@@ -18,9 +18,8 @@ Group=orca-control
 ExecStart=/opt/hardshell-executor/venv/bin/hardshell jobs run %i
 # HARDSHELL_JOBS_DATA (the bot's data directory), optional HARDSHELL_JOBS_REPO.
 EnvironmentFile=/etc/hardshell-events/jobs.env
-# Optional, root:root 0600: HARDSHELL_EVENTS_WEBHOOK_URL / _SECRET for job_failed and
-# review_due notices. systemd reads it before dropping privileges.
-EnvironmentFile=-/etc/hardshell-events/notify.env
+# No notifier credentials here: a job only queues its notices in
+# /var/lib/hardshell-jobs/outbox.json and hardshell-events.service sends them.
 Environment=HARDSHELL_PUSHGATEWAY_URL=http://127.0.0.1:9091
 # Exit 4 = the Stop Switch was engaged: not a unit failure (HardshellScheduleStale shows it).
 SuccessExitStatus=4
@@ -41,6 +40,8 @@ ProtectHome=true
 # state under the home's .config and .cache.
 ReadWritePaths=-/var/lib/orca-control/.config/gh -/var/lib/orca-control/.cache
 PrivateTmp=true
+# No way to the Docker API from here, even if a group membership would allow it.
+InaccessiblePaths=-/run/docker.sock -/var/run/docker.sock
 PrivateDevices=true
 ProtectKernelTunables=true
 ProtectKernelModules=true

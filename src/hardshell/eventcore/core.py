@@ -148,6 +148,7 @@ class EventCore:
     fetch: Callable[[str], list[dict[str, Any]]] = fetch_alertmanager
     stop: Callable[[], bool] = stop_engaged
     prometheus: str = fu.DEFAULT_PROMETHEUS
+    jobs_state: Path | None = None  # the job timers' outbox, sent from here
     query: Callable[[str, str], list[Any]] | None = None
     sink: notify.Sink | None = None
 
@@ -200,6 +201,8 @@ class EventCore:
             self._notices(state, now, result)
             if self.sink is not None and not self.dry_run and not result.stopped:
                 result.sent = self.sink.flush(state, now, state["counters"])
+                if self.jobs_state is not None:
+                    self._flush_jobs(state, now, result)
             else:
                 notify.trim_outbox(state, state["counters"])
             self._prune(state, now)
@@ -213,6 +216,19 @@ class EventCore:
                 for path in batch.consumed:
                     path.unlink(missing_ok=True)
         return result
+
+    def _flush_jobs(self, state: dict[str, Any], now: datetime, result: TickResult) -> None:
+        """The job timers only queue; their notices go out here, on the same ledger (one
+        6/h, 30/day budget and one dedupe window for both outboxes)."""
+        from hardshell.eventcore.jobs import flush_outbox
+
+        assert self.sink is not None and self.jobs_state is not None
+        try:
+            _, sent = flush_outbox(self.jobs_state, self.sink, now, ledger=state)
+        except OSError as exc:
+            result.errors.append(f"jobs outbox: {type(exc).__name__}")
+            return
+        result.sent += sent
 
     def _guarded(
         self,

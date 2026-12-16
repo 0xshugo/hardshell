@@ -96,7 +96,8 @@ def test_job_service_is_hardened_and_inert() -> None:
     for line in (
         "User=orca-control", "NoNewPrivileges=true", "ProtectSystem=strict", "ProtectHome=true",
         "CapabilityBoundingSet=", "ConditionPathExists=/etc/hardshell-events/jobs.env",
-        "EnvironmentFile=-/etc/hardshell-events/notify.env", "SuccessExitStatus=4",
+        "SuccessExitStatus=4",
+        "InaccessiblePaths=-/run/docker.sock -/var/run/docker.sock",
         "ExecStart=/opt/hardshell-executor/venv/bin/hardshell jobs run %i",
     ):  # fmt: skip
         assert re.search(rf"^{re.escape(line)}$", text, re.M), line
@@ -199,22 +200,67 @@ class Poster:
         return self.status
 
 
-def test_a_failed_notice_is_retried_by_the_next_flush(tmp_path: Path) -> None:
+def test_jobs_only_queue_and_the_event_core_sends_on_one_ledger(tmp_path: Path) -> None:
+    r = runner(tmp_path, FakeRun())
+    r.run_job("score-report")  # queues review_due, sends nothing itself
+    outbox = json.loads((r.state_dir / "outbox.json").read_text())["outbox"]
+    assert [(n["kind"], n["status"]) for n in outbox] == [("review_due", "queued")]
     poster = Poster(status=503)
     sink = notify.Sink(url="https://sink.invalid/x", post=poster)
-    r = runner(tmp_path, FakeRun(), sink=sink)
-    r.run_job("score-report")  # review_due, first send fails
-    assert len(poster.bodies) == 1
-    # A job without its own notice still flushes, and so does every event-core tick.
-    poster.status = 200
+    ledger: dict = {}
     later = WED + timedelta(minutes=5)
-    assert jobs.flush_outbox(r.state_dir, sink, later) == []
-    assert [b["kind"] for b in poster.bodies] == ["review_due", "review_due"]
-    outbox = json.loads((r.state_dir / "outbox.json").read_text())["outbox"]
-    assert [n["status"] for n in outbox] == ["sent"]
-    # Nothing queued: nothing sent, nothing rewritten.
-    assert jobs.flush_outbox(r.state_dir, sink, later) == []
+    queued, sent = jobs.flush_outbox(r.state_dir, sink, later, ledger=ledger)
+    assert (queued, sent) == ([], []) and len(poster.bodies) == 1
+    # The next flush (the next event-core tick) retries it.
+    poster.status = 200
+    _, sent = jobs.flush_outbox(r.state_dir, sink, later + timedelta(minutes=2), ledger=ledger)
+    assert len(sent) == 1 and len(ledger["sent_times"]) == 1
+    assert "sent_times" not in json.loads((r.state_dir / "outbox.json").read_text())
+    # Nothing queued: nothing sent.
+    assert jobs.flush_outbox(r.state_dir, sink, later, ledger=ledger) == ([], [])
     assert len(poster.bodies) == 2
+
+
+def test_events_and_jobs_share_the_hourly_limit(tmp_path: Path) -> None:
+    from tests import test_eventcore as base
+
+    r = runner(tmp_path, FakeRun(exits={"upstream_metrics.py": 1}))
+    r.run_job("upstream-metrics")  # queues job_failed
+    poster = Poster()
+    sink = notify.Sink(url="https://sink.invalid/x", post=poster)
+    spool = tmp_path / "spool"
+    for name in ("requests", "results"):
+        (spool / name).mkdir(parents=True)
+    core = base.make(tmp_path, spool, alertmanager=None, sink=sink, jobs_state=r.state_dir,
+                     clock=lambda: WED + timedelta(minutes=1))  # fmt: skip
+    # The event core already sent its 6 notices this hour.
+    sent = [notify.iso(WED - timedelta(minutes=m)) for m in range(notify.PER_HOUR)]
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "state.json").write_text(
+        json.dumps({"schema": "hardshell.events/v1", "sent_times": sent})
+    )
+    res = core.tick()
+    assert res.sent == [] and poster.bodies == []
+    outbox = json.loads((r.state_dir / "outbox.json").read_text())["outbox"]
+    assert [n["status"] for n in outbox] == ["queued"]  # waits for the next window
+
+
+def test_children_never_get_the_notifier_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", "/run/credentials/x")
+    monkeypatch.setenv("HARDSHELL_EVENTS_WEBHOOK_URL", "https://sink.invalid/x")
+    envs: list[dict] = []
+
+    class Spy(FakeRun):
+        def __call__(self, argv: list[str], **kw) -> subprocess.CompletedProcess:
+            envs.append(kw["env"])
+            return super().__call__(argv, **kw)
+
+    runner(tmp_path, Spy()).run_job("evidence-pack")
+    assert envs and all("CREDENTIALS_DIRECTORY" not in e for e in envs)
+    assert not any(k.startswith("HARDSHELL_EVENTS_") for e in envs for k in e)
+    assert all("PATH" in e for e in envs)
 
 
 def test_jobs_share_one_checkout_lock(tmp_path: Path) -> None:

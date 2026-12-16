@@ -342,7 +342,7 @@ pq 'hardshell_job_last_exit_code{job="hardshell_jobs"}'
 ### HardshellEventNotifyFailing
 
 event core の外部通知（失敗・新規 critical・慢性化・承認待ち）が送れていない。`kind="failing"` は受け手が
-エラーを返し続けている、`kind="sink_misconfigured"` は `/etc/hardshell-events/notify.env` の URL か署名鍵を
+エラーを返し続けている、`kind="sink_misconfigured"` は `/etc/hardshell-events/notify-*` の URL・署名鍵・deny 語を
 event core が拒否した（値は表示しない）。通知はキューに残り、24 時間で破棄される。
 
 ### HostHealthPushStale

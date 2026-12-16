@@ -58,7 +58,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   `hardshell-events.service/.timer` (every minute), `hardshell-job@.service` and the job timers
   inert; `--enable --data-dir DIR` writes the job settings, stops
   `hardshell-autoremediate.timer` and enables the timers; `--verify` checks the inert or live
-  state and the permissions of `/etc/hardshell-events/notify.env`; `--disable` rolls back.
+  state and the notice credentials (`/etc/hardshell-events/notify-*`, root:root 0600,
+  passed with `LoadCredential=`); `--disable` rolls back and restores
+  `hardshell-autoremediate.timer` only if it was enabled before.
   Operator steps: docs/ops/event-core.md §10.
 - **Event core (`hardshell events tick`, inert until enabled)** (2026-12-16): pulls the active
   alerts from Alertmanager over loopback (no listening socket) and reads an inbox of webhook-v4

@@ -2,10 +2,13 @@
 
 docs/ops/event-core.md section 5. Rules:
 
-- The address and the signing key come from the environment, which systemd fills from a
-  root-only file (``/etc/hardshell-events/notify.env``). Neither is ever logged or stored.
-  ``https://`` anywhere, or ``http://`` to loopback only; no credentials in the URL; no
-  redirects followed.
+- The address, the signing key and the optional deny terms are systemd credentials
+  (``LoadCredential=`` from root-only files in ``/etc/hardshell-events``), read from
+  ``$CREDENTIALS_DIRECTORY`` by the notifier only: never from the environment, so child
+  processes (git, gh, the job scripts) do not inherit them. Neither is logged or stored.
+  A credential that cannot be read refuses the sink (nothing is sent, the tick goes on,
+  ``hardshell_events_outbox{kind="sink_misconfigured"}``). ``https://`` anywhere, or
+  ``http://`` to loopback only; no credentials in the URL; no redirects followed.
 - The payload is rebuilt from the event through an allowlist (``hardshell.feedback.redact``):
   fixed keys, each value checked for its kind, and the summary rendered from a fixed template
   and checked as text. Labels, container names, paths and the check reference never leave.
@@ -41,9 +44,15 @@ from hardshell.feedback import redact as r
 from hardshell.feedback.files import iso, parse_time
 
 NOTICE_SCHEMA = "hardshell.event-notice/v1"
-URL_ENV = "HARDSHELL_EVENTS_WEBHOOK_URL"
-KEY_ENV = "HARDSHELL_EVENTS_WEBHOOK_SECRET"
-DENY_TERMS_ENV = "HARDSHELL_EVENTS_DENY_TERMS"
+# systemd credential names (LoadCredential=<name>:/etc/hardshell-events/<name>).
+CRED_URL = "notify-url"
+CRED_KEY = "notify-key"
+CRED_DENY_TERMS = "notify-deny-terms"
+CRED_DIR_ENV = "CREDENTIALS_DIRECTORY"
+CRED_MAX = 64 * 1024
+# Never passed to a child process (see child_env).
+SECRET_ENV_PREFIXES = ("HARDSHELL_EVENTS_",)
+SECRET_ENV_NAMES = frozenset({CRED_DIR_ENV})
 MIN_KEY_LEN = 16
 PER_HOUR = 6
 PER_DAY = 30
@@ -273,22 +282,44 @@ class Sink:
     deny_terms: tuple[str, ...] = field(default_factory=tuple)
 
     @classmethod
-    def from_env(cls, stop: Callable[[], bool]) -> Sink:
-        """Read the sink from the environment. A bad value raises; the caller reports it."""
-        url = os.environ.get(URL_ENV) or None
-        key_text = os.environ.get(KEY_ENV) or ""
+    def load(cls, stop: Callable[[], bool], directory: Path | None = None) -> Sink:
+        """Read the sink from the systemd credentials. A bad or unreadable one raises
+        ``SinkMisconfigured`` (fail closed: nothing is sent); the caller reports it."""
+        if directory is None:
+            env = os.environ.get(CRED_DIR_ENV)
+            directory = Path(env) if env else None
+        if directory is None:
+            return cls(url=None, stop=stop)  # a manual run: notices stay queued
+        url = _credential(directory, CRED_URL) or None
+        key_text = _credential(directory, CRED_KEY)
         if url is not None:
             check_url(url)
         if key_text and len(key_text) < MIN_KEY_LEN:
             raise SinkMisconfigured("key too short")
-        deny_file = os.environ.get(DENY_TERMS_ENV)
-        terms = r.load_deny_terms(Path(deny_file)) if deny_file else ()
+        terms_text = _credential(directory, CRED_DENY_TERMS, strip=False)
+        terms = tuple(
+            line.strip()
+            for line in terms_text.splitlines()
+            if line.strip() and not line.strip().startswith("#") and len(line.strip()) >= 3
+        )
         return cls(url=url, key=key_text.encode() or None, stop=stop, deny_terms=terms)
 
-    def flush(self, state: dict[str, Any], now: datetime, counters: dict[str, int]) -> list[str]:
-        """Send what is due; returns ``"<kind>:<dedupe>"`` of each sent notice."""
-        sent_log: dict[str, str] = state.setdefault("sent", {})
-        times: list[str] = state.setdefault("sent_times", [])
+    def flush(
+        self,
+        state: dict[str, Any],
+        now: datetime,
+        counters: dict[str, int],
+        ledger: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Send what is due; returns ``"<kind>:<dedupe>"`` of each sent notice.
+
+        ``ledger`` holds the dedupe log and the send times (default: ``state``). The event
+        core passes its own state for the jobs outbox too, so both share one 6/h, 30/day
+        budget and one dedupe window.
+        """
+        book = state if ledger is None else ledger
+        sent_log: dict[str, str] = book.setdefault("sent", {})
+        times: list[str] = book.setdefault("sent_times", [])
         day_ago = now - timedelta(days=1)
         times[:] = [t for t in times if parse_time(t) >= day_ago]
         for key in [k for k, t in sent_log.items() if parse_time(t) < day_ago]:
@@ -368,6 +399,34 @@ def trim_outbox(state: dict[str, Any], counters: dict[str, int]) -> None:
     for entry in queued[:excess]:
         entry["status"] = "dropped"
         _bump(counters, "notify_dropped")
+
+
+def _credential(directory: Path, name: str, *, strip: bool = True) -> str:
+    """One credential file; absent is empty, unreadable or oversized refuses the sink."""
+    path = directory / name
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(CRED_MAX + 1)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        raise SinkMisconfigured(f"{name} unreadable") from exc
+    if len(data) > CRED_MAX:
+        raise SinkMisconfigured(f"{name} too large")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SinkMisconfigured(f"{name} not text") from exc
+    return text.strip() if strip else text
+
+
+def child_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment for a child process, without anything the notifier may read."""
+    env = dict(os.environ if base is None else base)
+    for name in list(env):
+        if name in SECRET_ENV_NAMES or name.startswith(SECRET_ENV_PREFIXES):
+            del env[name]
+    return env
 
 
 def failing(state: dict[str, Any]) -> int:

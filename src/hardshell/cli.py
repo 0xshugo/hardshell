@@ -1041,7 +1041,7 @@ def events_tick_command(
     started = datetime.now(UTC)
     sink_error = False
     try:
-        sink = Sink.from_env(stop=stop_engaged)
+        sink = Sink.load(stop=stop_engaged)
     except SinkMisconfigured as exc:
         # Never echo the value: only that it was refused.
         typer.echo(f"notification sink refused ({exc}); notices stay queued", err=True)
@@ -1052,6 +1052,7 @@ def events_tick_command(
         alertmanager=alertmanager or None,
         report=report,
         early_warning=early_warning,
+        jobs_state=jobs_state,
         dry_run=dry_run,
         sink=sink,
     )
@@ -1061,14 +1062,6 @@ def events_tick_command(
         typer.echo(f"event core refused: {exc}", err=True)
         raise typer.Exit(78) from exc
     result.sink_error = sink_error
-    if not dry_run and not result.stopped and sink is not None:
-        # The job timers run once a day; their failed notices are retried from here.
-        from hardshell.eventcore.jobs import flush_outbox
-
-        try:
-            flush_outbox(jobs_state, sink, datetime.now(UTC))
-        except OSError as exc:
-            result.errors.append(f"jobs outbox: {type(exc).__name__}")
     typer.echo(json.dumps(result.as_dict(), ensure_ascii=False))
     if not dry_run:
         body = heartbeat_metrics(state_dir, result, started=started, now=datetime.now(UTC))
@@ -1145,23 +1138,17 @@ def jobs_run_command(
     import os
 
     from hardshell.eventcore.jobs import DATA_ENV, DEFAULT_REPO, JOBS, REPO_ENV, JobRunner, push
-    from hardshell.eventcore.notify import Sink, SinkMisconfigured
-    from hardshell.eventcore.stopswitch import stop_engaged
 
     if task not in JOBS:
         typer.echo(f"unknown task; one of: {', '.join(JOBS)}", err=True)
         raise typer.Exit(2)
-    try:
-        sink = Sink.from_env(stop=stop_engaged)
-    except SinkMisconfigured as exc:
-        typer.echo(f"notification sink refused ({exc}); notices stay queued", err=True)
-        sink = None
     data = os.environ.get(DATA_ENV)
+    # Jobs only queue their notices; the event core sends them (one shared rate limit),
+    # so the job units hold no notifier credentials at all.
     runner = JobRunner(
         state_dir=state_dir,
         data_dir=Path(data) if data else None,
         repo=os.environ.get(REPO_ENV) or DEFAULT_REPO,
-        sink=sink,
     )
     result = runner.run_job(task)
     typer.echo(json.dumps(result.__dict__, ensure_ascii=False))

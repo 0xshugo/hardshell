@@ -16,9 +16,12 @@ User=orca-control
 Group=orca-control
 SupplementaryGroups=hardshell-ops-req
 ExecStart=/opt/hardshell-executor/venv/bin/hardshell events tick
-# Optional, root:root 0600: HARDSHELL_EVENTS_WEBHOOK_URL / _SECRET. systemd reads it
-# before dropping privileges; without it notices stay queued in the state file.
-EnvironmentFile=-/etc/hardshell-events/notify.env
+# Notice settings as systemd credentials (root:root 0600 files, created empty by the
+# installer): read by the notifier from $CREDENTIALS_DIRECTORY only, never put in the
+# environment, so child processes (git, gh, job scripts) do not inherit them.
+LoadCredential=notify-url:/etc/hardshell-events/notify-url
+LoadCredential=notify-key:/etc/hardshell-events/notify-key
+LoadCredential=notify-deny-terms:/etc/hardshell-events/notify-deny-terms
 Environment=HARDSHELL_PUSHGATEWAY_URL=http://127.0.0.1:9091
 # Exit 4 = the Stop Switch was engaged: not a unit failure (HardshellScheduleStale shows it).
 SuccessExitStatus=4
@@ -38,6 +41,8 @@ ReadWritePaths=/var/spool/hardshell-ops/requests
 # The job timers' outbox: their failed notices are retried from here every minute.
 ReadWritePaths=-/var/lib/hardshell-jobs
 PrivateTmp=true
+# No way to the Docker API from here, even if a group membership would allow it.
+InaccessiblePaths=-/run/docker.sock -/var/run/docker.sock
 PrivateDevices=true
 ProtectKernelTunables=true
 ProtectKernelModules=true

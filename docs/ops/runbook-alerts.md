@@ -388,11 +388,11 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **診断**:
   ```bash
   hardshell events status
-  stat -c '%U:%G %a %n' /etc/hardshell-events/notify.env
+  ls -l /etc/hardshell-events/
   pq 'hardshell_events_outbox{job="hardshell_jobs"}'
   ```
-- **原因**: 受け手（Orca の常設 webhook automation）の停止・URL の変更、署名鍵の不一致（受け手が 401）、`notify.env` の権限やスキーム（https 以外、または loopback 以外の http）の誤り。
-- **修正**: `notify.env` は秘密情報なので Shugo が直す（root:root 0600）。受け手側の再設定も Shugo。bot は値を見ない。
+- **原因**: 受け手（Orca の常設 webhook automation）の停止・URL の変更、署名鍵の不一致（受け手が 401）、`/etc/hardshell-events/notify-*` の欠落・権限・読めない内容、スキーム（https 以外、または loopback 以外の http）の誤り。
+- **修正**: `notify-url` / `notify-key` / `notify-deny-terms` は秘密情報なので Shugo が直す（root:root 0600、`sudoedit`）。受け手側の再設定も Shugo。bot は値を見ない。
 - **Tier**: 0 / 2
 - **誤検知**: 受け手の一時障害は再送（1〜60 分のバックオフ）で解消すれば 30 分以内に消える。
 

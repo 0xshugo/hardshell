@@ -285,5 +285,5 @@ groups:
             The event core keeps notices queued but cannot send them: the receiver fails or
             the notification settings were refused. Failures after retries and approvals are
             not reaching anyone outside the host. Check `hardshell events status` and the
-            permissions of /etc/hardshell-events/notify.env (root:root 0600).
+            credential files /etc/hardshell-events/notify-* (root:root 0600).
             Runbook: docs/ops/monitoring.md#hardshelleventnotifyfailing
