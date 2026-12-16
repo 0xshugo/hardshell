@@ -62,12 +62,14 @@ def test_restart_that_does_not_help_is_retried_once_after_the_cooldown_then_give
     core.tick()
     event = only_event(tmp_path)
     assert event["state"] == "waiting_retry" and event["outcome"] == "verify_failed"
-    # The retry waits for the ops queue's 24 h cooldown from the first request.
-    assert event["next_check_at"] == "2026-12-17T03:00:00Z"
+    # The retry waits for the ops queue's 24 h cooldown from the runner's start (03:01),
+    # plus a margin, not from our submission.
+    assert event["ran_at"] == "2026-12-16T03:01:00Z"
+    assert event["next_check_at"] == "2026-12-17T03:06:00Z"
     clock.advance(hours=23)
     core.tick()
     assert requests(spool) == []
-    clock.advance(hours=1)
+    clock.advance(hours=1, minutes=6)
     core.tick()
     ((second, _),) = requests(spool)
     assert only_event(tmp_path)["attempts"] == 2
@@ -84,6 +86,28 @@ def test_restart_that_does_not_help_is_retried_once_after_the_cooldown_then_give
     # When it finally clears, the person who was told hears that too.
     alerts.current = []
     assert kinds(core.tick()) == ["resolved"]
+
+
+def test_a_retry_that_meets_the_cooldown_is_not_an_attempt(tmp_path: Path, spool: Path) -> None:
+    alerts, clock = Alerts(), Clock()
+    alerts.current = [alert("AppRestartLoop", "warning", container=POSTIZ)]
+    core = make(tmp_path, spool, alerts=alerts, clock=clock)
+    core.tick()
+    ((first, _),) = requests(spool)
+    answer(spool, first, "error", "exit_1", {"ok": False, "stage": "restart"})
+    core.tick()
+    clock.advance(hours=25)
+    core.tick()
+    ((second, _),) = requests(spool)
+    answer(spool, second, "rejected", "cooldown", None)
+    clock.advance(minutes=1)
+    res = core.tick()
+    event = only_event(tmp_path)
+    assert event["state"] == "waiting_retry" and event["attempts"] == 1
+    assert event["outcome"] == "not_run:cooldown" and res.given_up == []
+    clock.advance(hours=1)
+    core.tick()
+    assert len(requests(spool)) == 1  # asked again; the second try is still to come
 
 
 def test_alert_that_clears_before_the_verify_time_resolves(tmp_path: Path, spool: Path) -> None:
@@ -111,7 +135,7 @@ def test_failed_run_is_retried_then_given_up(tmp_path: Path, spool: Path) -> Non
         ((request_id, _),) = requests(spool)
         answer(spool, request_id, "error", "exit_1", {"ok": False, "stage": "verify_failed"})
         res = core.tick()
-        clock.advance(hours=24)
+        clock.advance(hours=25)  # past the cooldown from the runner's start
     event = only_event(tmp_path)
     assert event["state"] == "given_up" and event["attempts"] == 2
     assert kinds(res) == ["remediation_failed"]
@@ -297,6 +321,7 @@ def test_same_registration_twice_is_one_check(tmp_path: Path, spool: Path) -> No
         {"alert": "X"},  # alert does not belong to opsq-ok
         {"ref": "line\nbreak"},
         {"created_at": "today"},
+        {"created_at": "2026-99-99T00:00:00Z"},
     ],
 )
 def test_parse_check_rejects(change: dict) -> None:
@@ -313,9 +338,15 @@ def test_invalid_registration_in_the_inbox_is_dropped(tmp_path: Path, spool: Pat
     inbox = tmp_path / "state" / "inbox"
     inbox.mkdir(parents=True)
     (inbox / "bad.json").write_text(json.dumps({"schema": fu.CHECK_SCHEMA, "kind": "rm"}))
+    bad_date = {"schema": fu.CHECK_SCHEMA, "kind": "opsq-ok", "request": "req-000001",
+                "after": 60, "every": 300, "tries": 1,
+                "created_at": "2026-99-99T00:00:00Z"}  # fmt: skip
+    (inbox / "date.json").write_text(json.dumps(bad_date))
     core.tick()
     st = state(tmp_path)
-    assert st["events"] == {} and st["counters"]["inbox_rejected"] == 1
+    assert st["events"] == {} and st["counters"]["inbox_rejected"] == 2
+    assert list(inbox.iterdir()) == []  # consumed, so the next tick does not trip on it
+    core.tick()
 
 
 def test_cli_rejects_bad_durations(tmp_path: Path) -> None:

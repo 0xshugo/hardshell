@@ -20,7 +20,7 @@ from typing import Any
 
 import httpx
 
-from hardshell.feedback.files import read_json
+from hardshell.feedback.files import parse_time, read_json
 from hardshell.opsq.autoremediate import parse_helper_report
 from hardshell.opsq.client import ClientError, ResultNotFoundError, read_result
 from hardshell.opsq.verbs import valid_request_id
@@ -130,6 +130,10 @@ def parse_check(payload: Any) -> CheckSpec:
     created = payload.get("created_at")
     if not isinstance(created, str) or not _TIME.match(created):
         raise CheckInvalid("created_at")
+    try:  # the pattern lets 2026-99-99 through; the calendar does not
+        parse_time(created)
+    except ValueError as exc:
+        raise CheckInvalid("created_at") from exc
     spec: dict[str, Any] = {
         "kind": kind,
         "after": _int(payload, "after", MIN_AFTER, MAX_AFTER),

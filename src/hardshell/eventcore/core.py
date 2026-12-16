@@ -62,6 +62,8 @@ _CASE_ID = re.compile(r"^[0-9a-f]{8,64}$")
 TICK_INTERVAL = 60  # seconds; the timer's period (the watchdog's expected interval)
 RESULT_TIMEOUT = 30 * 60  # no result this long after a request -> no_result
 NOT_RUN_RETRY = 10 * 60  # a request that did not run is asked again after this
+COOLDOWN_MARGIN = 5 * 60  # a retry waits this much past the runner's own cooldown
+COOLDOWN_RECHECK = 60 * 60  # a retry refused by the cooldown is asked again after this
 SUBMIT_ERRORS_MAX = 3
 REPORT_WAIT = 48 * 3600  # runner residue: wait this long for a daily report after the run
 KEEP_CLOSED = 30 * 86_400
@@ -467,7 +469,7 @@ class EventCore:
         """
         if event["route"] == rt.RUNNER_RESIDUE_ROUTE.name:
             report_at = event.get("report_at")
-            ran_at = parse_time(event["request_at"])
+            ran_at = parse_time(event.get("ran_at") or event["request_at"])
             if not report_at or parse_time(report_at) <= ran_at:
                 if (now - ran_at).total_seconds() < REPORT_WAIT:
                     event["next_check_at"] = iso(now + timedelta(hours=1))
@@ -589,6 +591,20 @@ class EventCore:
             event["outcome"] = f"not_run:{reason if reason in RETRY_REASONS else 'runner_busy'}"
             self._log(event, now, f"not run ({event['outcome']}), retry later")
             return
+        if reason == "cooldown" and event["attempts"] > 1:
+            # A retry that met our own first run's cooldown: nothing ran, wait for it to end.
+            event["attempts"] -= 1
+            event["state"] = "waiting_retry"
+            event["request_id"] = None
+            event["outcome"] = "not_run:cooldown"
+            event["next_check_at"] = iso(now + timedelta(seconds=COOLDOWN_RECHECK))
+            self._log(event, now, "retry met the cooldown; asking again later")
+            return
+        # The runner's start, not our submission: its cooldown counts from there.
+        try:
+            event["ran_at"] = iso(parse_time(res.get("started_at")))
+        except ValueError:
+            event["ran_at"] = iso(now)
         if reason == "cooldown":
             # The same target ran within 24 h through another path: verify instead.
             self._ran(state, event, now, "cooldown", None, result)
@@ -642,8 +658,9 @@ class EventCore:
         if event["attempts"] >= event["max_attempts"]:
             self._give_up(state, event, now, outcome, result)
             return
-        ran_at = parse_time(event["request_at"]) if event.get("request_at") else now
-        retry_at = max(now, ran_at + timedelta(seconds=route.cooldown))
+        ran = event.get("ran_at") or event.get("request_at")
+        ran_at = parse_time(ran) if ran else now
+        retry_at = max(now, ran_at + timedelta(seconds=route.cooldown + COOLDOWN_MARGIN))
         event["state"] = "waiting_retry"
         event["outcome"] = outcome
         event["request_id"] = None
