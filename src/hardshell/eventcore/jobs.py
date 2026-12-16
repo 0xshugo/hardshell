@@ -98,7 +98,18 @@ JOBS: dict[str, Job] = {
         Job(
             "feedback-filer",
             DAY,
-            (("{py}", "-I", f"{S}/feedback/filer.py", "--queue", QUEUE, "--apply"),),
+            (
+                (
+                    "{py}",
+                    "-I",
+                    f"{S}/feedback/filer.py",
+                    "--queue",
+                    QUEUE,
+                    "--log",
+                    "{data}/feedback/filer.log",
+                    "--apply",
+                ),
+            ),
             after="feedback-queue",
         ),
         Job(
@@ -181,6 +192,10 @@ class JobRunner:
     def checkout(self) -> Path:
         return self.state_dir / "checkout"
 
+    @property
+    def checkout_lock(self) -> Path:
+        return self.state_dir / "checkout.state"
+
     def _status_path(self, task: str) -> Path:
         return self.state_dir / "status" / f"{task}.json"
 
@@ -205,6 +220,10 @@ class JobRunner:
                 result.outcome = "skipped_day"  # not this task's day: nothing due
             elif job.after and not self._succeeded_today(job.after, started):
                 result.exit_code, result.outcome = 3, "dependency"
+            elif job.needs_checkout:
+                # One clone for every task: sync and scripts never overlap across tasks.
+                with locked(self.checkout_lock):
+                    self._steps(job, result)
             else:
                 self._steps(job, result)
             if result.outcome in ("ok", "skipped_day"):
@@ -279,43 +298,19 @@ class JobRunner:
     # --------------------------------------------------------------- notices
     def _queue_notices(self, job: Job, result: JobResult, started: datetime) -> None:
         """job_failed after a failure, review_due after a success; sent through the sink."""
-        if result.outcome in ("stopped", "skipped_day"):
-            return
         entries = []
         day = started.astimezone(JST).date().isoformat()
-        if result.outcome == "ok" and job.review is not None:
+        if result.outcome in ("stopped", "skipped_day"):
+            pass
+        elif result.outcome == "ok" and job.review is not None:
             subject = job.review(started)
             entries.append(("review_due", f"{subject}:{day}", {"subject": subject}))
         elif result.outcome != "ok":
             entries.append(("job_failed", f"{job.name}:{day}", {"outcome": "job_failed"}))
-        if not entries:
+        if not entries and self.sink is None:
             return
-        path = self.state_dir / "outbox.json"
-        with locked(path):
-            try:
-                state = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                state = {}
-            state.setdefault("events", {})
-            state.setdefault("outbox", [])
-            counters = state.setdefault("counters", {})
-            for kind, key, extra in entries:
-                dedupe = notify_key(kind, key)
-                if any(n["dedupe_key"] == dedupe for n in state["outbox"]):
-                    continue
-                state["outbox"].append(
-                    {"kind": kind, "event_id": None, "dedupe_key": dedupe, "task": job.name,
-                     "created_at": iso(self.now()), "status": "queued", "tries": 0, **extra}
-                )  # fmt: skip
-                result.notices.append(f"{kind}:{dedupe}")
-            if self.sink is not None:
-                self.sink.flush(state, self.now(), counters)
-            cutoff = self.now() - timedelta(days=30)
-            state["outbox"] = [
-                n for n in state["outbox"]
-                if n["status"] == "queued" or parse_time(n["created_at"]) >= cutoff
-            ]  # fmt: skip
-            write_atomic(path, json.dumps(state, indent=1, sort_keys=True))
+        added = flush_outbox(self.state_dir, self.sink, self.now(), add=entries, task=job.name)
+        result.notices.extend(added)
 
     def metrics(self, task: str, result: JobResult) -> str:
         status = self.status(task)
@@ -328,6 +323,55 @@ class JobRunner:
             duration=float(status.get("last_duration", 0.0)),
             stop_switch=result.outcome == "stopped",
         )
+
+
+def flush_outbox(
+    state_dir: Path,
+    sink: notify.Sink | None,
+    now: datetime,
+    *,
+    add: Sequence[tuple[str, str, dict[str, Any]]] = (),
+    task: str = "",
+) -> list[str]:
+    """Queue ``add`` and send what is due from the jobs outbox; returns the queued keys.
+
+    Every job run flushes, and so does every event-core tick (once a minute), so a notice
+    whose first send failed is retried on the sink's minute backoff, not a day later.
+    """
+    path = state_dir / "outbox.json"
+    if not add and not path.exists():
+        return []
+    queued: list[str] = []
+    with locked(path):
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            state = {}
+        except (OSError, ValueError):
+            return []  # never overwrite an outbox that cannot be read
+        state.setdefault("events", {})
+        state.setdefault("outbox", [])
+        counters = state.setdefault("counters", {})
+        for kind, key, extra in add:
+            dedupe = notify_key(kind, key)
+            if any(n["dedupe_key"] == dedupe for n in state["outbox"]):
+                continue
+            state["outbox"].append(
+                {"kind": kind, "event_id": None, "dedupe_key": dedupe, "task": task,
+                 "created_at": iso(now), "status": "queued", "tries": 0, **extra}
+            )  # fmt: skip
+            queued.append(f"{kind}:{dedupe}")
+        if not add and not any(n.get("status") == "queued" for n in state["outbox"]):
+            return []
+        if sink is not None:
+            sink.flush(state, now, counters)
+        cutoff = now - timedelta(days=30)
+        state["outbox"] = [
+            n for n in state["outbox"]
+            if n["status"] == "queued" or parse_time(n["created_at"]) >= cutoff
+        ]  # fmt: skip
+        write_atomic(path, json.dumps(state, indent=1, sort_keys=True))
+    return queued
 
 
 def notify_key(kind: str, key: str) -> str:

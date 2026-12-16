@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import re
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -61,6 +63,8 @@ def test_job_table_keeps_the_scripts_own_limits() -> None:
     flat = [" ".join(step) for job in jobs.JOBS.values() for step in job.steps]
     filer = next(s for s in flat if "filer.py" in s)
     assert filer.endswith("--apply")
+    # The log goes to the writable data dir, not $HOME (ProtectSystem=strict).
+    assert "--log {data}/feedback/filer.log" in filer
     for forbidden in ("--max", "--daily-max", "--stop-file", "--write", "--merge"):
         assert not any(forbidden in s.split() for s in flat), forbidden
     assert not any("/home/shugo" in s for s in flat)
@@ -186,12 +190,52 @@ def test_release_prep_stops_after_a_failed_dry_run(tmp_path: Path) -> None:
 
 
 class Poster:
-    def __init__(self) -> None:
+    def __init__(self, status: int = 200) -> None:
         self.bodies: list[dict] = []
+        self.status = status
 
     def __call__(self, url: str, body: bytes, headers: dict) -> int:
         self.bodies.append(json.loads(body))
-        return 200
+        return self.status
+
+
+def test_a_failed_notice_is_retried_by_the_next_flush(tmp_path: Path) -> None:
+    poster = Poster(status=503)
+    sink = notify.Sink(url="https://sink.invalid/x", post=poster)
+    r = runner(tmp_path, FakeRun(), sink=sink)
+    r.run_job("score-report")  # review_due, first send fails
+    assert len(poster.bodies) == 1
+    # A job without its own notice still flushes, and so does every event-core tick.
+    poster.status = 200
+    later = WED + timedelta(minutes=5)
+    assert jobs.flush_outbox(r.state_dir, sink, later) == []
+    assert [b["kind"] for b in poster.bodies] == ["review_due", "review_due"]
+    outbox = json.loads((r.state_dir / "outbox.json").read_text())["outbox"]
+    assert [n["status"] for n in outbox] == ["sent"]
+    # Nothing queued: nothing sent, nothing rewritten.
+    assert jobs.flush_outbox(r.state_dir, sink, later) == []
+    assert len(poster.bodies) == 2
+
+
+def test_jobs_share_one_checkout_lock(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    class Spy(FakeRun):
+        def __call__(self, argv: list[str], **kw) -> subprocess.CompletedProcess:
+            lock = tmp_path / "jobs" / ".checkout.state.lock"
+            if lock.exists():
+                fd = os.open(lock, os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    seen.append("free")
+                except BlockingIOError:
+                    seen.append("held")
+                finally:
+                    os.close(fd)
+            return super().__call__(argv, **kw)
+
+    runner(tmp_path, Spy()).run_job("evidence-pack")
+    assert seen and set(seen) == {"held"}  # sync and the script run under the lock
 
 
 def test_failure_sends_job_failed_once_a_day(tmp_path: Path) -> None:

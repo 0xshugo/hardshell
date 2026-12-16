@@ -1022,6 +1022,9 @@ def events_tick_command(
         Path,
         typer.Option("--early-warning", help="Shared early-warning report (actionable cases)"),
     ] = Path("/var/lib/hardshell-shared/early-warning.json"),
+    jobs_state: Annotated[
+        Path, typer.Option("--jobs-state", help="Job timers' state (their notices are retried)")
+    ] = Path("/var/lib/hardshell-jobs"),
     spool: _SpoolOption = _OPS_SPOOL,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Decide, but request, save and send nothing")
@@ -1058,6 +1061,14 @@ def events_tick_command(
         typer.echo(f"event core refused: {exc}", err=True)
         raise typer.Exit(78) from exc
     result.sink_error = sink_error
+    if not dry_run and not result.stopped and sink is not None:
+        # The job timers run once a day; their failed notices are retried from here.
+        from hardshell.eventcore.jobs import flush_outbox
+
+        try:
+            flush_outbox(jobs_state, sink, datetime.now(UTC))
+        except OSError as exc:
+            result.errors.append(f"jobs outbox: {type(exc).__name__}")
     typer.echo(json.dumps(result.as_dict(), ensure_ascii=False))
     if not dry_run:
         body = heartbeat_metrics(state_dir, result, started=started, now=datetime.now(UTC))
