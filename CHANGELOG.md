@@ -50,6 +50,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **early-warning: KEV promotion and a daily notify tier** (2026-12-16, owner decision): a case whose CVE is
+  in the CISA KEV catalog (`intel/kev.py` `fetch_kev_catalog`, cached under `build/state/kev`) becomes
+  `actionable`/`P1` even when its exposure is local, with `kev: true`, `kev_date_added` and `kev_listed` in
+  the reason; only cases with valid evidence are promoted. A catalog older than 48 hours (or missing) promotes
+  nothing and raises the feed gap `kev_stale_or_missing`. EPSS does not promote. Separately, `potentially_affected`
+  cases with `exposure == "public"` and any severity except low/minor go to Discord as one notice per day
+  (`deliver_early_warning_notify_tier`, own state file, deduplicated by `case_id`, at most 8 listed); they stay
+  `potentially_affected`, never reach the HIGH delivery and do not fire `HardshellActionableCase`. The report
+  gains `notify_tier`.
+
 - **Optional Claude Haiku 5.5 fallback, off by default** (2026-12-15): used only for `uncertain`
   cases when the local LLM is unavailable or does not answer (timeout or HTTP error). Needs
   `providers.haiku.enabled: true` in the budget policy and your own `ANTHROPIC_API_KEY`; daily and

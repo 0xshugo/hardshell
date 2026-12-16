@@ -32,6 +32,7 @@ KNOWN_REASONS = frozenset(
         "embedded_nginx_in_non_nginx_image",
         "distro_package_unfixed",
         "local_bind_reachable_via_tunnel",
+        "kev_listed",
     }
 )
 

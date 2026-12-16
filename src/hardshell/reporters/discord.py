@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -343,6 +343,123 @@ async def notify_early_warning(
         report, hostname, state_path=state_path, webhook_url=webhook_url
     )
     return bool(result.get("ok"))
+
+
+# Notify tier: public-facing cases that are affected but not actionable. It never changes a
+# case's status, never reaches the HIGH delivery above and never raises HardshellActionableCase.
+NOTIFY_TIER_STATUSES = frozenset({"potentially_affected", "affected"})
+NOTIFY_TIER_SKIPPED_SEVERITIES = frozenset({"low", "minor"})
+NOTIFY_TIER_INTERVAL = timedelta(hours=24)
+NOTIFY_TIER_MAX_LISTED = 8
+
+
+def _notify_tier_cases(report: dict) -> list[dict]:
+    return [
+        case
+        for case in report.get("cases", [])
+        if case.get("exposure") == "public"
+        and case.get("status") in NOTIFY_TIER_STATUSES
+        and str(case.get("severity") or "").lower() not in NOTIFY_TIER_SKIPPED_SEVERITIES
+        and isinstance(case.get("case_id"), str)
+        and case["case_id"]
+    ]
+
+
+def _parse_utc(value) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+async def deliver_early_warning_notify_tier(
+    report: dict,
+    hostname: str,
+    *,
+    state_path: Path | None = None,
+    webhook_url: str | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """One low-priority Discord message per day for affected, publicly exposed cases.
+
+    Covers ``potentially_affected`` cases with ``exposure == "public"`` and any severity
+    except low/minor. At most one message per ``NOTIFY_TIER_INTERVAL``, each ``case_id``
+    listed once (cases beyond the first ``NOTIFY_TIER_MAX_LISTED`` wait for the next
+    message). Keeps its own state file; ``actionable`` cases belong to
+    :func:`deliver_early_warning` and are not repeated here.
+    """
+    now = now or datetime.now(UTC)
+    url = _get_webhook_url(webhook_url) or _get_webhook_url(
+        None, env_var="HARDSHELL_STATUS_WEBHOOK_URL"
+    )
+    candidates = _notify_tier_cases(report)
+    state_doc = _load_alert_state_doc(state_path) if state_path is not None else {}
+    known = {str(cid) for cid in (state_doc.get("case_ids") or []) if isinstance(cid, str)}
+    prev = (
+        state_doc.get("last_delivery") if isinstance(state_doc.get("last_delivery"), dict) else {}
+    )
+    prev_failures = int(prev.get("consecutive_failures") or 0)
+    last_sent_at = prev.get("last_sent_at")
+    fresh_cases = [c for c in candidates if c["case_id"] not in known]
+
+    def finish(status: str, *, failures: int, sent_at=last_sent_at, error=None, ids=known):
+        delivery = {
+            "channel": "discord",
+            "tier": "notify",
+            "status": status,
+            "checked_at": now.isoformat(),
+            "candidate_count": len(candidates),
+            "fresh_count": len(fresh_cases),
+            "consecutive_failures": failures,
+            "last_sent_at": sent_at,
+            "last_error": error,
+        }
+        if state_path is not None:
+            _save_alert_state(state_path, ids, delivery=delivery)
+        return {"ok": status not in {"failed", "skipped_unconfigured"}, **delivery}
+
+    if not candidates:
+        return finish("idle", failures=0)
+    if not url:
+        return finish(
+            "skipped_unconfigured", failures=prev_failures + 1, error="discord_webhook_unconfigured"
+        )
+    if not fresh_cases:
+        return finish("deduped", failures=0)
+    previous = _parse_utc(last_sent_at)
+    if previous is not None and timedelta(0) <= now - previous < NOTIFY_TIER_INTERVAL:
+        return finish("rate_limited", failures=prev_failures)
+
+    listed = fresh_cases[:NOTIFY_TIER_MAX_LISTED]
+    lines = [
+        f"🟡 **hardshell early-warning notice** | `{hostname}` | "
+        f"{now.strftime('%Y-%m-%d %H:%M UTC')}",
+        "",
+        f"{len(fresh_cases)} public-facing case(s) affected, not actionable "
+        "(no HIGH alert, approve_then_apply only):",
+        "",
+    ]
+    for case in listed:
+        lines.append(
+            f"  • `{case.get('advisory_id')}` {case.get('product')} "
+            f"`{case.get('asset_id')}` {case.get('installed')}→{case.get('fixed')} "
+            f"severity={case.get('severity', 'unknown')}"
+        )
+    if len(fresh_cases) > len(listed):
+        lines.append(f"  • … {len(fresh_cases) - len(listed)} more in the next notice")
+    lines.append("")
+    for pb in sorted({_playbook_for_product(case.get("product")) for case in listed}):
+        lines.append(f"Playbook: `{pb}`")
+
+    if await _send(url, "\n".join(lines)):
+        return finish(
+            "sent",
+            failures=0,
+            sent_at=now.isoformat(),
+            ids=known | {c["case_id"] for c in listed},
+        )
+    return finish("failed", failures=prev_failures + 1, error="discord_webhook_post_failed")
 
 
 async def _send(webhook_url: str, content: str) -> bool:

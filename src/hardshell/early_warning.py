@@ -1170,10 +1170,43 @@ def _vkey(version: str):
     return tuple(map(int, version.split(".")))
 
 
-def build_report(intel, inventory, now=None, *, image_scan=None, advisory_first_seen=None):
+# A KEV catalog older than this is not used to promote anything.
+KEV_MAX_AGE = timedelta(hours=48)
+
+
+def _apply_kev(cases: list[dict], kev: dict, now) -> list[dict]:
+    """Join the CISA KEV catalog onto cases by CVE; returns feed gaps.
+
+    A case whose CVE is listed gets ``kev: True`` (the advice table reads it). An affected
+    case (``potentially_affected``: valid evidence, vulnerable version) is promoted to
+    ``actionable``/``P1`` whatever its exposure, with ``kev_listed`` in the reason. Cases
+    without evidence stay ``needs_evidence``. A catalog that is missing or older than
+    ``KEV_MAX_AGE`` promotes nothing and is reported as a feed gap.
+    """
+    if not fresh(kev.get("observed_at"), now, maximum_age=KEV_MAX_AGE):
+        return [{"source": "cisa-kev", "reason": "kev_stale_or_missing"}]
+    listed = kev.get("cves") or {}
+    for case in cases:
+        added = listed.get(case.get("advisory_id"))
+        if added is None or case.get("status") == "not_affected":
+            continue
+        case["kev"] = True
+        if added:
+            case["kev_date_added"] = added
+        if case.get("status") == "potentially_affected":
+            case["status"] = "actionable"
+            case["priority"] = "P1"
+            case["reason"] = f"{case.get('reason', '')}; kev_listed".lstrip("; ")
+    return []
+
+
+def build_report(
+    intel, inventory, now=None, *, image_scan=None, advisory_first_seen=None, kev=None
+):
     """``image_scan``: :func:`image_scan_evidence` of the latest weekly report;
     ``advisory_first_seen``: :func:`update_advisory_first_seen` ledger. Both only affect
-    distro-packaged (``embedded_distro``) nginx cases.
+    distro-packaged (``embedded_distro``) nginx cases. ``kev``: a
+    :func:`hardshell.intel.kev.fetch_kev_catalog` result (``None`` leaves KEV out).
     """
     now = now or datetime.now(UTC)
     cases = []
@@ -1194,6 +1227,8 @@ def build_report(intel, inventory, now=None, *, image_scan=None, advisory_first_
         elif product == "nginx":
             cases.extend(_nginx_cases(asset, advisories, now, image_scan, advisory_first_seen))
             coverage_gaps.extend(_coolify_recreate_gaps(asset, advisories))
+    if kev is not None:
+        gaps.extend(_apply_kev(cases, kev, now))
     open_cases = [c for c in cases if c.get("status") != "not_affected"]
     status = "needs_review" if open_cases else "insufficient_evidence"
     if any(c.get("status") == "actionable" for c in cases):
