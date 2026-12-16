@@ -246,6 +246,14 @@ Alertmanager → Discord で、イベントコア自身が止まっていても�
 
 RSI 台帳: `rsi-20261216-001`（proposed、risk_class `high`、reduces_detection `false`）。
 
+## 9.1 既知の信頼境界（変えずに受け入れているもの）
+
+- **N4: ジョブは固定されていない `origin/main` から動く。** `feedback-filer --apply` と `release-prep --open-pr` は、ジョブ専用クローンを
+  `origin/main` に合わせたスクリプトを orca-control の `gh` ログインで実行する。main にマージできる人は filer の上限なども変えられ、
+  1 日以内に効く。`hardshell-auto-sync` と同じ信頼モデルで、digest を固定した wheel（イベントコア本体）とは違う。
+- **N5: 文書がこのホストの実パスを書いている。** この文書と `scheduled-jobs-inventory.md` は本番ツリー `/home/shugo/hardshell` と
+  ボットのデータ置き場を名前で書く。同じパスは main に既にあるので新しい露出ではないが、他の環境に入れるときはこのホストの記述として読む。
+
 ## 10. 運用手順（オーナー、本番ツリーで）
 
 前提: `install-hardshell-executor.sh` と `install-hardshell-opsd.sh --enable-queue` が済んでいる（イベントコアは opsd キューに依頼するだけ）。
