@@ -43,9 +43,11 @@ class Alerts:
         return [ingest.normalise_alert(a) for a in self.current]
 
 
-def alert(name: str, severity: str = "critical", starts: datetime = T0, **labels: str) -> dict:
+def alert(
+    alertname: str, /, severity: str = "critical", starts: datetime = T0, **labels: str
+) -> dict:
     return {
-        "labels": {"alertname": name, "severity": severity, **labels},
+        "labels": {"alertname": alertname, "severity": severity, **labels},
         "startsAt": starts.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
         "status": {"state": "active"},
         "fingerprint": "abc123",

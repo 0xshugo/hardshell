@@ -1,6 +1,6 @@
 # イベントコア（hardshell events）とジョブ timer
 
-Status: 設計（PR 1）、イベントコア本体（PR 2）。残りは後続 PR で入り、**インストールしても無効のまま**（opsd と同じ）。有効化はオーナーの明示操作のみ。
+Status: 設計（PR 1）、イベントコア本体（PR 2）、フォローアップ（PR 3）。残りは後続 PR で入り、**インストールしても無効のまま**（opsd と同じ）。有効化はオーナーの明示操作のみ。
 関連: [`scheduled-jobs-inventory.md`](scheduled-jobs-inventory.md)（棚卸しと移設先）、[`ops-request-queue.md`](ops-request-queue.md)（opsd キュー、§4.7 自動修復）、
 [`runbook-alerts.md`](runbook-alerts.md)、[`monitoring.md`](monitoring.md)、[`../feedback-loop.md`](../feedback-loop.md)（redaction）。
 

@@ -1072,6 +1072,74 @@ def events_status_command(
         raise typer.Exit(2) from exc
 
 
+events_check_app = typer.Typer(
+    name="check",
+    help="Register a follow-up check instead of a hand-written wait (docs/ops/event-core.md 4.3).",
+    no_args_is_help=True,
+)
+events_app.add_typer(events_check_app, name="check")
+
+
+@events_check_app.command(name="add")
+def events_check_add_command(
+    kind: Annotated[
+        str, typer.Option("--kind", help="alert-cleared | promql-empty | opsq-ok | case-cleared")
+    ],
+    after: Annotated[str, typer.Option("--after", help="First check after (30m, 6h, 1d)")] = "1h",
+    every: Annotated[str, typer.Option("--every", help="Then every (5m..7d)")] = "24h",
+    tries: Annotated[int, typer.Option("--tries", help="Failed checks before giving up")] = 3,
+    alert: Annotated[str | None, typer.Option("--alert", help="alert-cleared: name")] = None,
+    label: Annotated[
+        list[str] | None, typer.Option("--label", help="alert-cleared: k=v (repeatable)")
+    ] = None,
+    expr: Annotated[str | None, typer.Option("--expr", help="promql-empty: PromQL")] = None,
+    request: Annotated[str | None, typer.Option("--request", help="opsq-ok: request id")] = None,
+    case: Annotated[str | None, typer.Option("--case", help="case-cleared: case_id")] = None,
+    ref: Annotated[str, typer.Option("--ref", help="PR / Item (kept on the host only)")] = "",
+    state_dir: Annotated[
+        Path, typer.Option("--state-dir", help="Event core state directory")
+    ] = _EVENTS_STATE,
+) -> None:
+    """Write a check registration into the inbox; prints the event id it will have."""
+    import os
+    from datetime import UTC, datetime
+
+    from hardshell.eventcore import followup as fu
+    from hardshell.feedback.files import iso
+
+    payload: dict = {
+        "schema": fu.CHECK_SCHEMA,
+        "kind": kind,
+        "created_at": iso(datetime.now(UTC)),
+        "ref": ref,
+    }
+    try:
+        payload["after"] = fu.parse_duration(after)
+        payload["every"] = fu.parse_duration(every)
+        payload["tries"] = tries
+        for key, value in (("alert", alert), ("expr", expr), ("request", request), ("case", case)):
+            if value is not None:
+                payload[key] = value
+        if label:
+            pairs = [item.partition("=") for item in label]
+            if any(not sep for _, sep, _ in pairs):
+                raise fu.CheckInvalid("--label must be k=v")
+            payload["labels"] = {k: v for k, _, v in pairs}
+        spec = fu.parse_check(payload)
+    except fu.CheckInvalid as exc:
+        typer.echo(f"invalid check: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    inbox = state_dir / "inbox"
+    inbox.mkdir(mode=0o750, parents=True, exist_ok=True)
+    tmp = inbox / f".check-{spec.check_id}.tmp"
+    final = inbox / f"check-{spec.check_id}.json"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(spec.as_payload(), sort_keys=True))
+    os.replace(tmp, final)
+    typer.echo(spec.check_id)
+
+
 @ops_app.command(name="verbs")
 def ops_verbs_command() -> None:
     """List the allow-listed verbs and the only values their arguments may take."""

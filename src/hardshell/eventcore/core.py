@@ -25,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from hardshell.eventcore import followup as fu
 from hardshell.eventcore import routes as rt
 from hardshell.eventcore.ingest import (
     DEFAULT_ALERTMANAGER,
@@ -54,7 +55,7 @@ from hardshell.opsq.verbs import build_request
 STATE_SCHEMA = "hardshell.events/v1"
 DEFAULT_STATE_DIR = Path("/var/lib/hardshell-events")
 DEFAULT_REPORT = Path("/var/lib/hardshell-shared/daily-latest.json")
-DEFAULT_EARLY_WARNING = Path("/var/lib/hardshell-shared/early-warning.json")
+DEFAULT_EARLY_WARNING = fu.DEFAULT_EARLY_WARNING
 REQUESTER = "orca-control"
 TASK = "event-core"
 _CASE_ID = re.compile(r"^[0-9a-f]{8,64}$")
@@ -62,12 +63,15 @@ TICK_INTERVAL = 60  # seconds; the timer's period (the watchdog's expected inter
 RESULT_TIMEOUT = 30 * 60  # no result this long after a request -> no_result
 NOT_RUN_RETRY = 10 * 60  # a request that did not run is asked again after this
 SUBMIT_ERRORS_MAX = 3
+REPORT_WAIT = 48 * 3600  # runner residue: wait this long for a daily report after the run
 KEEP_CLOSED = 30 * 86_400
 HISTORY_MAX = 50
 CHRONIC_WINDOW = 7 * 86_400
 CHRONIC_EPISODES = 3
 CHRONIC_FIRING = 72 * 3600
-OPEN_STATES = frozenset({"new", "requested", "verifying", "waiting_retry", "observing"})
+OPEN_STATES = frozenset(
+    {"new", "requested", "verifying", "waiting_retry", "observing", "waiting_check"}
+)
 CLOSED_STATES = frozenset({"resolved", "given_up"})
 
 
@@ -130,6 +134,8 @@ class EventCore:
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     fetch: Callable[[str], list[dict[str, Any]]] = fetch_alertmanager
     stop: Callable[[], bool] = stop_engaged
+    prometheus: str = fu.DEFAULT_PROMETHEUS
+    query: Callable[[str, str], list[Any]] | None = None
 
     @property
     def state_path(self) -> Path:
@@ -154,16 +160,24 @@ class EventCore:
             state = load_state(self.state_path)
             now = self.now()
             batch = read_inbox(self.inbox)
-            self._ingest_alerts(state, now, batch.alerts, result)
+            polled = self._ingest_alerts(state, now, batch.alerts, result)
             self._ingest_report(state, now, result)
             self._ingest_cases(state, now, result)
-            if batch.rejected or batch.checks:
-                self._count(state, "inbox_rejected", batch.rejected + len(batch.checks))
+            self._ingest_checks(state, now, batch.checks, result)
+            if batch.rejected:
+                self._count(state, "inbox_rejected", batch.rejected)
+            sources = fu.Sources(
+                firing=polled,
+                spool=self.spool_dir,
+                early_warning=self.early_warning or DEFAULT_EARLY_WARNING,
+                prometheus=self.prometheus,
+                query=self.query,
+            )
             for event_id in list(state["open"].values()):
                 if self.stop():  # checked again before anything is requested
                     result.stopped = True
                     break
-                self._advance(state, state["events"][event_id], now, result)
+                self._advance(state, state["events"][event_id], now, result, sources)
             for event in list(state["events"].values()):
                 # A request whose alert cleared before its result came: still collect it.
                 if event["state"] == "requested" and event.get("cleared") and not result.stopped:
@@ -199,7 +213,8 @@ class EventCore:
     # --------------------------------------------------------------- ingest
     def _ingest_alerts(
         self, state: dict[str, Any], now: datetime, inbox_alerts: list[dict], result: TickResult
-    ) -> None:
+    ) -> list[dict[str, Any]] | None:
+        """Apply this tick's alerts; returns the pulled list (``None`` if it failed)."""
         polled: list[dict[str, Any]] | None = None
         if self.alertmanager:
             try:
@@ -223,11 +238,59 @@ class EventCore:
                 firing_keys.add(key)
             self._fire(state, key, name, labels, alert["startsAt"], now, via_poll, result)
         if polled is None:
-            return  # an unreadable source resolves nothing
+            return None  # an unreadable source resolves nothing
         for key, event_id in list(state["open"].items()):
             event = state["events"][event_id]
             if event.get("via_poll") and key not in firing_keys:
                 self._resolve_key(state, key, now, "alert_cleared", result)
+        return polled
+
+    def _ingest_checks(
+        self, state: dict[str, Any], now: datetime, payloads: list[dict], result: TickResult
+    ) -> None:
+        """Registered checks become events of route ``check`` (docs/ops/event-core.md 4.3)."""
+        for payload in payloads:
+            try:
+                spec = fu.parse_check(payload)
+            except fu.CheckInvalid:
+                self._count(state, "inbox_rejected")
+                continue
+            event_id = spec.check_id
+            if event_id in state["events"]:
+                continue  # the same registration twice is one check
+            created = parse_time(spec.created_at)
+            first = max(created + timedelta(seconds=spec.after), now)
+            deadline = first + timedelta(seconds=2 * spec.every * spec.tries)
+            key = f"check:{event_id}"
+            event = {
+                "id": event_id,
+                "key": key,
+                "source": "check",
+                "alertname": "RegisteredCheck",
+                "severity": "none",
+                "labels": {},
+                "route": "check",
+                "state": "waiting_check",
+                "attempts": 0,
+                "max_attempts": spec.tries,
+                "next_check_at": iso(first),
+                "cooldown_until": None,
+                "deadline": iso(deadline),
+                "request_id": None,
+                "request_at": None,
+                "outcome": None,
+                "first_seen": iso(now),
+                "last_seen": iso(now),
+                "resolved_at": None,
+                "via_poll": False,
+                "notified": [],
+                "history": [],
+                "check": spec.as_payload(),
+            }
+            self._log(event, now, f"check registered: {spec.describe()}")
+            state["events"][event_id] = event
+            state["open"][key] = event_id
+            result.new_events.append(event_id)
 
     def _fire(
         self,
@@ -373,12 +436,85 @@ class EventCore:
 
     # -------------------------------------------------------------- advance
     def _advance(
-        self, state: dict[str, Any], event: dict[str, Any], now: datetime, result: TickResult
+        self,
+        state: dict[str, Any],
+        event: dict[str, Any],
+        now: datetime,
+        result: TickResult,
+        sources: fu.Sources,
     ) -> None:
+        """Everything time-driven happens here, from the one timer (next_check_at)."""
         if event["state"] == "requested":
             self._collect(state, event, now, result)
-        elif event["state"] == "new" and parse_time(event["next_check_at"]) <= now:
+            return
+        if parse_time(event["next_check_at"]) > now:
+            return
+        if event["state"] in ("new", "waiting_retry"):
             self._request(state, event, now, result)
+        elif event["state"] == "verifying":
+            self._verify(state, event, now, result)
+        elif event["state"] == "waiting_check":
+            self._check(state, event, now, result, sources)
+
+    def _verify(
+        self, state: dict[str, Any], event: dict[str, Any], now: datetime, result: TickResult
+    ) -> None:
+        """The event is still open at its verify time: did the action work?
+
+        An alert route resolves on its own when the alert clears (ingest), so still being
+        open here means it did not. Runner residue waits for a daily report newer than the
+        run (at most 48 h); a newer report that still has residue is a failure.
+        """
+        if event["route"] == rt.RUNNER_RESIDUE_ROUTE.name:
+            report_at = event.get("report_at")
+            ran_at = parse_time(event["request_at"])
+            if not report_at or parse_time(report_at) <= ran_at:
+                if (now - ran_at).total_seconds() < REPORT_WAIT:
+                    event["next_check_at"] = iso(now + timedelta(hours=1))
+                    return
+                self._failed(state, event, now, "no_new_report", None, result)
+                return
+        self._failed(state, event, now, "verify_failed", None, result)
+
+    def _check(
+        self,
+        state: dict[str, Any],
+        event: dict[str, Any],
+        now: datetime,
+        result: TickResult,
+        sources: fu.Sources,
+    ) -> None:
+        spec = fu.parse_check(event["check"])
+        verdict = fu.evaluate(spec, sources)
+        self._log(event, now, f"check: {verdict}")
+        if verdict == "pass":
+            event["outcome"] = "check_passed"
+            self._resolve_key(state, event["key"], now, "check_passed", result)
+            return
+        if verdict == "unknown":
+            if now >= parse_time(event["deadline"]):
+                event["outcome"] = "unverifiable"
+                self._close_check(state, event, now, result)
+            else:
+                event["next_check_at"] = iso(now + timedelta(seconds=fu.UNKNOWN_RETRY))
+            return
+        event["attempts"] += 1
+        event["outcome"] = "check_failed"
+        if event["attempts"] >= event["max_attempts"]:
+            self._close_check(state, event, now, result)
+        else:
+            event["next_check_at"] = iso(now + timedelta(seconds=spec.every))
+
+    def _close_check(
+        self, state: dict[str, Any], event: dict[str, Any], now: datetime, result: TickResult
+    ) -> None:
+        state["open"].pop(event["key"], None)
+        event["state"] = "given_up"
+        event["resolved_at"] = iso(now)
+        self._log(event, now, f"check given up ({event['outcome']})")
+        self._write_report(event, render_check(event, "打ち切り"))
+        self._queue_notice(state, event, "check_failed", now, result)
+        result.given_up.append(event["id"])
 
     def _request(
         self, state: dict[str, Any], event: dict[str, Any], now: datetime, result: TickResult
@@ -495,13 +631,25 @@ class EventCore:
         report: str | None,
         result: TickResult,
     ) -> None:
+        """A run that did not fix it: retry after the cooldown, or give up after K tries."""
         if report:
             self._write_report(event, report)
         if event.get("cleared"):
             # The alert went away, but the run failed: keep the failure as the outcome.
             self._close_cleared(state, event, now, outcome, result)
             return
-        self._give_up(state, event, now, outcome, result)
+        route = rt.ROUTES[event["route"]]
+        if event["attempts"] >= event["max_attempts"]:
+            self._give_up(state, event, now, outcome, result)
+            return
+        ran_at = parse_time(event["request_at"]) if event.get("request_at") else now
+        retry_at = max(now, ran_at + timedelta(seconds=route.cooldown))
+        event["state"] = "waiting_retry"
+        event["outcome"] = outcome
+        event["request_id"] = None
+        event["cooldown_until"] = iso(retry_at)
+        event["next_check_at"] = iso(retry_at)
+        self._log(event, now, f"failed ({outcome}); retry at {iso(retry_at)}")
 
     def _give_up(
         self,
@@ -539,6 +687,10 @@ class EventCore:
         self._log(event, now, f"resolved ({why}) from {was}")
         result.resolved.append(event_id)
         route = rt.ROUTES[event["route"]]
+        if event["route"] == rt.CHECK.name:
+            self._write_report(event, render_check(event, "合格"))
+            self._queue_notice(state, event, "resolved", now, result)
+            return
         if route.action is not None or event["notified"]:
             self._write_report(event, render_resolution(event, why))
         if event["notified"] and route.notify_resolved:
@@ -691,6 +843,19 @@ def heartbeat_metrics(
             "hardshell_events_outbox": {"queued": queued},
         },
     )
+
+
+def render_check(event: dict[str, Any], verdict: str) -> str:
+    """Host-side completion note of a registered check (``ref`` stays on the host)."""
+    spec = fu.parse_check(event["check"])
+    lines = [
+        f"### 登録チェック {event['id']} {verdict}: {spec.describe()}",
+        f"- 結果: {event.get('outcome')} / 不合格: {event['attempts']} / 上限: {spec.tries}",
+        f"- 登録: {spec.created_at} → 終了: {event.get('resolved_at') or '-'}",
+    ]
+    if spec.ref:
+        lines.append(f"- 参照: {spec.ref}")
+    return "\n".join(lines) + "\n"
 
 
 def render_resolution(event: dict[str, Any], why: str) -> str:
