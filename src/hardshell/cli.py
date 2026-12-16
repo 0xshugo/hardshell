@@ -29,7 +29,7 @@ guard_app = typer.Typer(
 app.add_typer(guard_app, name="guard")
 events_app = typer.Typer(
     name="events",
-    help="SignalEvent v1 (observe-only): export existing reports as NDJSON events.",
+    help="SignalEvent v1 export, and the event core (tick, status; docs/ops/event-core.md).",
     no_args_is_help=True,
 )
 app.add_typer(events_app, name="events")
@@ -1002,6 +1002,74 @@ _SpoolOption = Annotated[
         resolve_path=False,
     ),
 ]
+
+
+_EVENTS_STATE = Path("/var/lib/hardshell-events")
+
+
+@events_app.command(name="tick")
+def events_tick_command(
+    state_dir: Annotated[
+        Path, typer.Option("--state-dir", help="Event core state, inbox and reports")
+    ] = _EVENTS_STATE,
+    alertmanager: Annotated[
+        str, typer.Option("--alertmanager", help="Alertmanager API on loopback ('' = off)")
+    ] = "http://127.0.0.1:9093",
+    report: Annotated[
+        Path, typer.Option("--report", help="Daily report (runner residue trigger)")
+    ] = Path("/var/lib/hardshell-shared/daily-latest.json"),
+    early_warning: Annotated[
+        Path,
+        typer.Option("--early-warning", help="Shared early-warning report (actionable cases)"),
+    ] = Path("/var/lib/hardshell-shared/early-warning.json"),
+    spool: _SpoolOption = _OPS_SPOOL,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Decide, but request, save and send nothing")
+    ] = False,
+) -> None:
+    """One event-core cycle: ingest alerts, route, request, collect, follow up (exit 4: STOP)."""
+    from datetime import UTC, datetime
+
+    from hardshell.eventcore.core import EventCore, exit_code, heartbeat_metrics
+    from hardshell.eventcore.metrics import push_task_metrics
+
+    started = datetime.now(UTC)
+    core = EventCore(
+        state_dir=state_dir,
+        spool_dir=spool,
+        alertmanager=alertmanager or None,
+        report=report,
+        early_warning=early_warning,
+        dry_run=dry_run,
+    )
+    try:
+        result = core.tick()
+    except RuntimeError as exc:
+        typer.echo(f"event core refused: {exc}", err=True)
+        raise typer.Exit(78) from exc
+    typer.echo(json.dumps(result.as_dict(), ensure_ascii=False))
+    if not dry_run:
+        body = heartbeat_metrics(state_dir, result, started=started, now=datetime.now(UTC))
+        push_task_metrics("event-core", body)
+    code = exit_code(result)
+    if code:
+        raise typer.Exit(code)
+
+
+@events_app.command(name="status")
+def events_status_command(
+    state_dir: Annotated[
+        Path, typer.Option("--state-dir", help="Event core state directory")
+    ] = _EVENTS_STATE,
+) -> None:
+    """Open events, queued notices and counters (read-only)."""
+    from hardshell.eventcore.core import status
+
+    try:
+        typer.echo(json.dumps(status(state_dir), indent=2, ensure_ascii=False))
+    except RuntimeError as exc:
+        typer.echo(f"cannot read the state: {exc}", err=True)
+        raise typer.Exit(2) from exc
 
 
 @ops_app.command(name="verbs")

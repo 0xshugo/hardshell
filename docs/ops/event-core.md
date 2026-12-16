@@ -1,6 +1,6 @@
 # イベントコア（hardshell events）とジョブ timer
 
-Status: 設計（PR 1）。実装は後続 PR で入り、**インストールしても無効のまま**（opsd と同じ）。有効化はオーナーの明示操作のみ。
+Status: 設計（PR 1）、イベントコア本体（PR 2）。残りは後続 PR で入り、**インストールしても無効のまま**（opsd と同じ）。有効化はオーナーの明示操作のみ。
 関連: [`scheduled-jobs-inventory.md`](scheduled-jobs-inventory.md)（棚卸しと移設先）、[`ops-request-queue.md`](ops-request-queue.md)（opsd キュー、§4.7 自動修復）、
 [`runbook-alerts.md`](runbook-alerts.md)、[`monitoring.md`](monitoring.md)、[`../feedback-loop.md`](../feedback-loop.md)（redaction）。
 
@@ -99,7 +99,8 @@ id はキーと `startsAt` のハッシュ（16 hex）。状態は `state.json`�
 
 opsd の結果が `deferred_resource_guard`・`stop_switch`・`rate_limit_exceeded`・`expired`・`runner_busy` など「何も実行していない」なら
 試行に数えず 10 分後に再依頼する。`cooldown`（24 時間以内に別経路が実行済み）は実行済みとして検証へ進む。
-結果が 30 分出なければ `no_result` として失敗に数える。opsd キューが無い・書けない場合は `queue_unavailable` として
+結果が 30 分出なければ `no_result` として失敗に数える。依頼中にアラートが消えても結果は回収し、完了（または失敗）報告を書いてから解消にする（失敗は `outcome` に残る）。
+Alertmanager の応答が 500 件を超えたら読めなかったものとして扱う（切り詰めた一覧で他のイベントを解消しない）。opsd キューが無い・書けない場合は `queue_unavailable` として
 すぐ `remediation_failed` を通知する（キューは無効のまま出荷されるので、未有効化のホストでも見落とさない）。
 
 `hardshell-autoremediate.timer` は同じ 2 種類を依頼する。イベントコアを有効にするとインストーラがこの timer を無効にする。

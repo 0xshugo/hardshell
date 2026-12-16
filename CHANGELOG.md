@@ -50,6 +50,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Event core (`hardshell events tick`, inert until enabled)** (2026-12-16): pulls the active
+  alerts from Alertmanager over loopback (no listening socket) and reads an inbox of webhook-v4
+  payloads; routes each alert by a table fixed in code; requests only the owner-approved
+  `restart-container <postiz>` and `runner-prune` through the ops queue; writes completion reports;
+  resolves events when the alert clears or the daily report is clean; queues notices for what needs
+  a person. State is one JSON file under a lock. Always checks the shared Stop Switch (exit 4).
+  Design: `docs/ops/event-core.md`.
+
 - **early-warning: KEV promotion and a daily notify tier** (2026-12-16, owner decision): a case whose CVE is
   in the CISA KEV catalog (`intel/kev.py` `fetch_kev_catalog`, cached under `build/state/kev`) becomes
   `actionable`/`P1` even when its exposure is local, with `kev: true`, `kev_date_added` and `kev_listed` in
