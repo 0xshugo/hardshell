@@ -21,6 +21,7 @@ CVE = re.compile(r"\bCVE-\d{4}-\d{4,19}\b")
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 NGINX_RANGE = re.compile(r"(\d+\.\d+\.\d+)\s*-\s*(\d+\.\d+\.\d+)")
 NGINX_FLOOR = re.compile(r"(\d+\.\d+\.\d+)\+")
+NGINX_SEVERITY_WORD = re.compile(r"Severity", re.I)
 NGINX_SEVERITY = re.compile(r"Severity:\s*(?:<b>)?(critical|major|medium|minor|low)(?:</b>)?", re.I)
 
 
@@ -366,11 +367,20 @@ async def fetch_nginx(client=None, *, cache_dir=None):
         client = PoliteSource(client, cache_dir)
     gaps = []
     advisories = []
+    labelled = False
     try:
-        advisories = nginx_advisories(await bounded_text(client, NGINX_ADVISORIES))
+        raw = await bounded_text(client, NGINX_ADVISORIES)
+        advisories = nginx_advisories(raw)
+        labelled = bool(NGINX_SEVERITY_WORD.search(raw))
     except (httpx.HTTPError, TimeoutError, ValueError, SourceDeferredError):
         gaps.append({"source": NGINX_ADVISORIES, "reason": "nginx_advisories_unavailable"})
-    unparsed = sorted(a["id"] for a in advisories if a.get("severity") == "unknown")
+    # nginx.org publishes no severity at all today. A page without any "Severity" label is not a
+    # parse failure: the advisories stay "unknown" (never guessed, same P2/needs-evidence handling)
+    # but do not raise a permanent feed gap. If the label word is on the page and an advisory
+    # still yields no value, the layout changed and the gap fires.
+    unparsed = (
+        sorted(a["id"] for a in advisories if a.get("severity") == "unknown") if labelled else []
+    )
     if unparsed:
         gaps.append(
             {

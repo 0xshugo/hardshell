@@ -24,6 +24,13 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **No permanent `HardshellFeedGaps` for nginx.org's unlabelled advisories** (2026-12-17): the
+  nginx.org advisories page lists no severity for any advisory, so every one was `unknown` and
+  `nginx_severity_unparsed` fired forever (the gap lists only the first 20 ids, all old). The gap
+  now fires only when the page carries a `Severity` label and an advisory still yields no value
+  (layout drift). Severity stays `unknown` (never guessed) and floors, ranges, affected
+  judgement and priorities are unchanged. Fixture: `tests/fixtures/nginx_security_advisories_2026-12-17.html`.
+
 - **The feedback tools no longer print host paths** (2026-12-16): `upstream_metrics.py` reported
   the file it wrote by absolute path, which stopped the daily loop at that step. It now prints the
   file name only. The queue, filer, evidence pack and release scripts no longer put the stop
