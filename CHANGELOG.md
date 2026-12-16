@@ -57,6 +57,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   resolves events when the alert clears or the daily report is clean; queues notices for what needs
   a person. State is one JSON file under a lock. Always checks the shared Stop Switch (exit 4).
   Design: `docs/ops/event-core.md`.
+- **Event core follow-ups replace hand-written waits** (2026-12-16): after a remediation runs, the
+  core looks again (15 minutes later for an alert, on the next daily report for runner residue,
+  at most 48 h), asks once more after the ops queue's 24 h cooldown, and gives up after two tries
+  with a `remediation_failed` notice. `hardshell events check add --kind
+  alert-cleared|promql-empty|opsq-ok|case-cleared --after --every --tries --ref` registers a
+  one-off check (read-only) that the same one-minute timer evaluates; a pass writes a report and a
+  `resolved` notice, the last failed try a `check_failed` notice. A source that cannot be read is
+  not a try and has a deadline.
 
 - **early-warning: KEV promotion and a daily notify tier** (2026-12-16, owner decision): a case whose CVE is
   in the CISA KEV catalog (`intel/kev.py` `fetch_kev_catalog`, cached under `build/state/kev`) becomes

@@ -59,6 +59,8 @@ ACTIONABLE_CASE = Route(name="actionable-case", notify_kind="approval_needed")
 ACTIONABLE_SUMMARY = Route(name="actionable-summary", notify_resolved=False)
 CRITICAL = Route(name="critical", notify_kind="new_critical", notify_after=15 * MINUTE)
 WARNING = Route(name="warning", notify_resolved=False)
+# Registered checks (hardshell events check add): no action, notices on pass and give-up.
+CHECK = Route(name="check")
 ROUTES = {
     r.name: r
     for r in (
@@ -68,10 +70,11 @@ ROUTES = {
         ACTIONABLE_SUMMARY,
         CRITICAL,
         WARNING,
+        CHECK,
     )
 }
 # Alert names the core knows by name (the outbound notice may carry these, nothing else).
-NAMED_ALERTS = frozenset({"AppRestartLoop", ACTIONABLE_ALERT, RUNNER_RESIDUE})
+NAMED_ALERTS = frozenset({"AppRestartLoop", ACTIONABLE_ALERT, RUNNER_RESIDUE, "RegisteredCheck"})
 
 
 def route_for(alertname: str, labels: dict[str, Any], severity: str) -> Route:
