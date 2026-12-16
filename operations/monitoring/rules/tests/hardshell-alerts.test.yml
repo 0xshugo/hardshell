@@ -467,3 +467,55 @@ tests:
           now had failed in it, so new findings are not being detected (HardshellNewCriticalFindings
           stays quiet). Read `.baseline_reason` in /var/lib/hardshell-shared/daily-delta-latest.json.
           Runbook: docs/ops/monitoring.md#hardshelldeltabaselinemissing'
+- interval: 1m
+  input_series:
+  # The event core stopped succeeding at t=0; the daily job succeeds every minute.
+  - series: hardshell_job_last_success_timestamp_seconds{job="hardshell_jobs",task="event-core"}
+    values: '0x60'
+  - series: hardshell_job_expected_interval_seconds{job="hardshell_jobs",task="event-core"}
+    values: '60x60'
+  - series: hardshell_job_last_success_timestamp_seconds{job="hardshell_jobs",task="score-report"}
+    values: '0+60x60'
+  - series: hardshell_job_expected_interval_seconds{job="hardshell_jobs",task="score-report"}
+    values: '86400x60'
+  - series: hardshell_events_outbox{job="hardshell_jobs",task="event-core",kind="failing"}
+    values: 0 0 1x60
+  - series: hardshell_events_outbox{job="hardshell_jobs",task="event-core",kind="queued"}
+    values: '5x60'
+  - series: hardshell_events_outbox{job="hardshell_jobs",task="event-core",kind="sink_misconfigured"}
+    values: '0x60'
+  alert_rule_test:
+  # 60 s * 1.5 + 600 s = 690 s: stale from 12m, firing after 10m more.
+  - eval_time: 11m
+    alertname: HardshellScheduleStale
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: HardshellScheduleStale
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: hardshell_jobs
+        task: event-core
+      exp_annotations:
+        summary: HardShell task event-core has not succeeded within its interval
+        description: 'The event core or a job timer missed 1.5 times its schedule. Alerts are not being
+          routed (event-core) or a scheduled job is not running. Check `systemctl list-timers ''hardshell-*''
+          --all`, `hardshell events status` and `hardshell_job_last_exit_code` / `hardshell_job_stop_switch`
+          for this task. Runbook: docs/ops/monitoring.md#hardshellschedulestale'
+  - eval_time: 20m
+    alertname: HardshellEventNotifyFailing
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: HardshellEventNotifyFailing
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: hardshell_jobs
+        task: event-core
+        kind: failing
+      exp_annotations:
+        summary: HardShell event notices cannot be delivered (failing)
+        description: 'The event core keeps notices queued but cannot send them: the receiver fails or the
+          notification settings were refused. Failures after retries and approvals are not reaching anyone
+          outside the host. Check `hardshell events status` and the credential files /etc/hardshell-events/notify-*
+          (root:root 0600). Runbook: docs/ops/monitoring.md#hardshelleventnotifyfailing'

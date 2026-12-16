@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -67,15 +68,41 @@ def no_stop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv(stopswitch.STOP_ENV, raising=False)
 
 
+class Prometheus:
+    """Stand-in for Prometheus: ALERTS holds what Alertmanager holds, unless told otherwise."""
+
+    def __init__(self, alerts: Alerts) -> None:
+        self.alerts = alerts
+        self.missing: set[str] = set()  # alert names Prometheus does not have
+        self.queries: list[str] = []
+
+    def __call__(self, url: str, expr: str) -> list:
+        self.queries.append(expr)
+        if not expr.startswith("ALERTS{"):
+            return []
+        want = dict(re.findall(r'(\w+)="([^"]*)"', expr))
+        assert want.pop("alertstate") == "firing"
+        hits = []
+        for raw in self.alerts.current:
+            labels = raw["labels"]
+            if labels["alertname"] in self.missing:
+                continue
+            if all(labels.get(k) == v for k, v in want.items()):
+                hits.append({"metric": labels, "value": [0, "1"]})
+        return hits
+
+
 def make(tmp_path: Path, spool: Path, **kw) -> ec.EventCore:
     kw.setdefault("report", None)
     kw.setdefault("early_warning", None)
     kw.setdefault("alertmanager", "http://127.0.0.1:9093")
+    alerts = kw.pop("alerts", Alerts())
+    kw.setdefault("query", Prometheus(alerts))
     core = ec.EventCore(
         state_dir=tmp_path / "state",
         spool_dir=spool,
         now=kw.pop("clock", Clock()),
-        fetch=kw.pop("alerts", Alerts()),
+        fetch=alerts,
         **kw,
     )
     return core
@@ -573,3 +600,79 @@ def test_push_task_metrics_url_and_failures() -> None:
             last_run=1, last_success=1, exit_code=0, expected_interval=1,
             extra={"other_metric": {"a": 1}},
         )  # fmt: skip
+
+
+# --- review S1 / S4 / N1 --------------------------------------------------------------------
+
+
+def test_alert_only_in_alertmanager_requests_nothing(tmp_path: Path, spool: Path) -> None:
+    """A forged AppRestartLoop (POSTed to Alertmanager, never evaluated by Prometheus)."""
+    alerts, clock = Alerts(), Clock()
+    alerts.current = [alert("AppRestartLoop", "warning", container=POSTIZ)]
+    prom = Prometheus(alerts)
+    prom.missing.add("AppRestartLoop")
+    core = make(tmp_path, spool, alerts=alerts, clock=clock, query=prom)
+    res = core.tick()
+    assert requests(spool) == [] and res.requested == []
+    assert prom.queries == [
+        f'ALERTS{{alertname="AppRestartLoop",alertstate="firing",container="{POSTIZ}"}}'
+    ]
+    (event,) = state(tmp_path)["events"].values()
+    assert event["outcome"] == "not_run:unconfirmed" and event["attempts"] == 0
+
+
+def test_unreachable_prometheus_confirms_nothing(tmp_path: Path, spool: Path) -> None:
+    alerts = Alerts()
+    alerts.current = [alert("AppRestartLoop", "warning", container=POSTIZ)]
+
+    def down(url: str, expr: str) -> list:
+        raise httpx.ConnectError("down")
+
+    make(tmp_path, spool, alerts=alerts, query=down).tick()
+    assert requests(spool) == []
+
+
+def test_not_run_is_asked_again_at_most_six_times_then_given_up(
+    tmp_path: Path, spool: Path
+) -> None:
+    alerts, clock = Alerts(), Clock()
+    alerts.current = [alert("AppRestartLoop", "warning", container=POSTIZ)]
+    core = make(tmp_path, spool, alerts=alerts, clock=clock)
+    notices = []
+    for _ in range(ec.NOT_RUN_MAX):
+        res = core.tick()
+        ((request_id, _),) = requests(spool)
+        answer(spool, request_id, "deferred", "deferred_resource_guard", None)
+        clock.advance(minutes=1)
+        res = core.tick()
+        notices += res.notices
+        clock.advance(minutes=10)
+    event = list(state(tmp_path)["events"].values())[0]
+    assert event["state"] == "given_up" and event["attempts"] == 0
+    assert event["outcome"] == "not_run:deferred_resource_guard"
+    assert [n.split(":")[0] for n in notices] == ["remediation_failed"]
+    clock.advance(hours=1)
+    core.tick()
+    assert requests(spool) == []  # given up: no more requests while it fires
+
+
+def test_one_bad_event_does_not_stop_the_tick(tmp_path: Path, spool: Path) -> None:
+    alerts, clock = Alerts(), Clock()
+    alerts.current = [alert("AppRestartLoop", "warning", container=POSTIZ)]
+    core = make(tmp_path, spool, alerts=alerts, clock=clock)
+    core.tick()
+    ((request_id, _),) = requests(spool)
+    # Break the stored record: the collect step raises KeyError for this event only.
+    st = state(tmp_path)
+    (event,) = st["events"].values()
+    del event["request_at"]
+    event["request_id"] = "req-999999"
+    (tmp_path / "state" / "state.json").write_text(json.dumps(st))
+    alerts.current.append(alert("HostRootDiskHigh"))
+    clock.advance(minutes=40)
+    res = core.tick()
+    st = state(tmp_path)
+    broken = st["events"][event["id"]]
+    assert broken["state"] == "given_up" and broken["outcome"] == "invalid:KeyError"
+    assert len(st["events"]) == 2  # the other alert was still ingested and saved
+    assert st["counters"]["event_errors"] == 1 and res.errors

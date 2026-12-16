@@ -1,6 +1,6 @@
 # イベントコア（hardshell events）とジョブ timer
 
-Status: 設計（PR 1）、イベントコア本体（PR 2）、フォローアップ（PR 3）、外向き通知（PR 4）、ジョブ timer（PR 5）。残りは後続 PR で入り、**インストールしても無効のまま**（opsd と同じ）。有効化はオーナーの明示操作のみ。
+Status: 実装済み（PR 1〜6）。**インストールしても無効のまま**（opsd と同じ）。有効化はオーナーの明示操作（`install-hardshell-events.sh --enable`）のみ。運用手順は §10。
 関連: [`scheduled-jobs-inventory.md`](scheduled-jobs-inventory.md)（棚卸しと移設先）、[`ops-request-queue.md`](ops-request-queue.md)（opsd キュー、§4.7 自動修復）、
 [`runbook-alerts.md`](runbook-alerts.md)、[`monitoring.md`](monitoring.md)、[`../feedback-loop.md`](../feedback-loop.md)（redaction）。
 
@@ -97,8 +97,15 @@ id はキーと `startsAt` のハッシュ（16 hex）。状態は `state.json`�
 新しい発火にならない。そこでケースはアラートではなく `/var/lib/hardshell-shared/early-warning.json` から `case_id` ごとに追い、
 新しく actionable になったケースそれぞれに `approval_needed` を出す（ファイルが読めない間は何も解消しない）。
 
+**依頼の前に Prometheus で確かめる**: Alertmanager（`:9093`）の `POST /api/v2/alerts` は認証が無く、ローカルの利用者と
+`ai_network` のコンテナから届く。偽の `AppRestartLoop` で postiz を再起動させ 24 時間のクールダウンを消費させられるので、
+修復を依頼する前に Prometheus（`127.0.0.1:9099`）の `ALERTS{alertname="…",alertstate="firing",<対象ラベル>="…"}` があるかを確かめる
+（`hardshell ops auto-remediate` と同じ）。無い、または Prometheus に届かないときは依頼しない（`not_run:unconfirmed`）。
+
 opsd の結果が `deferred_resource_guard`・`stop_switch`・`rate_limit_exceeded`・`expired`・`runner_busy` など「何も実行していない」なら
-試行に数えず 10 分後に再依頼する。`cooldown`（24 時間以内に別経路が実行済み）は実行済みとして検証へ進む。
+試行に数えず 10 分後に再依頼する。ただし未確認を含めて連続 6 回、または 24 時間で打ち切り、`remediation_failed` を 1 回だけ通知する。
+1 つのイベントの記録や依頼の値が壊れていても（`RequestInvalid` など）、そのイベントだけを `given_up`（`invalid:<code>`）にして tick は続け、
+状態は保存する。`cooldown`（24 時間以内に別経路が実行済み）は実行済みとして検証へ進む。
 結果が 30 分出なければ `no_result` として失敗に数える。再依頼がそれでも `cooldown` で断られたら試行に数えず 1 時間後に再依頼する。依頼中にアラートが消えても結果は回収し、完了（または失敗）報告を書いてから解消にする（失敗は `outcome` に残る）。
 Alertmanager の応答が 500 件を超えたら読めなかったものとして扱う（切り詰めた一覧で他のイベントを解消しない）。opsd キューが無い・書けない場合は `queue_unavailable` として
 すぐ `remediation_failed` を通知する（キューは無効のまま出荷されるので、未有効化のホストでも見落とさない）。
@@ -144,10 +151,19 @@ hardshell events check add --kind case-cleared --case <case_id> --after 24h --ev
 | `review_due` | 判断ステップの期日（日次の自己評価、週次の merged PR レビュー） |
 | `resolved` | 以前に通知したイベントが解消した（受け手が Item を閉じられるように） |
 
-- **宛先**: `/etc/hardshell-events/notify.env`（root:root 0600、systemd が読み込む）の `HARDSHELL_EVENTS_WEBHOOK_URL`。
-  リポジトリにもログにも URL は出さない。`https://`、またはループバック宛ての `http://` だけ。リダイレクトは追わない。
-- **署名**: `HARDSHELL_EVENTS_WEBHOOK_SECRET` があれば `X-Hardshell-Signature: t=<unix>,v1=<hex(HMAC-SHA256(secret, "<t>.<body>"))>`。
-  無ければ署名なしで送る（ペイロードに秘密情報は無い）。受け手は 5 分より古い `t` を拒否する。
+- **設定は systemd の credential**: `/etc/hardshell-events/notify-url`・`notify-key`・`notify-deny-terms`（どれも root:root 0600、
+  インストーラが空で作り、値はオーナーが `sudoedit` で入れる）。`hardshell-events.service` が `LoadCredential=` で受け取り、通知部だけが
+  `$CREDENTIALS_DIRECTORY` から読む。環境変数には入れないので、子プロセス（git、gh、ジョブのスクリプト）には渡らない（子の環境からは
+  `HARDSHELL_EVENTS_*` と `CREDENTIALS_DIRECTORY` も消す）。ジョブの unit は credential を持たない（通知はキューに積むだけ）。
+  どれかが読めない・大きすぎる・不正なら送信を止め（fail closed）、tick は続け、`hardshell_events_outbox{kind="sink_misconfigured"}` を立てる。
+- **root:root 0600 が守るもの・守らないもの**: 守るのは保存されているファイル（orca-control を含む root 以外は読めない）と、リポジトリ・ログ・
+  子プロセスの環境への漏れ。守らないのは実行中のサービス: credential は実行中だけ `/run/credentials/hardshell-events.service/` に
+  サービスの利用者（orca-control）が読める形で置かれるので、**orca-control として動くプロセス（Orca のボット・エージェントを含む）は
+  その間 URL と鍵を読める**。つまり鍵は「orca-control 以外が偽の通知を作れない」ことは保証するが、orca-control 自体を信頼境界の内側に置いている。
+- **宛先**: `notify-url`。リポジトリにもログにも URL は出さない。`https://`、またはループバック宛ての `http://` だけ。リダイレクトは追わない。
+- **署名**: すべての通知に `X-Hardshell-Signature: t=<unix>,v1=<hex(HMAC-SHA256(secret, "<t>.<body>"))>` を付ける。
+  `notify-url` があって `notify-key`（16 文字以上）が空・無い場合は fail closed: sink を拒否して何も送らず、通知は queued のまま残る
+  （tick は続き、`sink_error` を返す）。受け手は 5 分より古い `t` を拒否する。
 - **ペイロード**（`hardshell.event-notice/v1`）: 記録から **allowlist で作り直す**（`hardshell.feedback.redact` の `obj` / `enum` / `iso_time` /
   `count`）。キーは `schema, kind, dedupe_key, event_id, alertname, severity, route, state, attempts, max_attempts, outcome, verb,
   first_seen, last_change, firing_seconds, runbook, summary, sent_at` に限る。`alertname` は経路表とルールファイルにある名前だけで、
@@ -155,7 +171,7 @@ hardshell events check add --kind case-cleared --case <case_id> --after 24h --ev
   ホスト上で `hardshell events show <event_id>` を実行してラベル・履歴・完了報告を読む。`summary` は固定テンプレートに検証済みの値を入れ、`check_text()`（アドレス・URL・パス・digest・ホスト名・
   任意の deny 語）を通ったものだけ。ラベル値・コンテナ名・`--ref` は一切入らない。1 件でも検証に落ちたら送らずに数える（fail closed）。
 - **重複排除**: `dedupe_key`（kind とイベントキーのハッシュ）が同じものは 24 時間に 1 回。
-- **レート制限**: 1 時間 6 件、1 日 30 件。超えた分は outbox に残して次の枠で送る（優先度: 承認・修復失敗・新 critical → チェック・ジョブ失敗 →
+- **レート制限**: 1 時間 6 件、1 日 30 件（イベントとジョブの outbox で共通。送るのはイベントコアだけで、重複排除の記録も共通）。超えた分は outbox に残して次の枠で送る（優先度: 承認・修復失敗・新 critical → チェック・ジョブ失敗 →
   慢性 → review_due → resolved）。outbox は 200 件まで、超えたら優先度の低い古いものから捨てて数える。
 - **送信失敗**: 1・2・4…60 分の backoff で再送し、24 時間で諦めて数える（`HardshellEventNotifyFailing`）。1 回の送信で 2 件失敗したら
   残りは次の tick に回す（受け手の停止で状態のロックを長く握らない）。URL が解析できない設定は拒否として扱い、tick 自体は続ける。
@@ -186,8 +202,8 @@ hardshell events check add --kind case-cleared --case <case_id> --after 24h --ev
 - Stop Switch はジョブの開始時と各ステップの前に確認する。スクリプト自身も確認し、止まったときは exit 4（成功にならない）。
 - `feedback-filer` は当日（JST）の `feedback-queue` が成功していなければ走らない（exit 3、`job_failed`）。
 - 失敗したら `job_failed`（同じ task は 1 日 1 回）、`score-report` 成功後は `review_due`（`daily_selfeval`、月曜は `weekly_review`）、
-  `review-weekly` は `review_due`（`weekly_merged_pr_review`）。通知は §5 と同じ sink・規則で、outbox は `/var/lib/hardshell-jobs/outbox.json`。
-  送れなかった通知は各ジョブの実行と、イベントコアの毎分の tick（`--jobs-state`）が再送する（1 日待たない）。
+  `review-weekly` は `review_due`（`weekly_merged_pr_review`）。ジョブは通知を outbox（`/var/lib/hardshell-jobs/outbox.json`）に積むだけで、
+  送るのはイベントコアの毎分の tick（`--jobs-state`）。§5 と同じ規則・同じ枠で送り、失敗は分単位の backoff で再送する。
 - 各実行で Pushgateway（`job="hardshell_jobs", task="<task>"`）に `hardshell_job_last_run_timestamp_seconds`、
   `hardshell_job_last_success_timestamp_seconds`、`hardshell_job_last_exit_code`、`hardshell_job_duration_seconds`、
   `hardshell_job_expected_interval_seconds` を push する。失敗したら `job_failed` を通知する。
@@ -199,6 +215,13 @@ hardshell events check add --kind case-cleared --case <case_id> --after 24h --ev
 （初回失敗も 1 間隔後に見える）。Stop Switch を入れている間も発火する（止めたことを忘れないため）。通知経路は既存の
 Alertmanager → Discord で、イベントコア自身が止まっていても届く。
 
+`HardshellEventNotifyFailing`（warning、`for: 30m`）: 外向き通知が送れない（`hardshell_events_outbox{kind="failing"}`、
+または通知設定を拒否した `kind="sink_misconfigured"`）。
+
+ルールは `operations/monitoring/rules/hardshell-alerts.yml`、promtool テストは `rules/tests/hardshell-alerts.test.yml`。
+一度も動いていない task は系列が無いので鳴らない。有効化の直後は `--enable --verify` と `hardshell events status` で確認する。
+`--disable` は Pushgateway の系列も消す（古い系列で鳴り続けないように）。
+
 既存の timer は既存のアラートで見る（`HardshellWatchStale`、`HostHealthPushStale`、`AppRestartProbeStale`、`HardshellScanStale`、
 `HardshellAutoSyncAborting`）。
 
@@ -208,7 +231,8 @@ Alertmanager → Discord で、イベントコア自身が止まっていても�
   `HARDSHELL_OPS_STOP_FILE` はファイルを **足す** ことしかできない（置き換えられない）。filer・evidence pack・release prep と同じ規則。
 - STOP 中: 取り込みも依頼も通知もしない。tick は exit 4、ジョブは exit 4（成功にならないので watchdog に出る）。
 - インストーラ（`operations/install-hardshell-events.sh`）は unit を置くだけで **何も enable しない**。`--dry-run` で手順の表示、
-  `--verify` で無効状態のレシート、`--enable` で timer を有効化（このとき `hardshell-autoremediate.timer` を無効化）。
+  `--verify` で無効状態のレシート、`--enable` で timer を有効化（このとき `hardshell-autoremediate.timer` を無効化）、
+  `--disable` で元に戻す（`hardshell-autoremediate.timer` を再有効化）。
 
 ## 9. PR の分割
 
@@ -222,3 +246,79 @@ Alertmanager → Discord で、イベントコア自身が止まっていても�
 | 6 | Watchdog ルール + promtool テスト、インストーラ、運用手順 |
 
 RSI 台帳: `rsi-20261216-001`（proposed、risk_class `high`、reduces_detection `false`）。
+
+## 9.1 既知の信頼境界（変えずに受け入れているもの）
+
+- **N4: ジョブは固定されていない `origin/main` から動く。** `feedback-filer --apply` と `release-prep --open-pr` は、ジョブ専用クローンを
+  `origin/main` に合わせたスクリプトを orca-control の `gh` ログインで実行する。main にマージできる人は filer の上限なども変えられ、
+  1 日以内に効く。`hardshell-auto-sync` と同じ信頼モデルで、digest を固定した wheel（イベントコア本体）とは違う。
+- **N5: 文書がこのホストの実パスを書いている。** この文書と `scheduled-jobs-inventory.md` は本番ツリー `/home/shugo/hardshell` と
+  ボットのデータ置き場を名前で書く。同じパスは main に既にあるので新しい露出ではないが、他の環境に入れるときはこのホストの記述として読む。
+
+## 10. 運用手順（オーナー、本番ツリーで）
+
+前提: `install-hardshell-executor.sh` と `install-hardshell-opsd.sh --enable-queue` が済んでいる（イベントコアは opsd キューに依頼するだけ）。
+すべて root。`--dry-run` で何をするかを先に見る。
+
+```bash
+cd /home/shugo/hardshell && git pull --ff-only
+# 1. venv を更新（hardshell events / jobs が入る）。wheel はレビュー済みのツリーから作り、digest を固定して渡す
+uv build --wheel --out-dir dist/          # uv が無ければ: python3 -m pip wheel --no-deps -w dist/ .
+WHEEL=$(ls -t dist/hardshell-*.whl | head -1); sha256sum "$WHEEL"
+sudo operations/install-hardshell-executor.sh --dry-run --wheel "$WHEEL" --wheel-sha256 <上の hex>
+sudo operations/install-hardshell-executor.sh --wheel "$WHEEL" --wheel-sha256 <上の hex>
+# 2. 無効のまま配置して確認
+sudo operations/install-hardshell-events.sh --dry-run
+sudo operations/install-hardshell-events.sh
+sudo operations/install-hardshell-events.sh --verify
+# 3. アラートルール（HardshellScheduleStale / HardshellEventNotifyFailing）
+sudo operations/monitoring/apply-monitoring.sh --validate
+sudo operations/monitoring/apply-monitoring.sh --apply --merge
+# 4. （任意）通知先。値はリポジトリ・チャット・ログに出さない
+sudoedit /etc/hardshell-events/notify-url    # https://… の 1 行（インストーラが空の 0600 で作ってある）
+sudoedit /etc/hardshell-events/notify-key    # 16 文字以上の署名鍵 1 行
+sudoedit /etc/hardshell-events/notify-deny-terms   # 任意: 外に出さない語を 1 行 1 語
+# 5. 有効化（hardshell-autoremediate.timer を止め、event core とジョブ timer を有効化）
+sudo operations/install-hardshell-events.sh --enable --data-dir /var/lib/orca-control/.orca/bots/security-check-vps --dry-run
+sudo operations/install-hardshell-events.sh --enable --data-dir /var/lib/orca-control/.orca/bots/security-check-vps
+sudo operations/install-hardshell-events.sh --enable --verify
+```
+
+有効化の後（orca-control で読むだけ）:
+
+```bash
+hardshell events status          # 直近の tick、未解決イベント、outbox
+hardshell jobs list              # 各ジョブの最後の実行と exit
+systemctl list-timers 'hardshell-*' --no-pager
+```
+
+**ロールバック**: `sudo operations/install-hardshell-events.sh --disable`。event core とジョブ timer を止め、実行中の
+`hardshell-events.service` / `hardshell-job@*.service` も止めてから、
+`--enable` の前に有効だった場合だけ `hardshell-autoremediate.timer` を再び有効にし（`/etc/hardshell-events/legacy-autoremediate.state` に記録）、`jobs.env` と Pushgateway の系列を消す。状態（`/var/lib/hardshell-events`、
+`/var/lib/hardshell-jobs`）と `notify-*` は残るので、`--enable` で同じ状態から再開できる。止めた後は Orca 側のオートメーション
+（[`scheduled-jobs-inventory.md`](scheduled-jobs-inventory.md) §3）を元に戻す。
+
+**一時停止**: `/etc/aoifuture/hardshell-ops.STOP` を置く（opsd・filer と共通）。event core もジョブも次の実行から何もしない（exit 4）。
+外すと続きから動く。止めている間は `HardshellScheduleStale` が鳴る。
+
+### 10.1 受け手（Orca の常設 webhook オートメーション）
+
+受け手は 1 本でよい。`X-Hardshell-Event`（= `kind`）で手順を選ぶ。署名は次のように確かめる（Python の例。鍵は受け手の秘密保管から読む）:
+
+```python
+import hashlib, hmac, time
+
+
+def verified(body: bytes, header: str, key: bytes, max_age: int = 300) -> bool:
+    parts = dict(p.split("=", 1) for p in header.split(","))
+    t = int(parts["t"])
+    if abs(time.time() - t) > max_age:
+        return False
+    want = hmac.new(key, f"{t}.".encode() + body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(want, parts["v1"])
+```
+
+- 同じ `dedupe_key` は 1 回だけ処理する（再送は `X-Hardshell-Delivery` が変わる）。
+- ペイロードにはラベル値もホスト名も無い。詳細は受け手がホスト上で `hardshell events show <event_id>` で読む。
+- `resolved` が来たら、同じ `event_id` で開いた Item を閉じる。
+

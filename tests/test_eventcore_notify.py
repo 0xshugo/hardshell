@@ -144,13 +144,18 @@ def test_notice_for_a_pruned_event_is_rejected() -> None:
     assert counters == {"notify_rejected": 1}
 
 
-def test_deny_terms_file_adds_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    terms = tmp_path / "deny.txt"
-    terms.write_text("selfeval\n")
-    monkeypatch.setenv(notify.DENY_TERMS_ENV, str(terms))
-    monkeypatch.setenv(notify.URL_ENV, "https://sink.invalid/x")
-    monkeypatch.delenv(notify.KEY_ENV, raising=False)
-    s = notify.Sink.from_env(stop=lambda: False)
+def creds(tmp_path: Path, **files: str) -> Path:
+    directory = tmp_path / "creds"
+    directory.mkdir(exist_ok=True)
+    for name, text in files.items():
+        (directory / name.replace("_", "-")).write_text(text)
+    return directory
+
+
+def test_deny_terms_credential_adds_names(tmp_path: Path) -> None:
+    directory = creds(tmp_path, notify_url="https://sink.invalid/x\n", notify_key=KEY.decode(),
+                      notify_deny_terms="# local names\nselfeval\n")  # fmt: skip
+    s = notify.Sink.load(stop=lambda: False, directory=directory)
     poster = Poster()
     s.post = poster
     counters: dict[str, int] = {}
@@ -175,10 +180,37 @@ def test_signature_is_hmac_over_timestamp_and_body() -> None:
     assert KEY.decode() not in body.decode()
 
 
-def test_no_key_means_no_signature() -> None:
+def test_a_sink_without_a_key_is_refused_and_sends_nothing() -> None:
     poster = Poster()
-    sink(poster, key=None).flush(review_state(1), T0, {})
-    assert "X-Hardshell-Signature" not in poster.calls[0][2]
+    with pytest.raises(notify.SinkMisconfigured, match="key missing"):
+        sink(poster, key=None)
+    with pytest.raises(notify.SinkMisconfigured, match="key missing"):
+        sink(poster, key=b"")
+    assert poster.calls == []
+
+
+def test_flush_fails_closed_if_the_key_is_cleared_after_construction() -> None:
+    poster = Poster()
+    s = sink(poster)
+    s.key = None
+    st = review_state(1)
+    with pytest.raises(notify.SinkMisconfigured, match="key missing"):
+        s.flush(st, T0, {})
+    assert poster.calls == [] and st["outbox"][0]["status"] == "queued"
+
+
+def test_a_url_credential_without_a_key_credential_is_refused(tmp_path: Path) -> None:
+    for files in ({"notify_url": "https://sink.invalid/x"},
+                  {"notify_url": "https://sink.invalid/x", "notify_key": "\n"}):  # fmt: skip
+        directory = creds(tmp_path, **files)
+        with pytest.raises(notify.SinkMisconfigured, match="key missing") as err:
+            notify.Sink.load(stop=lambda: False, directory=directory)
+        assert "https://" not in str(err.value)
+
+
+def test_no_url_and_no_key_is_a_quiet_sink(tmp_path: Path) -> None:
+    s = notify.Sink.load(stop=lambda: False, directory=creds(tmp_path))
+    assert s.url is None and s.flush(review_state(1), T0, {}) == []
 
 
 # --- sink configuration ---------------------------------------------------------------------
@@ -213,11 +245,40 @@ def test_refused_urls(url: str) -> None:
         notify.check_url(url)
 
 
-def test_short_key_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(notify.URL_ENV, "https://sink.invalid/x")
-    monkeypatch.setenv(notify.KEY_ENV, "short")
+def test_short_key_is_refused(tmp_path: Path) -> None:
+    directory = creds(tmp_path, notify_url="https://sink.invalid/x", notify_key="short")
     with pytest.raises(notify.SinkMisconfigured):
-        notify.Sink.from_env(stop=lambda: False)
+        notify.Sink.load(stop=lambda: False, directory=directory)
+
+
+def test_credentials_are_read_from_files_not_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(notify.CRED_DIR_ENV, raising=False)
+    monkeypatch.setenv("HARDSHELL_EVENTS_WEBHOOK_URL", "https://sink.invalid/env")
+    assert notify.Sink.load(stop=lambda: False).url is None  # the environment is ignored
+    directory = creds(tmp_path, notify_url="https://sink.invalid/x\n", notify_key=KEY.decode())
+    monkeypatch.setenv(notify.CRED_DIR_ENV, str(directory))
+    s = notify.Sink.load(stop=lambda: False)
+    assert s.url == "https://sink.invalid/x" and s.key == KEY
+    assert notify.Sink.load(stop=lambda: False, directory=tmp_path / "none").url is None
+
+
+def test_unreadable_deny_terms_refuse_the_sink_without_crashing(tmp_path: Path) -> None:
+    directory = creds(tmp_path, notify_url="https://sink.invalid/x", notify_key=KEY.decode())
+    (directory / notify.CRED_DENY_TERMS).mkdir()  # reading it fails (IsADirectoryError)
+    with pytest.raises(notify.SinkMisconfigured) as err:
+        notify.Sink.load(stop=lambda: False, directory=directory)
+    assert "https://" not in str(err.value)
+
+
+def test_child_env_drops_the_notifier_settings() -> None:
+    env = notify.child_env(
+        {"PATH": "/usr/bin", "HOME": "/h", "CREDENTIALS_DIRECTORY": "/run/credentials/x",
+         "HARDSHELL_EVENTS_WEBHOOK_URL": "u", "HARDSHELL_EVENTS_ANY": "v",
+         "HARDSHELL_JOBS_DATA": "/d"}
+    )  # fmt: skip
+    assert env == {"PATH": "/usr/bin", "HOME": "/h", "HARDSHELL_JOBS_DATA": "/d"}
 
 
 def test_no_url_sends_nothing_but_keeps_the_queue() -> None:
@@ -228,7 +289,7 @@ def test_no_url_sends_nothing_but_keeps_the_queue() -> None:
 
 def test_cli_never_prints_the_refused_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     secret_url = "http://203.0.113.5/hook-abcdef"
-    monkeypatch.setenv(notify.URL_ENV, secret_url)
+    monkeypatch.setenv(notify.CRED_DIR_ENV, str(creds(tmp_path, notify_url=secret_url)))
     out = CliRunner().invoke(
         app, ["events", "tick", "--state-dir", str(tmp_path / "s"), "--alertmanager", "",
               "--report", str(tmp_path / "none.json"), "--spool", str(tmp_path / "spool")],

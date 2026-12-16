@@ -288,9 +288,10 @@ class JobRunner:
 
     def _call(self, argv: Sequence[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
         try:
+            # The notifier's credentials never reach git, gh or the job scripts.
             return self.run(
                 list(argv), cwd=cwd, capture_output=True, text=True, timeout=STEP_TIMEOUT,
-                check=False,
+                check=False, env=notify.child_env(),
             )  # fmt: skip
         except (OSError, subprocess.SubprocessError) as exc:
             return subprocess.CompletedProcess(list(argv), 127, "", type(exc).__name__)
@@ -309,7 +310,7 @@ class JobRunner:
             entries.append(("job_failed", f"{job.name}:{day}", {"outcome": "job_failed"}))
         if not entries and self.sink is None:
             return
-        added = flush_outbox(self.state_dir, self.sink, self.now(), add=entries, task=job.name)
+        added, _ = flush_outbox(self.state_dir, self.sink, self.now(), add=entries, task=job.name)
         result.notices.extend(added)
 
     def metrics(self, task: str, result: JobResult) -> str:
@@ -332,23 +333,26 @@ def flush_outbox(
     *,
     add: Sequence[tuple[str, str, dict[str, Any]]] = (),
     task: str = "",
-) -> list[str]:
-    """Queue ``add`` and send what is due from the jobs outbox; returns the queued keys.
+    ledger: dict[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Queue ``add`` and, with a sink, send what is due; returns (queued, sent) keys.
 
-    Every job run flushes, and so does every event-core tick (once a minute), so a notice
-    whose first send failed is retried on the sink's minute backoff, not a day later.
+    The job timers only queue (they hold no credentials). The event core flushes this
+    outbox every minute with its own state as the ledger, so events and jobs share one
+    rate limit and one dedupe window, and a failed send is retried within minutes.
     """
     path = state_dir / "outbox.json"
     if not add and not path.exists():
-        return []
+        return [], []
     queued: list[str] = []
+    sent: list[str] = []
     with locked(path):
         try:
             state = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             state = {}
         except (OSError, ValueError):
-            return []  # never overwrite an outbox that cannot be read
+            return [], []  # never overwrite an outbox that cannot be read
         state.setdefault("events", {})
         state.setdefault("outbox", [])
         counters = state.setdefault("counters", {})
@@ -362,16 +366,16 @@ def flush_outbox(
             )  # fmt: skip
             queued.append(f"{kind}:{dedupe}")
         if not add and not any(n.get("status") == "queued" for n in state["outbox"]):
-            return []
+            return [], []
         if sink is not None:
-            sink.flush(state, now, counters)
+            sent = sink.flush(state, now, counters, ledger=ledger)
         cutoff = now - timedelta(days=30)
         state["outbox"] = [
             n for n in state["outbox"]
             if n["status"] == "queued" or parse_time(n["created_at"]) >= cutoff
         ]  # fmt: skip
         write_atomic(path, json.dumps(state, indent=1, sort_keys=True))
-    return queued
+    return queued, sent
 
 
 def notify_key(kind: str, key: str) -> str:

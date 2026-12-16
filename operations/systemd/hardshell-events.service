@@ -1,0 +1,61 @@
+# Event core (docs/ops/event-core.md): one cycle per run. Pulls the active alerts from
+# Alertmanager on loopback (no listening socket), routes them by rule to the owner-approved
+# tier-A verbs through the ops queue, runs the follow-up checks that are due, writes
+# completion reports and sends the few outbound notices.
+# Runs as orca-control, the ops queue's only requester; hardshell-opsd still applies every
+# guard (Stop Switch, 10/h, 24 h per target, resource guard) as root.
+# Installed by operations/install-hardshell-events.sh; enabled only with --enable.
+[Unit]
+Description=Hardshell event core (route alerts, follow up, notify)
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/event-core.md
+ConditionPathIsDirectory=/var/spool/hardshell-ops/requests
+
+[Service]
+Type=oneshot
+User=orca-control
+Group=orca-control
+SupplementaryGroups=hardshell-ops-req
+ExecStart=/opt/hardshell-executor/venv/bin/hardshell events tick
+# Notice settings as systemd credentials (root:root 0600 files, created empty by the
+# installer): read by the notifier from $CREDENTIALS_DIRECTORY only, never put in the
+# environment, so child processes (git, gh, job scripts) do not inherit them.
+LoadCredential=notify-url:/etc/hardshell-events/notify-url
+LoadCredential=notify-key:/etc/hardshell-events/notify-key
+LoadCredential=notify-deny-terms:/etc/hardshell-events/notify-deny-terms
+Environment=HARDSHELL_PUSHGATEWAY_URL=http://127.0.0.1:9091
+# Exit 4 = the Stop Switch was engaged: not a unit failure (HardshellScheduleStale shows it).
+SuccessExitStatus=4
+StateDirectory=hardshell-events
+StateDirectoryMode=0750
+TimeoutStartSec=120
+Nice=10
+CPUQuota=20%
+MemoryMax=256M
+TasksMax=32
+UMask=0027
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/spool/hardshell-ops/requests
+# The job timers' outbox: their failed notices are retried from here every minute.
+ReadWritePaths=-/var/lib/hardshell-jobs
+PrivateTmp=true
+# No way to the Docker API from here, even if a group membership would allow it.
+InaccessiblePaths=-/run/docker.sock -/var/run/docker.sock
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Alertmanager, Prometheus and Pushgateway on 127.0.0.1; the notice receiver over HTTPS.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
