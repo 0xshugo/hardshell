@@ -153,7 +153,7 @@ def creds(tmp_path: Path, **files: str) -> Path:
 
 
 def test_deny_terms_credential_adds_names(tmp_path: Path) -> None:
-    directory = creds(tmp_path, notify_url="https://sink.invalid/x\n",
+    directory = creds(tmp_path, notify_url="https://sink.invalid/x\n", notify_key=KEY.decode(),
                       notify_deny_terms="# local names\nselfeval\n")  # fmt: skip
     s = notify.Sink.load(stop=lambda: False, directory=directory)
     poster = Poster()
@@ -180,10 +180,37 @@ def test_signature_is_hmac_over_timestamp_and_body() -> None:
     assert KEY.decode() not in body.decode()
 
 
-def test_no_key_means_no_signature() -> None:
+def test_a_sink_without_a_key_is_refused_and_sends_nothing() -> None:
     poster = Poster()
-    sink(poster, key=None).flush(review_state(1), T0, {})
-    assert "X-Hardshell-Signature" not in poster.calls[0][2]
+    with pytest.raises(notify.SinkMisconfigured, match="key missing"):
+        sink(poster, key=None)
+    with pytest.raises(notify.SinkMisconfigured, match="key missing"):
+        sink(poster, key=b"")
+    assert poster.calls == []
+
+
+def test_flush_fails_closed_if_the_key_is_cleared_after_construction() -> None:
+    poster = Poster()
+    s = sink(poster)
+    s.key = None
+    st = review_state(1)
+    with pytest.raises(notify.SinkMisconfigured, match="key missing"):
+        s.flush(st, T0, {})
+    assert poster.calls == [] and st["outbox"][0]["status"] == "queued"
+
+
+def test_a_url_credential_without_a_key_credential_is_refused(tmp_path: Path) -> None:
+    for files in ({"notify_url": "https://sink.invalid/x"},
+                  {"notify_url": "https://sink.invalid/x", "notify_key": "\n"}):  # fmt: skip
+        directory = creds(tmp_path, **files)
+        with pytest.raises(notify.SinkMisconfigured, match="key missing") as err:
+            notify.Sink.load(stop=lambda: False, directory=directory)
+        assert "https://" not in str(err.value)
+
+
+def test_no_url_and_no_key_is_a_quiet_sink(tmp_path: Path) -> None:
+    s = notify.Sink.load(stop=lambda: False, directory=creds(tmp_path))
+    assert s.url is None and s.flush(review_state(1), T0, {}) == []
 
 
 # --- sink configuration ---------------------------------------------------------------------
@@ -238,7 +265,7 @@ def test_credentials_are_read_from_files_not_the_environment(
 
 
 def test_unreadable_deny_terms_refuse_the_sink_without_crashing(tmp_path: Path) -> None:
-    directory = creds(tmp_path, notify_url="https://sink.invalid/x")
+    directory = creds(tmp_path, notify_url="https://sink.invalid/x", notify_key=KEY.decode())
     (directory / notify.CRED_DENY_TERMS).mkdir()  # reading it fails (IsADirectoryError)
     with pytest.raises(notify.SinkMisconfigured) as err:
         notify.Sink.load(stop=lambda: False, directory=directory)

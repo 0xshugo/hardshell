@@ -206,7 +206,7 @@ def test_jobs_only_queue_and_the_event_core_sends_on_one_ledger(tmp_path: Path) 
     outbox = json.loads((r.state_dir / "outbox.json").read_text())["outbox"]
     assert [(n["kind"], n["status"]) for n in outbox] == [("review_due", "queued")]
     poster = Poster(status=503)
-    sink = notify.Sink(url="https://sink.invalid/x", post=poster)
+    sink = notify.Sink(url="https://sink.invalid/x", key=b"k" * 32, post=poster)
     ledger: dict = {}
     later = WED + timedelta(minutes=5)
     queued, sent = jobs.flush_outbox(r.state_dir, sink, later, ledger=ledger)
@@ -227,7 +227,7 @@ def test_events_and_jobs_share_the_hourly_limit(tmp_path: Path) -> None:
     r = runner(tmp_path, FakeRun(exits={"upstream_metrics.py": 1}))
     r.run_job("upstream-metrics")  # queues job_failed
     poster = Poster()
-    sink = notify.Sink(url="https://sink.invalid/x", post=poster)
+    sink = notify.Sink(url="https://sink.invalid/x", key=b"k" * 32, post=poster)
     spool = tmp_path / "spool"
     for name in ("requests", "results"):
         (spool / name).mkdir(parents=True)
@@ -286,7 +286,7 @@ def test_jobs_share_one_checkout_lock(tmp_path: Path) -> None:
 
 def test_failure_sends_job_failed_once_a_day(tmp_path: Path) -> None:
     poster = Poster()
-    sink = notify.Sink(url="https://sink.invalid/x", post=poster)
+    sink = notify.Sink(url="https://sink.invalid/x", key=b"k" * 32, post=poster)
     run = FakeRun(exits={"upstream_metrics.py": 1})
     r = runner(tmp_path, run, sink=sink)
     r.run_job("upstream-metrics")
@@ -300,7 +300,7 @@ def test_failure_sends_job_failed_once_a_day(tmp_path: Path) -> None:
 
 def test_score_report_makes_the_review_due(tmp_path: Path) -> None:
     poster = Poster()
-    sink = notify.Sink(url="https://sink.invalid/x", post=poster)
+    sink = notify.Sink(url="https://sink.invalid/x", key=b"k" * 32, post=poster)
     runner(tmp_path, FakeRun(), sink=sink).run_job("score-report")
     monday = datetime(2026, 12, 21, 0, 0, tzinfo=UTC)
     runner(tmp_path, FakeRun(), now=monday, sink=sink).run_job("score-report")
@@ -313,7 +313,7 @@ def test_score_report_makes_the_review_due(tmp_path: Path) -> None:
 def test_review_weekly_needs_no_checkout(tmp_path: Path) -> None:
     run = FakeRun()
     poster = Poster()
-    sink = notify.Sink(url="https://sink.invalid/x", post=poster)
+    sink = notify.Sink(url="https://sink.invalid/x", key=b"k" * 32, post=poster)
     result = runner(tmp_path, run, sink=sink).run_job("review-weekly")
     assert result.outcome == "ok" and run.calls == []
     assert poster.bodies[0]["subject"] == "weekly_merged_pr_review"

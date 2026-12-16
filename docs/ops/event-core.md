@@ -161,8 +161,9 @@ hardshell events check add --kind case-cleared --case <case_id> --after 24h --ev
   サービスの利用者（orca-control）が読める形で置かれるので、**orca-control として動くプロセス（Orca のボット・エージェントを含む）は
   その間 URL と鍵を読める**。つまり鍵は「orca-control 以外が偽の通知を作れない」ことは保証するが、orca-control 自体を信頼境界の内側に置いている。
 - **宛先**: `notify-url`。リポジトリにもログにも URL は出さない。`https://`、またはループバック宛ての `http://` だけ。リダイレクトは追わない。
-- **署名**: `notify-key`（16 文字以上）があれば `X-Hardshell-Signature: t=<unix>,v1=<hex(HMAC-SHA256(secret, "<t>.<body>"))>`。
-  無ければ署名なしで送る（ペイロードに秘密情報は無い）。受け手は 5 分より古い `t` を拒否する。
+- **署名**: すべての通知に `X-Hardshell-Signature: t=<unix>,v1=<hex(HMAC-SHA256(secret, "<t>.<body>"))>` を付ける。
+  `notify-url` があって `notify-key`（16 文字以上）が空・無い場合は fail closed: sink を拒否して何も送らず、通知は queued のまま残る
+  （tick は続き、`sink_error` を返す）。受け手は 5 分より古い `t` を拒否する。
 - **ペイロード**（`hardshell.event-notice/v1`）: 記録から **allowlist で作り直す**（`hardshell.feedback.redact` の `obj` / `enum` / `iso_time` /
   `count`）。キーは `schema, kind, dedupe_key, event_id, alertname, severity, route, state, attempts, max_attempts, outcome, verb,
   first_seen, last_change, firing_seconds, runbook, summary, sent_at` に限る。`alertname` は経路表とルールファイルにある名前だけで、

@@ -281,6 +281,14 @@ class Sink:
     stop: Callable[[], bool] = lambda: False
     deny_terms: tuple[str, ...] = field(default_factory=tuple)
 
+    def __post_init__(self) -> None:
+        self._require_key()
+
+    def _require_key(self) -> None:
+        """Fail closed: a sink with an address but no signing key would send unsigned notices."""
+        if self.url is not None and not self.key:
+            raise SinkMisconfigured("key missing")
+
     @classmethod
     def load(cls, stop: Callable[[], bool], directory: Path | None = None) -> Sink:
         """Read the sink from the systemd credentials. A bad or unreadable one raises
@@ -327,6 +335,7 @@ class Sink:
         trim_outbox(state, counters)
         if self.url is None:
             return []
+        self._require_key()  # never send an unsigned notice, even if the key was cleared since
         if self.deny_terms:
             r.use_deny_terms(self.deny_terms)
         sent: list[str] = []
@@ -364,8 +373,7 @@ class Sink:
                 "X-Hardshell-Event": notice["kind"],
                 "X-Hardshell-Delivery": f"{entry['dedupe_key']}-{entry.get('tries', 0)}",
             }
-            if self.key:
-                headers["X-Hardshell-Signature"] = sign(self.key, body, int(now.timestamp()))
+            headers["X-Hardshell-Signature"] = sign(self.key, body, int(now.timestamp()))
             entry["tries"] = int(entry.get("tries", 0)) + 1
             try:
                 status = self.post(self.url, body, headers)
