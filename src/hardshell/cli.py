@@ -1104,6 +1104,61 @@ def events_status_command(
         raise typer.Exit(2) from exc
 
 
+jobs_app = typer.Typer(
+    name="jobs",
+    help="Deterministic scheduled jobs run by timers (docs/ops/event-core.md 6).",
+    no_args_is_help=True,
+)
+app.add_typer(jobs_app, name="jobs")
+
+
+@jobs_app.command(name="list")
+def jobs_list_command() -> None:
+    """The fixed job table: task, expected interval and command lines."""
+    from hardshell.eventcore.jobs import JOBS
+
+    for job in JOBS.values():
+        typer.echo(f"{job.name}\tevery {job.interval}s")
+        for step in job.steps:
+            typer.echo("    " + " ".join(step))
+
+
+@jobs_app.command(name="run")
+def jobs_run_command(
+    task: Annotated[str, typer.Argument(help="Task name (hardshell jobs list)")],
+    state_dir: Annotated[
+        Path, typer.Option("--state-dir", help="Job status, outbox and the dedicated clone")
+    ] = Path("/var/lib/hardshell-jobs"),
+) -> None:
+    """Run one job now: Stop Switch, clean clone, fixed steps, heartbeat (exit 4: STOP)."""
+    import os
+
+    from hardshell.eventcore.jobs import DATA_ENV, DEFAULT_REPO, JOBS, REPO_ENV, JobRunner, push
+    from hardshell.eventcore.notify import Sink, SinkMisconfigured
+    from hardshell.eventcore.stopswitch import stop_engaged
+
+    if task not in JOBS:
+        typer.echo(f"unknown task; one of: {', '.join(JOBS)}", err=True)
+        raise typer.Exit(2)
+    try:
+        sink = Sink.from_env(stop=stop_engaged)
+    except SinkMisconfigured as exc:
+        typer.echo(f"notification sink refused ({exc}); notices stay queued", err=True)
+        sink = None
+    data = os.environ.get(DATA_ENV)
+    runner = JobRunner(
+        state_dir=state_dir,
+        data_dir=Path(data) if data else None,
+        repo=os.environ.get(REPO_ENV) or DEFAULT_REPO,
+        sink=sink,
+    )
+    result = runner.run_job(task)
+    typer.echo(json.dumps(result.__dict__, ensure_ascii=False))
+    push(task, runner.metrics(task, result))
+    if result.exit_code:
+        raise typer.Exit(result.exit_code)
+
+
 events_check_app = typer.Typer(
     name="check",
     help="Register a follow-up check instead of a hand-written wait (docs/ops/event-core.md 4.3).",

@@ -1,0 +1,59 @@
+# One deterministic scheduled job (docs/ops/event-core.md section 6), started by
+# hardshell-job-<task>.timer. The command lines are fixed in
+# src/hardshell/eventcore/jobs.py; each script keeps its own caps and Stop Switch.
+# Runs as orca-control: the jobs read and write the bot's data directory and use its
+# GitHub login (filer, release PR). It never touches the production tree: the scripts
+# run from a dedicated clone under /var/lib/hardshell-jobs/checkout.
+# Installed by operations/install-hardshell-events.sh; enabled only with --enable.
+[Unit]
+Description=Hardshell scheduled job %i
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/event-core.md
+# Inert until the installer has written the job settings.
+ConditionPathExists=/etc/hardshell-events/jobs.env
+
+[Service]
+Type=oneshot
+User=orca-control
+Group=orca-control
+ExecStart=/opt/hardshell-executor/venv/bin/hardshell jobs run %i
+# HARDSHELL_JOBS_DATA (the bot's data directory), optional HARDSHELL_JOBS_REPO.
+EnvironmentFile=/etc/hardshell-events/jobs.env
+# Optional, root:root 0600: HARDSHELL_EVENTS_WEBHOOK_URL / _SECRET for job_failed and
+# review_due notices. systemd reads it before dropping privileges.
+EnvironmentFile=-/etc/hardshell-events/notify.env
+Environment=HARDSHELL_PUSHGATEWAY_URL=http://127.0.0.1:9091
+# Exit 4 = the Stop Switch was engaged: not a unit failure (HardshellScheduleStale shows it).
+SuccessExitStatus=4
+StateDirectory=hardshell-jobs
+StateDirectoryMode=0750
+TimeoutStartSec=3600
+Nice=10
+CPUQuota=50%
+MemoryMax=1G
+TasksMax=64
+UMask=0077
+
+NoNewPrivileges=true
+ProtectSystem=strict
+# orca-control's home is /var/lib/orca-control, so /home stays hidden.
+ProtectHome=true
+# The data directory is added by the installer (drop-in 10-paths.conf); gh keeps its
+# state under the home's .config and .cache.
+ReadWritePaths=-/var/lib/orca-control/.config/gh -/var/lib/orca-control/.cache
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# GitHub (clone, gh, release PR), Prometheus/Alertmanager/Pushgateway on loopback.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
