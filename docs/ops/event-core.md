@@ -1,6 +1,6 @@
 # イベントコア（hardshell events）とジョブ timer
 
-Status: 設計（PR 1）、イベントコア本体（PR 2）、フォローアップ（PR 3）。残りは後続 PR で入り、**インストールしても無効のまま**（opsd と同じ）。有効化はオーナーの明示操作のみ。
+Status: 設計（PR 1）、イベントコア本体（PR 2）、フォローアップ（PR 3）、外向き通知（PR 4）。残りは後続 PR で入り、**インストールしても無効のまま**（opsd と同じ）。有効化はオーナーの明示操作のみ。
 関連: [`scheduled-jobs-inventory.md`](scheduled-jobs-inventory.md)（棚卸しと移設先）、[`ops-request-queue.md`](ops-request-queue.md)（opsd キュー、§4.7 自動修復）、
 [`runbook-alerts.md`](runbook-alerts.md)、[`monitoring.md`](monitoring.md)、[`../feedback-loop.md`](../feedback-loop.md)（redaction）。
 
@@ -151,12 +151,14 @@ hardshell events check add --kind case-cleared --case <case_id> --after 24h --ev
 - **ペイロード**（`hardshell.event-notice/v1`）: 記録から **allowlist で作り直す**（`hardshell.feedback.redact` の `obj` / `enum` / `iso_time` /
   `count`）。キーは `schema, kind, dedupe_key, event_id, alertname, severity, route, state, attempts, max_attempts, outcome, verb,
   first_seen, last_change, firing_seconds, runbook, summary, sent_at` に限る。`alertname` は経路表とルールファイルにある名前だけで、
-  それ以外は `unlisted`。`summary` は固定テンプレートに検証済みの値を入れ、`check_text()`（アドレス・URL・パス・digest・ホスト名・
+  それ以外は `unlisted`（`Orca*` や `*Discord*` のように追跡・チャットサービス名を含むルール名も `unlisted`）。受け手は
+  ホスト上で `hardshell events show <event_id>` を実行してラベル・履歴・完了報告を読む。`summary` は固定テンプレートに検証済みの値を入れ、`check_text()`（アドレス・URL・パス・digest・ホスト名・
   任意の deny 語）を通ったものだけ。ラベル値・コンテナ名・`--ref` は一切入らない。1 件でも検証に落ちたら送らずに数える（fail closed）。
 - **重複排除**: `dedupe_key`（kind とイベントキーのハッシュ）が同じものは 24 時間に 1 回。
 - **レート制限**: 1 時間 6 件、1 日 30 件。超えた分は outbox に残して次の枠で送る（優先度: 承認・修復失敗・新 critical → チェック・ジョブ失敗 →
   慢性 → review_due → resolved）。outbox は 200 件まで、超えたら優先度の低い古いものから捨てて数える。
-- **送信失敗**: 1・2・4…60 分の backoff で再送し、24 時間で諦めて数える（`HardshellEventNotifyFailing`）。
+- **送信失敗**: 1・2・4…60 分の backoff で再送し、24 時間で諦めて数える（`HardshellEventNotifyFailing`）。1 回の送信で 2 件失敗したら
+  残りは次の tick に回す（受け手の停止で状態のロックを長く握らない）。URL が解析できない設定は拒否として扱い、tick 自体は続ける。
 - **Orca 側**: 常駐 webhook オートメーション 1 本が受け、`kind` に応じて手順（triage、承認サマリ、自己評価…）を起動する。
   Community の利用者は任意の受け手（chat の incoming webhook、自前のサーバ）を指せる。
 

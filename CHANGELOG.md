@@ -65,6 +65,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   one-off check (read-only) that the same one-minute timer evaluates; a pass writes a report and a
   `resolved` notice, the last failed try a `check_failed` notice. A source that cannot be read is
   not a try and has a deadline.
+- **Event core notices go to a generic webhook sink** (2026-12-16): only for what needs a person
+  (`remediation_failed`, `new_critical`, `chronic_alert`, `approval_needed`, `check_failed`,
+  `job_failed`, `review_due`, and `resolved` for something already told). The address and an
+  optional HMAC-SHA256 key come from a root-only environment file; https, or http to loopback
+  only, no credentials in the URL, no redirects. Each payload (`hardshell.event-notice/v1`) is
+  rebuilt through the feedback redaction allowlist and its summary is text-checked; labels,
+  container names and paths never leave, and alert names outside the rule files are `unlisted`.
+  One notice per dedupe key per 24 h, at most 6 per hour and 30 per day, highest priority first;
+  failed sends back off for 24 h. `hardshell events show <id>` gives the receiver the details on
+  the host.
 
 - **early-warning: KEV promotion and a daily notify tier** (2026-12-16, owner decision): a case whose CVE is
   in the CISA KEV catalog (`intel/kev.py` `fetch_kev_catalog`, cached under `build/state/kev`) becomes

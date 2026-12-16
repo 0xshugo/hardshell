@@ -1,0 +1,381 @@
+"""Outbound notices: a generic webhook sink, only for what needs judgement or the owner.
+
+docs/ops/event-core.md section 5. Rules:
+
+- The address and the signing key come from the environment, which systemd fills from a
+  root-only file (``/etc/hardshell-events/notify.env``). Neither is ever logged or stored.
+  ``https://`` anywhere, or ``http://`` to loopback only; no credentials in the URL; no
+  redirects followed.
+- The payload is rebuilt from the event through an allowlist (``hardshell.feedback.redact``):
+  fixed keys, each value checked for its kind, and the summary rendered from a fixed template
+  and checked as text. Labels, container names, paths and the check reference never leave.
+  A notice that fails is not sent (fail closed) and is counted.
+- One notice per dedupe key per 24 h; at most 6 per hour and 30 per day. What does not fit
+  waits in the outbox, highest priority first. A failed send is retried with backoff for
+  24 h, then dropped and counted.
+- ``X-Hardshell-Signature: t=<unix>,v1=<hex HMAC-SHA256(key, "<t>.<body>")>`` when a key is
+  set. Receivers should refuse a ``t`` older than 5 minutes.
+- The Stop Switch is checked before every send.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+
+from hardshell.eventcore import routes as rt
+from hardshell.eventcore.alerts import RULE_ALERTS
+from hardshell.feedback import redact as r
+from hardshell.feedback.files import iso, parse_time
+
+NOTICE_SCHEMA = "hardshell.event-notice/v1"
+URL_ENV = "HARDSHELL_EVENTS_WEBHOOK_URL"
+KEY_ENV = "HARDSHELL_EVENTS_WEBHOOK_SECRET"
+DENY_TERMS_ENV = "HARDSHELL_EVENTS_DENY_TERMS"
+MIN_KEY_LEN = 16
+PER_HOUR = 6
+PER_DAY = 30
+# Failed sends per flush: an unreachable receiver (10 s timeout each) must not hold the
+# state lock for the whole outbox.
+FAILURES_PER_FLUSH = 2
+DEDUPE_WINDOW = 24 * 3600
+GIVE_UP_AFTER = 24 * 3600
+OUTBOX_MAX = 200
+TIMEOUT = 10
+# Lower number = sent first, dropped last.
+PRIORITY = {
+    "approval_needed": 0,
+    "remediation_failed": 0,
+    "new_critical": 0,
+    "check_failed": 1,
+    "job_failed": 1,
+    "chronic_alert": 2,
+    "review_due": 3,
+    "resolved": 4,
+}
+KINDS = tuple(PRIORITY)
+STATES = ("new", "requested", "verifying", "waiting_retry", "observing", "waiting_check",
+          "resolved", "given_up")  # fmt: skip
+OUTCOMES = ("none", "ok", "cooldown", "verify_failed", "no_result", "queue_unavailable",
+            "no_new_report", "not_run", "check_passed", "check_failed", "unverifiable",
+            "alert_cleared", "alert_resolved", "report_clean", "run_failed", "job_failed",
+            "due")  # fmt: skip
+VERBS = ("none", "restart-container", "runner-prune")
+SUBJECTS = ("none", "daily_selfeval", "weekly_review", "weekly_merged_pr_review")
+_EVENT_ID = re.compile(r"[0-9a-f]{16}")
+_TASK = re.compile(r"[a-z][a-z0-9-]{1,40}")
+
+TEMPLATES = {
+    "remediation_failed": "{alertname}: automatic remediation ({verb}) did not fix it after "
+    "{attempts} of {max_attempts} tries (last outcome {outcome}). Owner decision needed.",
+    "new_critical": "{alertname} is critical and has been firing for {firing_minutes} minutes "
+    "with no automatic remediation. Triage needed.",
+    "chronic_alert": "{alertname} is chronic (firing {firing_minutes} minutes in this episode, "
+    "or 3 or more episodes in 7 days). Root cause needed.",
+    "approval_needed": "{alertname}: a remediation playbook needs owner approval.",
+    "check_failed": "Registered check {event_id} gave up after {attempts} of {max_attempts} "
+    "failed tries (outcome {outcome}).",
+    "job_failed": "Scheduled job {task} failed (outcome {outcome}).",
+    "review_due": "Review step due: {subject}.",
+    "resolved": "{alertname} ({route}) is resolved (outcome {outcome}).",
+}
+
+
+class SinkMisconfigured(ValueError):  # noqa: N818 - a verdict
+    """The sink address or key is not acceptable; nothing is sent."""
+
+
+def check_url(url: str) -> str:
+    """Accept https anywhere, http to loopback only; never credentials in the URL."""
+    if len(url) > 2048 or any(ch.isspace() for ch in url):
+        raise SinkMisconfigured("url")
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        _ = parts.port  # raises on a bad port
+    except ValueError as exc:  # unbalanced brackets and the like: never echo the value
+        raise SinkMisconfigured("url") from exc
+    if parts.username or parts.password or not host:
+        raise SinkMisconfigured("url")
+    if parts.scheme == "https":
+        return url
+    if parts.scheme == "http":
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = host == "localhost"
+        if loopback:
+            return url
+    raise SinkMisconfigured("url")
+
+
+def sign(key: bytes, body: bytes, timestamp: int) -> str:
+    mac = hmac.new(key, f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
+    return f"t={timestamp},v1={mac}"
+
+
+def exported_alert(name: str) -> str:
+    """The alert name if it may leave the host, else ``unlisted``."""
+    if name not in RULE_ALERTS and name not in rt.NAMED_ALERTS:
+        return "unlisted"
+    try:
+        r.check_text(name)
+    except r.RedactionError:
+        return "unlisted"
+    return name
+
+
+def _runbook(alertname: str) -> str:
+    if alertname in RULE_ALERTS:
+        return f"docs/ops/runbook-alerts.md#{alertname.lower()}"
+    return "docs/ops/event-core.md"
+
+
+def _outcome(value: Any) -> str:
+    text = str(value or "none")
+    if text.startswith("not_run"):
+        return "not_run"
+    return text if text in OUTCOMES else "run_failed"
+
+
+SPEC = r.obj(
+    {
+        "schema": r.enum(NOTICE_SCHEMA),
+        "kind": r.enum(*KINDS),
+        "dedupe_key": r.dedupe_key,
+        "event_id": r._pattern(_EVENT_ID, "event_id", 16),
+        "alertname": r.member("alert_name", RULE_ALERTS | rt.NAMED_ALERTS | {"unlisted"}),
+        "severity": r.enum("critical", "warning", "none"),
+        "route": r.enum(*rt.ROUTES, "job"),
+        "state": r.enum(*STATES),
+        "attempts": r.count,
+        "max_attempts": r.count,
+        "outcome": r.enum(*OUTCOMES),
+        "verb": r.enum(*VERBS),
+        "task": r._pattern(_TASK, "task", 41),
+        "subject": r.enum(*SUBJECTS),
+        "first_seen": r.iso_time,
+        "last_change": r.iso_time,
+        "firing_seconds": r.seconds,
+        "runbook": r.enum(
+            "docs/ops/event-core.md",
+            *(f"docs/ops/runbook-alerts.md#{a.lower()}" for a in RULE_ALERTS),
+        ),
+        "summary": lambda value, path: r.check_text(value),
+        "sent_at": r.iso_time,
+    }
+)
+
+
+def build_notice(entry: dict[str, Any], state: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """The payload for one outbox entry; raises ``RedactionError`` if anything is off."""
+    kind = entry["kind"]
+    event = state["events"].get(entry.get("event_id", ""), {}) if entry.get("event_id") else {}
+    if entry.get("event_id") and not event:
+        raise r.RedactionError("untrusted_export:event:missing")
+    first_seen = event.get("first_seen") or entry["created_at"]
+    last = (event.get("history") or [{"at": entry["created_at"]}])[-1]["at"]
+    firing = max(0.0, (now - parse_time(first_seen)).total_seconds())
+    route = rt.ROUTES.get(event.get("route", ""))
+    verb = route.action.verb if route and route.action else "none"
+    alertname = exported_alert(event.get("alertname", "")) if event else "unlisted"
+    fields = {
+        "alertname": alertname,
+        "verb": verb,
+        "attempts": int(event.get("attempts", 0)),
+        "max_attempts": int(event.get("max_attempts", 0)),
+        "outcome": _outcome(entry.get("outcome") or event.get("outcome")),
+        "firing_minutes": int(firing // 60),
+        "event_id": entry.get("event_id") or "0" * 16,
+        "task": entry.get("task", "none-task"),
+        "subject": entry.get("subject", "none"),
+        "route": event.get("route", "job"),
+    }
+    summary = r.render(TEMPLATES[kind], _template_spec(kind), _template_fields(kind, fields))
+    notice = {
+        "schema": NOTICE_SCHEMA,
+        "kind": kind,
+        "dedupe_key": entry["dedupe_key"],
+        "event_id": fields["event_id"],
+        "alertname": alertname,
+        "severity": event.get("severity", "none"),
+        "route": fields["route"],
+        "state": event.get("state", "resolved" if kind == "resolved" else "observing"),
+        "attempts": fields["attempts"],
+        "max_attempts": fields["max_attempts"],
+        "outcome": fields["outcome"],
+        "verb": verb,
+        "task": fields["task"],
+        "subject": fields["subject"],
+        "first_seen": iso(parse_time(first_seen)),
+        "last_change": iso(parse_time(last)),
+        "firing_seconds": round(firing, 0),
+        "runbook": _runbook(alertname),
+        "summary": summary,
+        "sent_at": iso(now),
+    }
+    return r.redact(notice, SPEC)
+
+
+_FIELD_SPECS = {
+    "alertname": r.member("alert_name", RULE_ALERTS | rt.NAMED_ALERTS | {"unlisted"}),
+    "verb": r.enum(*VERBS),
+    "attempts": r.count,
+    "max_attempts": r.count,
+    "outcome": r.enum(*OUTCOMES),
+    "firing_minutes": r.count,
+    "event_id": r._pattern(_EVENT_ID, "event_id", 16),
+    "task": r._pattern(_TASK, "task", 41),
+    "subject": r.enum(*SUBJECTS),
+    "route": r.enum(*rt.ROUTES, "job"),
+}
+
+
+def _template_names(kind: str) -> list[str]:
+    return re.findall(r"\{([a-z_]+)\}", TEMPLATES[kind])
+
+
+def _template_spec(kind: str) -> dict[str, r.Validator]:
+    return {name: _FIELD_SPECS[name] for name in _template_names(kind)}
+
+
+def _template_fields(kind: str, fields: dict[str, Any]) -> dict[str, Any]:
+    return {name: fields[name] for name in _template_names(kind)}
+
+
+# ------------------------------------------------------------------------------ sending
+Poster = Callable[[str, bytes, dict[str, str]], int]
+
+
+def http_post(url: str, body: bytes, headers: dict[str, str]) -> int:
+    with httpx.Client(timeout=TIMEOUT, follow_redirects=False) as client:
+        return client.post(url, content=body, headers=headers).status_code
+
+
+@dataclass
+class Sink:
+    url: str | None
+    key: bytes | None = None
+    post: Poster = http_post
+    stop: Callable[[], bool] = lambda: False
+    deny_terms: tuple[str, ...] = field(default_factory=tuple)
+
+    @classmethod
+    def from_env(cls, stop: Callable[[], bool]) -> Sink:
+        """Read the sink from the environment. A bad value raises; the caller reports it."""
+        url = os.environ.get(URL_ENV) or None
+        key_text = os.environ.get(KEY_ENV) or ""
+        if url is not None:
+            check_url(url)
+        if key_text and len(key_text) < MIN_KEY_LEN:
+            raise SinkMisconfigured("key too short")
+        deny_file = os.environ.get(DENY_TERMS_ENV)
+        terms = r.load_deny_terms(Path(deny_file)) if deny_file else ()
+        return cls(url=url, key=key_text.encode() or None, stop=stop, deny_terms=terms)
+
+    def flush(self, state: dict[str, Any], now: datetime, counters: dict[str, int]) -> list[str]:
+        """Send what is due; returns ``"<kind>:<dedupe>"`` of each sent notice."""
+        sent_log: dict[str, str] = state.setdefault("sent", {})
+        times: list[str] = state.setdefault("sent_times", [])
+        day_ago = now - timedelta(days=1)
+        times[:] = [t for t in times if parse_time(t) >= day_ago]
+        for key in [k for k, t in sent_log.items() if parse_time(t) < day_ago]:
+            del sent_log[key]
+        trim_outbox(state, counters)
+        if self.url is None:
+            return []
+        if self.deny_terms:
+            r.use_deny_terms(self.deny_terms)
+        sent: list[str] = []
+        failures = 0
+        queued = [n for n in state["outbox"] if n.get("status") == "queued"]
+        queued.sort(key=lambda n: (PRIORITY.get(n["kind"], 9), n["created_at"]))
+        for entry in queued:
+            last = sent_log.get(entry["dedupe_key"])
+            if last and (now - parse_time(last)).total_seconds() < DEDUPE_WINDOW:
+                entry["status"] = "deduped"
+                _bump(counters, "notify_deduped")
+                continue
+            if entry.get("next_try_at") and parse_time(entry["next_try_at"]) > now:
+                continue
+            if (now - parse_time(entry["created_at"])).total_seconds() > GIVE_UP_AFTER:
+                entry["status"] = "dropped"
+                _bump(counters, "notify_dropped")
+                continue
+            hour = sum(1 for t in times if (now - parse_time(t)).total_seconds() < 3600)
+            if hour >= PER_HOUR or len(times) >= PER_DAY:
+                _bump(counters, "notify_rate_limited")
+                break  # the rest waits for the next window, highest priority first
+            try:
+                notice = build_notice(entry, state, now)
+            except (r.RedactionError, KeyError, ValueError):
+                entry["status"] = "rejected"
+                _bump(counters, "notify_rejected")
+                continue
+            if self.stop():
+                break
+            body = json.dumps(notice, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": "hardshell-events/1",
+                "X-Hardshell-Event": notice["kind"],
+                "X-Hardshell-Delivery": f"{entry['dedupe_key']}-{entry.get('tries', 0)}",
+            }
+            if self.key:
+                headers["X-Hardshell-Signature"] = sign(self.key, body, int(now.timestamp()))
+            entry["tries"] = int(entry.get("tries", 0)) + 1
+            try:
+                status = self.post(self.url, body, headers)
+            except httpx.HTTPError:
+                status = 0
+            if 200 <= status < 300:
+                entry["status"] = "sent"
+                entry["sent_at"] = iso(now)
+                sent_log[entry["dedupe_key"]] = iso(now)
+                times.append(iso(now))
+                _bump(counters, "notify_sent")
+                sent.append(f"{entry['kind']}:{entry['dedupe_key']}")
+            else:
+                backoff = min(60, 2 ** (entry["tries"] - 1))
+                entry["next_try_at"] = iso(now + timedelta(minutes=backoff))
+                entry["last_status"] = status
+                _bump(counters, "notify_failed")
+                failures += 1
+                if failures >= FAILURES_PER_FLUSH:
+                    break  # the receiver is down: the rest waits for the next tick
+        return sent
+
+
+def trim_outbox(state: dict[str, Any], counters: dict[str, int]) -> None:
+    """Keep at most ``OUTBOX_MAX`` queued notices: drop the lowest priority, oldest first."""
+    queued = [n for n in state["outbox"] if n.get("status") == "queued"]
+    excess = len(queued) - OUTBOX_MAX
+    if excess <= 0:
+        return
+    queued.sort(key=lambda n: (-PRIORITY.get(n["kind"], 9), n["created_at"]))
+    for entry in queued[:excess]:
+        entry["status"] = "dropped"
+        _bump(counters, "notify_dropped")
+
+
+def failing(state: dict[str, Any]) -> int:
+    """Queued notices whose send failed three times or more (HardshellEventNotifyFailing)."""
+    return sum(
+        1 for n in state["outbox"] if n.get("status") == "queued" and int(n.get("tries", 0)) >= 3
+    )
+
+
+def _bump(counters: dict[str, int], name: str) -> None:
+    counters[name] = int(counters.get(name, 0)) + 1
