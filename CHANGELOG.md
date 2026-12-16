@@ -75,6 +75,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   One notice per dedupe key per 24 h, at most 6 per hour and 30 per day, highest priority first;
   failed sends back off for 24 h. `hardshell events show <id>` gives the receiver the details on
   the host.
+- **Deterministic scheduled jobs run from HardShell timers** (2026-12-16): `hardshell jobs run
+  <task>` with a command table fixed in code (`score-report`, `feedback-queue`, `feedback-filer`,
+  `evidence-pack`, `upstream-metrics`, `release-prep`, `review-weekly`), started by
+  `hardshell-job-<task>.timer` through the hardened `hardshell-job@.service` as `orca-control`.
+  Each run checks the shared Stop Switch, uses a dedicated clean clone at `origin/main` (never the
+  production tree), keeps every script's own caps (the filer still files at most 5 per run and per
+  day), pushes a heartbeat with its expected interval, and sends `job_failed` or `review_due`
+  through the event-core sink. The filer runs only after that day's queue succeeded; the release
+  PR is prepared on the first weekday of the month only.
 
 - **early-warning: KEV promotion and a daily notify tier** (2026-12-16, owner decision): a case whose CVE is
   in the CISA KEV catalog (`intel/kev.py` `fetch_kev_catalog`, cached under `build/state/kev`) becomes

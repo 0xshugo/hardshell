@@ -1,6 +1,6 @@
 # イベントコア（hardshell events）とジョブ timer
 
-Status: 設計（PR 1）、イベントコア本体（PR 2）、フォローアップ（PR 3）、外向き通知（PR 4）。残りは後続 PR で入り、**インストールしても無効のまま**（opsd と同じ）。有効化はオーナーの明示操作のみ。
+Status: 設計（PR 1）、イベントコア本体（PR 2）、フォローアップ（PR 3）、外向き通知（PR 4）、ジョブ timer（PR 5）。残りは後続 PR で入り、**インストールしても無効のまま**（opsd と同じ）。有効化はオーナーの明示操作のみ。
 関連: [`scheduled-jobs-inventory.md`](scheduled-jobs-inventory.md)（棚卸しと移設先）、[`ops-request-queue.md`](ops-request-queue.md)（opsd キュー、§4.7 自動修復）、
 [`runbook-alerts.md`](runbook-alerts.md)、[`monitoring.md`](monitoring.md)、[`../feedback-loop.md`](../feedback-loop.md)（redaction）。
 
@@ -171,15 +171,23 @@ hardshell events check add --kind case-cleared --case <case_id> --after 24h --ev
 |---|---|---|---|
 | `score-report` | 毎日 07:20 | `scripts/rsi/score_report.py --out <data>/rsi/scores`。成功後に `review_due`（`daily_selfeval`、月曜は `weekly_review`） | 1 日 |
 | `feedback-queue` | 毎日 08:40 | `scripts/feedback/feedback_queue.py --queue … --scores … --selfeval … --merged-prs gh` | 1 日 |
-| `feedback-filer` | 毎日 08:50 | 当日の `feedback-queue` が成功しているときだけ `scripts/feedback/filer.py --queue … --apply`（1 回 5 件・1 日 5 件、Stop Switch。上限は渡さない） | 1 日 |
+| `feedback-filer` | 毎日 08:50 | 当日の `feedback-queue` が成功しているときだけ `scripts/feedback/filer.py --queue … --log <data>/feedback/filer.log --apply`（1 回 5 件・1 日 5 件、Stop Switch。上限は渡さない） | 1 日 |
 | `evidence-pack` | 毎日 08:55 | `scripts/feedback/evidence_pack.py --scores … --selfeval … --out <data>/feedback/evidence` | 1 日 |
 | `upstream-metrics` | 毎日 09:00 | `scripts/rsi/upstream_metrics.py --queue … --evidence … --out <data>/rsi-upstream` | 1 日 |
 | `release-prep` | 毎月 1〜3 日 09:30 | その月の最初の平日だけ `prepare_release.py`（dry-run）→ `--open-pr`。マージ・タグはしない | 31 日 |
 | `review-weekly` | 月曜 09:00 | `review_due`（`weekly_merged_pr_review`）を出すだけ | 7 日 |
 
 - 作業ツリーはジョブ専用のクローン（`/var/lib/hardshell-jobs/checkout`）。実行前に `origin/main` へ fast-forward し、汚れていたら失敗にする。
-  本番ツリー `/home/shugo/hardshell` は使わない（スクリプト側も拒否する）。
+  本番ツリー `/home/shugo/hardshell` は使わない（スクリプト側も拒否する）。クローンは全 task で 1 つなので、同期とスクリプト実行は
+  共通のロック（`checkout.state`）の下で 1 つずつ行う（停止後に複数の timer が追いついても重ならない）。
 - データ置き場（`<data>`）は `jobs.env` の `HARDSHELL_JOBS_DATA`（ボットの既存の置き場をそのまま使える）。
+- 表は `hardshell jobs list` で見られる。手で 1 回動かすときは `sudo systemctl start hardshell-job@<task>.service`
+  （orca-control の手元なら `hardshell jobs run <task>`。同じ状態ファイルとロックを使う）。
+- Stop Switch はジョブの開始時と各ステップの前に確認する。スクリプト自身も確認し、止まったときは exit 4（成功にならない）。
+- `feedback-filer` は当日（JST）の `feedback-queue` が成功していなければ走らない（exit 3、`job_failed`）。
+- 失敗したら `job_failed`（同じ task は 1 日 1 回）、`score-report` 成功後は `review_due`（`daily_selfeval`、月曜は `weekly_review`）、
+  `review-weekly` は `review_due`（`weekly_merged_pr_review`）。通知は §5 と同じ sink・規則で、outbox は `/var/lib/hardshell-jobs/outbox.json`。
+  送れなかった通知は各ジョブの実行と、イベントコアの毎分の tick（`--jobs-state`）が再送する（1 日待たない）。
 - 各実行で Pushgateway（`job="hardshell_jobs", task="<task>"`）に `hardshell_job_last_run_timestamp_seconds`、
   `hardshell_job_last_success_timestamp_seconds`、`hardshell_job_last_exit_code`、`hardshell_job_duration_seconds`、
   `hardshell_job_expected_interval_seconds` を push する。失敗したら `job_failed` を通知する。

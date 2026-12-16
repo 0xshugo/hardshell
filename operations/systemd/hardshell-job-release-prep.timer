@@ -1,0 +1,15 @@
+# monthly release PR on the first weekday (dry run, then --open-pr)
+# Installed by operations/install-hardshell-events.sh; enabled only with --enable.
+[Unit]
+Description=Hardshell job release-prep (monthly release PR on the first weekday (dry run, then --open-pr))
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/event-core.md
+
+[Timer]
+OnCalendar=*-*-01..03 09:30:00 Asia/Tokyo
+# A run missed while the host was down runs once at boot.
+Persistent=true
+AccuracySec=1min
+Unit=hardshell-job@release-prep.service
+
+[Install]
+WantedBy=timers.target

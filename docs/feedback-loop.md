@@ -256,6 +256,11 @@ python3 -I scripts/rsi/upstream_metrics.py \
 
 ## 7. Running the loop (bot)
 
+Once the job timers are enabled (`operations/install-hardshell-events.sh --enable`,
+[`ops/event-core.md`](ops/event-core.md) §6), these run from `hardshell-job-<task>.timer` on the host
+with the same command lines, and the bot automation below is no longer needed. Until then the bot
+runs them as listed.
+
 | When | Command |
 |---|---|
 | Daily, after `score_report.py` | `feedback_queue.py --scores … --selfeval … --merged-prs gh` |

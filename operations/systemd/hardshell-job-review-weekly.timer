@@ -1,0 +1,15 @@
+# weekly merged-PR security review is due
+# Installed by operations/install-hardshell-events.sh; enabled only with --enable.
+[Unit]
+Description=Hardshell job review-weekly (weekly merged-PR security review is due)
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/event-core.md
+
+[Timer]
+OnCalendar=Mon *-*-* 09:00:00 Asia/Tokyo
+# A run missed while the host was down runs once at boot.
+Persistent=true
+AccuracySec=1min
+Unit=hardshell-job@review-weekly.service
+
+[Install]
+WantedBy=timers.target

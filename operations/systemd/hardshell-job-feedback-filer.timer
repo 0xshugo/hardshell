@@ -1,0 +1,15 @@
+# issue filer --apply after today's queue (5 per run, 5 per day)
+# Installed by operations/install-hardshell-events.sh; enabled only with --enable.
+[Unit]
+Description=Hardshell job feedback-filer (issue filer --apply after today's queue (5 per run, 5 per day))
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/event-core.md
+
+[Timer]
+OnCalendar=*-*-* 08:50:00 Asia/Tokyo
+# A run missed while the host was down runs once at boot.
+Persistent=true
+AccuracySec=1min
+Unit=hardshell-job@feedback-filer.service
+
+[Install]
+WantedBy=timers.target

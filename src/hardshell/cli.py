@@ -1022,6 +1022,9 @@ def events_tick_command(
         Path,
         typer.Option("--early-warning", help="Shared early-warning report (actionable cases)"),
     ] = Path("/var/lib/hardshell-shared/early-warning.json"),
+    jobs_state: Annotated[
+        Path, typer.Option("--jobs-state", help="Job timers' state (their notices are retried)")
+    ] = Path("/var/lib/hardshell-jobs"),
     spool: _SpoolOption = _OPS_SPOOL,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Decide, but request, save and send nothing")
@@ -1058,6 +1061,14 @@ def events_tick_command(
         typer.echo(f"event core refused: {exc}", err=True)
         raise typer.Exit(78) from exc
     result.sink_error = sink_error
+    if not dry_run and not result.stopped and sink is not None:
+        # The job timers run once a day; their failed notices are retried from here.
+        from hardshell.eventcore.jobs import flush_outbox
+
+        try:
+            flush_outbox(jobs_state, sink, datetime.now(UTC))
+        except OSError as exc:
+            result.errors.append(f"jobs outbox: {type(exc).__name__}")
     typer.echo(json.dumps(result.as_dict(), ensure_ascii=False))
     if not dry_run:
         body = heartbeat_metrics(state_dir, result, started=started, now=datetime.now(UTC))
@@ -1102,6 +1113,61 @@ def events_status_command(
     except RuntimeError as exc:
         typer.echo(f"cannot read the state: {exc}", err=True)
         raise typer.Exit(2) from exc
+
+
+jobs_app = typer.Typer(
+    name="jobs",
+    help="Deterministic scheduled jobs run by timers (docs/ops/event-core.md 6).",
+    no_args_is_help=True,
+)
+app.add_typer(jobs_app, name="jobs")
+
+
+@jobs_app.command(name="list")
+def jobs_list_command() -> None:
+    """The fixed job table: task, expected interval and command lines."""
+    from hardshell.eventcore.jobs import JOBS
+
+    for job in JOBS.values():
+        typer.echo(f"{job.name}\tevery {job.interval}s")
+        for step in job.steps:
+            typer.echo("    " + " ".join(step))
+
+
+@jobs_app.command(name="run")
+def jobs_run_command(
+    task: Annotated[str, typer.Argument(help="Task name (hardshell jobs list)")],
+    state_dir: Annotated[
+        Path, typer.Option("--state-dir", help="Job status, outbox and the dedicated clone")
+    ] = Path("/var/lib/hardshell-jobs"),
+) -> None:
+    """Run one job now: Stop Switch, clean clone, fixed steps, heartbeat (exit 4: STOP)."""
+    import os
+
+    from hardshell.eventcore.jobs import DATA_ENV, DEFAULT_REPO, JOBS, REPO_ENV, JobRunner, push
+    from hardshell.eventcore.notify import Sink, SinkMisconfigured
+    from hardshell.eventcore.stopswitch import stop_engaged
+
+    if task not in JOBS:
+        typer.echo(f"unknown task; one of: {', '.join(JOBS)}", err=True)
+        raise typer.Exit(2)
+    try:
+        sink = Sink.from_env(stop=stop_engaged)
+    except SinkMisconfigured as exc:
+        typer.echo(f"notification sink refused ({exc}); notices stay queued", err=True)
+        sink = None
+    data = os.environ.get(DATA_ENV)
+    runner = JobRunner(
+        state_dir=state_dir,
+        data_dir=Path(data) if data else None,
+        repo=os.environ.get(REPO_ENV) or DEFAULT_REPO,
+        sink=sink,
+    )
+    result = runner.run_job(task)
+    typer.echo(json.dumps(result.__dict__, ensure_ascii=False))
+    push(task, runner.metrics(task, result))
+    if result.exit_code:
+        raise typer.Exit(result.exit_code)
 
 
 events_check_app = typer.Typer(

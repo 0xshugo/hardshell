@@ -1,0 +1,15 @@
+# monthly evidence pack, month to date
+# Installed by operations/install-hardshell-events.sh; enabled only with --enable.
+[Unit]
+Description=Hardshell job evidence-pack (monthly evidence pack, month to date)
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/ops/event-core.md
+
+[Timer]
+OnCalendar=*-*-* 08:55:00 Asia/Tokyo
+# A run missed while the host was down runs once at boot.
+Persistent=true
+AccuracySec=1min
+Unit=hardshell-job@evidence-pack.service
+
+[Install]
+WantedBy=timers.target
