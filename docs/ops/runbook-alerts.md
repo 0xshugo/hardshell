@@ -95,6 +95,8 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [HardshellDeltaBaselineMissing](#hardshelldeltabaselinemissing) | warning | hardshell_alerts | bot（調査）→ Shugo | 0 / 0–2 |
 | [HardshellNewKEV](#hardshellnewkev) | critical | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 2 |
 | [HardshellNewHighEPSS](#hardshellnewhighepss) | warning | hardshell_alerts | bot（トリアージ）→ Shugo | 0 / 0–2 |
+| [HardshellScheduleStale](#hardshellschedulestale) | warning | hardshell_alerts | bot（調査）→ Shugo sudo | 0 / 0–2 |
+| [HardshellEventNotifyFailing](#hardshelleventnotifyfailing) | warning | hardshell_alerts | Shugo sudo | 0 / 2 |
 | [HostHealthPushStale](#hosthealthpushstale) | critical | host_health_alerts | Shugo sudo / あらもと | 0 / 1–2 |
 | [HostHealthDockerUnreadable](#hosthealthdockerunreadable) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
 | [HardshellAutoSyncAborting](#hardshellautosyncaborting) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
@@ -365,6 +367,34 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **修正**: bot がトリアージして Linear へ記録。修正はプレイブック経由で Shugo。
 - **Tier**: 0 / 0–2
 - **誤検知**: EPSS は毎日変動するので、0.7 前後を行き来する CVE で鳴る。
+
+### HardshellScheduleStale
+
+- **意味**: event core（`hardshell-events.timer`、1 分ごと）か HardShell ジョブタイマー（`hardshell-job-<task>.timer`）が、予定間隔の 1.5 倍 + 10 分のあいだ成功していない（`task` ラベル）。`event-core` ならアラートのルーティングと事後確認が止まっている。ジョブなら feedback / 証拠パック / スコア / リリース準備のどれかが止まっている。
+- **診断**:
+  ```bash
+  systemctl list-timers 'hardshell-*' --all --no-pager
+  hardshell events status
+  pq 'hardshell_job_last_exit_code{job="hardshell_jobs"} or hardshell_job_stop_switch{job="hardshell_jobs"}'
+  ```
+- **原因**: ① Stop Switch（`/etc/aoifuture/hardshell-ops.STOP`）が ON（`hardshell_job_stop_switch == 1`、exit 4）② ジョブのスクリプトが失敗（exit 1。`hardshell jobs list` の `last_exit`）③ ジョブ用クローン `/var/lib/hardshell-jobs/checkout` が汚れていて同期を拒否 ④ タイマーが disable された ⑤ Pushgateway 停止で push だけ失敗。
+- **修正**: ① 意図した停止なら待つ。解除は Shugo。② ③ は bot が原因を調べて PR、クローンの掃除や `journalctl -u hardshell-job@<task>` は Shugo sudo。④ `sudo operations/install-hardshell-events.sh --enable --data-dir …` を Shugo が再実行。⑤ は `hardshell-ops apply-compose aoi-system`（あらもと）。
+- **Tier**: 0 / 0–2
+- **誤検知**: タイマーを一度も動かしていない task は系列が無いので鳴らない（逆に、無効化した task の古い系列が Pushgateway に残ると鳴り続ける。無効化時は `--disable` が系列を消す）。
+
+### HardshellEventNotifyFailing
+
+- **意味**: event core の外部通知（リトライ後の失敗・新規 critical・慢性化・承認待ち）が 30 分以上送れていない。`kind="failing"` は受け手がエラーを返し続けている、`kind="sink_misconfigured"` は通知設定を拒否した。Alertmanager から Discord への通知は別系統で生きている。
+- **診断**:
+  ```bash
+  hardshell events status
+  stat -c '%U:%G %a %n' /etc/hardshell-events/notify.env
+  pq 'hardshell_events_outbox{job="hardshell_jobs"}'
+  ```
+- **原因**: 受け手（Orca の常設 webhook automation）の停止・URL の変更、署名鍵の不一致（受け手が 401）、`notify.env` の権限やスキーム（https 以外、または loopback 以外の http）の誤り。
+- **修正**: `notify.env` は秘密情報なので Shugo が直す（root:root 0600）。受け手側の再設定も Shugo。bot は値を見ない。
+- **Tier**: 0 / 2
+- **誤検知**: 受け手の一時障害は再送（1〜60 分のバックオフ）で解消すれば 30 分以内に消える。
 
 ### HostHealthPushStale
 

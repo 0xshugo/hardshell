@@ -12,6 +12,7 @@
 | 通知 | watch プロセス（ルールベース） | Discord HIGH / digest（`build/state/discord.env` + drop-in `20-discord.conf`） | webhook 未設定時はスキップ（失敗にしない） |
 | 監視 | Prometheus / Alertmanager + `hardshell-host-health.timer`（`orca-control`） | ルール評価と Discord 通知、ホスト・orca-server の健全性 push（[`monitoring.md`](monitoring.md)）。受けた後の対応とエスカレーション: [`runbook-alerts.md`](runbook-alerts.md) | 収集器からの docker 実行・root 実行 |
 | Tier 1 依頼 | `orca-control` → root `hardshell-opsd`（**未インストール・無効のまま出荷**） | 事前承認済み Tier 1 の 10 verb（`sync-hardshell` / `reload-alerts` / `apply-compose <allowlist>` / `apply-monitoring` / hardshell-* タイマー・サービスの start/restart / 自動修復の `runner-prune` と `restart-container <postiz>`）を spool 経由で依頼。レート制限 10 件/時間、Stop Switch、監査ログ。脅威モデルと有効化手順: [`ops-request-queue.md`](ops-request-queue.md) | Tier 2（firewall・sshd・ユーザー・sudoers・パッケージ・ツリー外パス）、任意コマンド |
+| イベント・定期ジョブ | `orca-control` の `hardshell-events.timer`（1 分）と `hardshell-job-<task>.timer`（**未インストール・無効のまま出荷**） | Alertmanager を loopback で pull し、経路表どおり opsd キューへ自動修復を依頼、事後確認・再試行・打ち切り・完了報告。外向き通知は判断が要るものだけ（HMAC 署名の汎用 webhook）。決定的な定期ジョブ（feedback、証拠パック、スコア、リリース準備 dry-run+PR）。設計と有効化手順: [`event-core.md`](event-core.md) | 判断（トリアージ・レビュー）、Tier 2、ホストへの直接変更 |
 
 ## パス
 

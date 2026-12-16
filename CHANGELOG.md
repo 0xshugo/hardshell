@@ -50,6 +50,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Event core watchdog and installer** (2026-12-16): `HardshellScheduleStale` fires when the
+  event core or a job timer has not succeeded within 1.5 times its interval plus 10 minutes
+  (a task that never succeeded counts from its first run), and `HardshellEventNotifyFailing`
+  when outbound notices fail or the notification settings are refused; both have promtool tests
+  and runbook sections. `operations/install-hardshell-events.sh` installs
+  `hardshell-events.service/.timer` (every minute), `hardshell-job@.service` and the job timers
+  inert; `--enable --data-dir DIR` writes the job settings, stops
+  `hardshell-autoremediate.timer` and enables the timers; `--verify` checks the inert or live
+  state and the permissions of `/etc/hardshell-events/notify.env`; `--disable` rolls back.
+  Operator steps: docs/ops/event-core.md §10.
 - **Event core (`hardshell events tick`, inert until enabled)** (2026-12-16): pulls the active
   alerts from Alertmanager over loopback (no listening socket) and reads an inbox of webhook-v4
   payloads; routes each alert by a table fixed in code; requests only the owner-approved

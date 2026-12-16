@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 import yaml
 
+from hardshell.eventcore.metrics import format_task_metrics
 from hardshell.watch_metrics import format_watch_metrics
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -303,6 +304,16 @@ def test_hardshell_rule_metrics_are_emitted_by_hardshell() -> None:
     emitted |= set(re.findall(r'echo "(hardshell_[a-z_]+)[{ ]', metrics_sh))
     emitted |= set(re.findall(r'echo "# TYPE (hardshell_[a-z_]+) gauge"', metrics_sh))
     assert "/metrics/job/hardshell/mode/$MODE" in metrics_sh  # source of the mode label
+    # The event core and the job timers push their heartbeat (job hardshell_jobs).
+    heartbeat = format_task_metrics(
+        last_run=0,
+        last_success=0,
+        exit_code=0,
+        expected_interval=60,
+        duration=1,
+        extra={"hardshell_events_outbox": {"failing": 0}},
+    )
+    emitted |= set(re.findall(r"^([a-z_]+)[{ ]", heartbeat, re.M))
     used: set[str] = set()
     for rule in _alerts(HARDSHELL_RULES):
         used |= _metric_names(rule["expr"])

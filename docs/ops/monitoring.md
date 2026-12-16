@@ -134,6 +134,8 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | HardshellDeltaBaselineMissing | daily の前回レポートを比較に使えなかった（`hardshell_delta_baseline_ok == 0`） | warning |
 | HardshellNewKEV | daily KEV 件数が 24h 前より多い | critical |
 | HardshellNewHighEPSS | daily EPSS-high 件数が 24h 前より多い | warning |
+| HardshellScheduleStale | `time() - hardshell_job_last_success_timestamp_seconds` が task ごとの `expected_interval * 1.5 + 600` 超 10m（event core と HardShell ジョブタイマー） | warning |
+| HardshellEventNotifyFailing | `hardshell_events_outbox{kind=~"failing\|sink_misconfigured"} > 0` 30m | warning |
 | HostHealthPushStale | `push_time_seconds{job="host_health"}` が 300s 超古い（または系列なし）2m | critical |
 | HostHealthDockerUnreadable | `host_health_docker_readable == 0` 15m（ContainerDown / ContainerUnhealthy が盲目） | warning |
 | HardshellAutoSyncAborting | `sum_over_time(host_auto_sync_failed[15m]) > 0` 30m（自動同期の中断が続く） | warning |
@@ -321,6 +323,27 @@ EPSS >= 0.7 の finding が前日より増えた。
 ```bash
 jq '.findings[] | select((.epss_score // 0) >= 0.7)' reports/daily-<date>.json
 ```
+
+### HardshellScheduleStale
+
+event core（`hardshell-events.timer`、1 分ごと）か HardShell のジョブタイマー（`hardshell-job-<task>.timer`）が、
+予定間隔の 1.5 倍 + 10 分のあいだ成功していない。`task` ラベルで対象が分かる。一度も成功していない task は初回実行時刻を
+成功時刻として push するので、初回から失敗し続けても 1 間隔後に見える。Stop Switch
+（`/etc/aoifuture/hardshell-ops.STOP`）が ON の間も成功しないので発火する（`hardshell_job_stop_switch == 1` で区別できる）。
+タイマーを一度も動かしていない task は系列が無いので発火しない（有効化直後は `install-hardshell-events.sh --verify` で確認する）。
+詳細: [`event-core.md`](event-core.md) §7。
+
+```bash
+systemctl list-timers 'hardshell-*' --all --no-pager
+hardshell events status
+pq 'hardshell_job_last_exit_code{job="hardshell_jobs"}'
+```
+
+### HardshellEventNotifyFailing
+
+event core の外部通知（失敗・新規 critical・慢性化・承認待ち）が送れていない。`kind="failing"` は受け手が
+エラーを返し続けている、`kind="sink_misconfigured"` は `/etc/hardshell-events/notify.env` の URL か署名鍵を
+event core が拒否した（値は表示しない）。通知はキューに残り、24 時間で破棄される。
 
 ### HostHealthPushStale
 

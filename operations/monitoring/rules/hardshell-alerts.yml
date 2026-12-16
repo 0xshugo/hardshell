@@ -23,6 +23,8 @@
 #   hardshell_new_findings, hardshell_resolved_findings, hardshell_new_kev_findings,
 #   hardshell_new_clusters, hardshell_delta_baseline_ok
 #                                          bin/metrics.sh (job hardshell, label mode=daily|weekly)
+#   hardshell_job_*, hardshell_events_*    src/hardshell/eventcore/metrics.py (job hardshell_jobs,
+#                                          label task=event-core|<job timer>)
 groups:
   - name: hardshell_alerts
     rules:
@@ -251,3 +253,37 @@ groups:
             Exploitation likelihood rose for at least one finding. Find them with
             `jq '.findings[] | select((.epss_score // 0) >= 0.7)' reports/daily-<date>.json`.
             Runbook: docs/ops/monitoring.md#hardshellnewhighepss
+
+      # --- event core and job timers (docs/ops/event-core.md section 7) ---------------------
+      # Each task pushes its last success and its expected interval; a task that never
+      # succeeded pushes its first run time, so a first run that fails is seen too.
+      - alert: HardshellScheduleStale
+        expr: >-
+          (time() - hardshell_job_last_success_timestamp_seconds{job="hardshell_jobs"})
+          > on(job, task)
+          (hardshell_job_expected_interval_seconds{job="hardshell_jobs"} * 1.5 + 600)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'HardShell task {{ $labels.task }} has not succeeded within its interval'
+          description: >-
+            The event core or a job timer missed 1.5 times its schedule. Alerts are not being
+            routed (event-core) or a scheduled job is not running. Check
+            `systemctl list-timers 'hardshell-*' --all`, `hardshell events status` and
+            `hardshell_job_last_exit_code` / `hardshell_job_stop_switch` for this task.
+            Runbook: docs/ops/monitoring.md#hardshellschedulestale
+
+      - alert: HardshellEventNotifyFailing
+        expr: hardshell_events_outbox{job="hardshell_jobs",kind=~"failing|sink_misconfigured"} > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'HardShell event notices cannot be delivered ({{ $labels.kind }})'
+          description: >-
+            The event core keeps notices queued but cannot send them: the receiver fails or
+            the notification settings were refused. Failures after retries and approvals are
+            not reaching anyone outside the host. Check `hardshell events status` and the
+            permissions of /etc/hardshell-events/notify.env (root:root 0600).
+            Runbook: docs/ops/monitoring.md#hardshelleventnotifyfailing

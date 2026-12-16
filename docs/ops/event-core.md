@@ -1,6 +1,6 @@
 # イベントコア（hardshell events）とジョブ timer
 
-Status: 設計（PR 1）、イベントコア本体（PR 2）、フォローアップ（PR 3）、外向き通知（PR 4）、ジョブ timer（PR 5）。残りは後続 PR で入り、**インストールしても無効のまま**（opsd と同じ）。有効化はオーナーの明示操作のみ。
+Status: 実装済み（PR 1〜6）。**インストールしても無効のまま**（opsd と同じ）。有効化はオーナーの明示操作（`install-hardshell-events.sh --enable`）のみ。運用手順は §10。
 関連: [`scheduled-jobs-inventory.md`](scheduled-jobs-inventory.md)（棚卸しと移設先）、[`ops-request-queue.md`](ops-request-queue.md)（opsd キュー、§4.7 自動修復）、
 [`runbook-alerts.md`](runbook-alerts.md)、[`monitoring.md`](monitoring.md)、[`../feedback-loop.md`](../feedback-loop.md)（redaction）。
 
@@ -199,6 +199,13 @@ hardshell events check add --kind case-cleared --case <case_id> --after 24h --ev
 （初回失敗も 1 間隔後に見える）。Stop Switch を入れている間も発火する（止めたことを忘れないため）。通知経路は既存の
 Alertmanager → Discord で、イベントコア自身が止まっていても届く。
 
+`HardshellEventNotifyFailing`（warning、`for: 30m`）: 外向き通知が送れない（`hardshell_events_outbox{kind="failing"}`、
+または通知設定を拒否した `kind="sink_misconfigured"`）。
+
+ルールは `operations/monitoring/rules/hardshell-alerts.yml`、promtool テストは `rules/tests/hardshell-alerts.test.yml`。
+一度も動いていない task は系列が無いので鳴らない。有効化の直後は `--enable --verify` と `hardshell events status` で確認する。
+`--disable` は Pushgateway の系列も消す（古い系列で鳴り続けないように）。
+
 既存の timer は既存のアラートで見る（`HardshellWatchStale`、`HostHealthPushStale`、`AppRestartProbeStale`、`HardshellScanStale`、
 `HardshellAutoSyncAborting`）。
 
@@ -208,7 +215,8 @@ Alertmanager → Discord で、イベントコア自身が止まっていても�
   `HARDSHELL_OPS_STOP_FILE` はファイルを **足す** ことしかできない（置き換えられない）。filer・evidence pack・release prep と同じ規則。
 - STOP 中: 取り込みも依頼も通知もしない。tick は exit 4、ジョブは exit 4（成功にならないので watchdog に出る）。
 - インストーラ（`operations/install-hardshell-events.sh`）は unit を置くだけで **何も enable しない**。`--dry-run` で手順の表示、
-  `--verify` で無効状態のレシート、`--enable` で timer を有効化（このとき `hardshell-autoremediate.timer` を無効化）。
+  `--verify` で無効状態のレシート、`--enable` で timer を有効化（このとき `hardshell-autoremediate.timer` を無効化）、
+  `--disable` で元に戻す（`hardshell-autoremediate.timer` を再有効化）。
 
 ## 9. PR の分割
 
@@ -222,3 +230,65 @@ Alertmanager → Discord で、イベントコア自身が止まっていても�
 | 6 | Watchdog ルール + promtool テスト、インストーラ、運用手順 |
 
 RSI 台帳: `rsi-20261216-001`（proposed、risk_class `high`、reduces_detection `false`）。
+
+## 10. 運用手順（オーナー、本番ツリーで）
+
+前提: `install-hardshell-executor.sh` と `install-hardshell-opsd.sh --enable-queue` が済んでいる（イベントコアは opsd キューに依頼するだけ）。
+すべて root。`--dry-run` で何をするかを先に見る。
+
+```bash
+cd /home/shugo/hardshell && git pull --ff-only
+# 1. venv を更新（hardshell events / jobs が入る）
+sudo operations/install-hardshell-executor.sh --wheel
+# 2. 無効のまま配置して確認
+sudo operations/install-hardshell-events.sh --dry-run
+sudo operations/install-hardshell-events.sh
+sudo operations/install-hardshell-events.sh --verify
+# 3. アラートルール（HardshellScheduleStale / HardshellEventNotifyFailing）
+sudo operations/monitoring/apply-monitoring.sh --validate
+sudo operations/monitoring/apply-monitoring.sh --apply --merge
+# 4. （任意）通知先。値はリポジトリ・チャット・ログに出さない
+sudo install -m 0600 -o root -g root /dev/null /etc/hardshell-events/notify.env
+sudoedit /etc/hardshell-events/notify.env   # notify.env.example の 2 行を埋める
+# 5. 有効化（hardshell-autoremediate.timer を止め、event core とジョブ timer を有効化）
+sudo operations/install-hardshell-events.sh --enable --data-dir /var/lib/orca-control/.orca/bots/security-check-vps --dry-run
+sudo operations/install-hardshell-events.sh --enable --data-dir /var/lib/orca-control/.orca/bots/security-check-vps
+sudo operations/install-hardshell-events.sh --enable --verify
+```
+
+有効化の後（orca-control で読むだけ）:
+
+```bash
+hardshell events status          # 直近の tick、未解決イベント、outbox
+hardshell jobs list              # 各ジョブの最後の実行と exit
+systemctl list-timers 'hardshell-*' --no-pager
+```
+
+**ロールバック**: `sudo operations/install-hardshell-events.sh --disable`。event core とジョブ timer を止め、
+`hardshell-autoremediate.timer` を再び有効にし、`jobs.env` と Pushgateway の系列を消す。状態（`/var/lib/hardshell-events`、
+`/var/lib/hardshell-jobs`）と `notify.env` は残るので、`--enable` で同じ状態から再開できる。止めた後は Orca 側のオートメーション
+（[`scheduled-jobs-inventory.md`](scheduled-jobs-inventory.md) §3）を元に戻す。
+
+**一時停止**: `/etc/aoifuture/hardshell-ops.STOP` を置く（opsd・filer と共通）。event core もジョブも次の実行から何もしない（exit 4）。
+外すと続きから動く。止めている間は `HardshellScheduleStale` が鳴る。
+
+### 10.1 受け手（Orca の常設 webhook オートメーション）
+
+受け手は 1 本でよい。`X-Hardshell-Event`（= `kind`）で手順を選ぶ。署名は次のように確かめる（Python の例。鍵は受け手の秘密保管から読む）:
+
+```python
+import hashlib, hmac, time
+
+def verified(body: bytes, header: str, key: bytes, max_age: int = 300) -> bool:
+    parts = dict(p.split("=", 1) for p in header.split(","))
+    t = int(parts["t"])
+    if abs(time.time() - t) > max_age:
+        return False
+    want = hmac.new(key, f"{t}.".encode() + body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(want, parts["v1"])
+```
+
+- 同じ `dedupe_key` は 1 回だけ処理する（再送は `X-Hardshell-Delivery` が変わる）。
+- ペイロードにはラベル値もホスト名も無い。詳細は受け手がホスト上で `hardshell events show <event_id>` で読む。
+- `resolved` が来たら、同じ `event_id` で開いた Item を閉じる。
+
