@@ -25,6 +25,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from hardshell.eventcore import followup as fu
 from hardshell.eventcore import notify
 from hardshell.eventcore import routes as rt
@@ -63,6 +65,8 @@ _CASE_ID = re.compile(r"^[0-9a-f]{8,64}$")
 TICK_INTERVAL = 60  # seconds; the timer's period (the watchdog's expected interval)
 RESULT_TIMEOUT = 30 * 60  # no result this long after a request -> no_result
 NOT_RUN_RETRY = 10 * 60  # a request that did not run is asked again after this
+NOT_RUN_MAX = 6  # ... at most this many times in a row
+NOT_RUN_WINDOW = 24 * 3600  # ... or for this long, then it is given up (one notice)
 COOLDOWN_MARGIN = 5 * 60  # a retry waits this much past the runner's own cooldown
 COOLDOWN_RECHECK = 60 * 60  # a retry refused by the cooldown is asked again after this
 SUBMIT_ERRORS_MAX = 3
@@ -76,6 +80,10 @@ OPEN_STATES = frozenset(
     {"new", "requested", "verifying", "waiting_retry", "observing", "waiting_check"}
 )
 CLOSED_STATES = frozenset({"resolved", "given_up"})
+
+
+def _promql_value(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "")
 
 
 def _hash(*parts: str, size: int = 12) -> str:
@@ -183,11 +191,12 @@ class EventCore:
                 if self.stop():  # checked again before anything is requested
                     result.stopped = True
                     break
-                self._advance(state, state["events"][event_id], now, result, sources)
+                event = state["events"][event_id]
+                self._guarded(state, event, now, result, self._advance, sources)
             for event in list(state["events"].values()):
                 # A request whose alert cleared before its result came: still collect it.
                 if event["state"] == "requested" and event.get("cleared") and not result.stopped:
-                    self._collect(state, event, now, result)
+                    self._guarded(state, event, now, result, self._collect)
             self._notices(state, now, result)
             if self.sink is not None and not self.dry_run and not result.stopped:
                 result.sent = self.sink.flush(state, now, state["counters"])
@@ -204,6 +213,30 @@ class EventCore:
                 for path in batch.consumed:
                     path.unlink(missing_ok=True)
         return result
+
+    def _guarded(
+        self,
+        state: dict[str, Any],
+        event: dict[str, Any],
+        now: datetime,
+        result: TickResult,
+        step: Callable[..., None],
+        *args: Any,
+    ) -> None:
+        """One bad event (a value the request builder refuses, a broken record) fails alone:
+        the other events advance and the state is still saved."""
+        try:
+            step(state, event, now, result, *args)
+        except (ValueError, KeyError, TypeError) as exc:  # RequestInvalid is a ValueError
+            code = getattr(exc, "code", None) or type(exc).__name__
+            event["state"] = "given_up"
+            event["outcome"] = f"invalid:{code}"[:64]
+            event["request_id"] = None
+            event.pop("cleared", None)
+            self._log(event, now, f"failed in the tick ({event['outcome']})")
+            self._count(state, "event_errors")
+            result.errors.append(f"{event.get('id', '?')}: {event['outcome']}")
+            result.given_up.append(str(event.get("id", "?")))
 
     def _stopped_heartbeat(self) -> None:
         """Keep a stable first-run time while stopped: the watchdog sees a stop from the start."""
@@ -542,6 +575,11 @@ class EventCore:
             reason=evidence[:500],
             ref=f"event-core {event['id']} ({route.name})",
         )
+        if event.get("source") == "alertmanager" and not self._confirmed(event, route):
+            # Alertmanager takes alerts from anyone who can reach it; only Prometheus's own
+            # ALERTS series may trigger a remediation.
+            self._not_run(state, event, now, "unconfirmed", result)
+            return
         if self.dry_run:
             result.requested.append(f"{event['id']}:dry-run")
             return
@@ -563,6 +601,43 @@ class EventCore:
         event["state"] = "requested"
         self._log(event, now, f"requested {route.action.verb} id={request_id}")
         result.requested.append(event["id"])
+
+    def _confirmed(self, event: dict[str, Any], route: rt.Route) -> bool:
+        """The alert is firing in Prometheus (ALERTS, alertstate="firing") with the label the
+        action takes its target from, as hardshell ops auto-remediate checks it."""
+        assert route.action is not None
+        matchers = [f'alertname="{_promql_value(event["alertname"])}"', 'alertstate="firing"']
+        if route.action.arg_label:
+            value = event["labels"].get(route.action.arg_label, "")
+            matchers.append(f'{route.action.arg_label}="{_promql_value(value)}"')
+        query = self.query or fu.prometheus_query
+        try:
+            series = query(self.prometheus, "ALERTS{" + ",".join(matchers) + "}")
+        except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+            return False
+        return bool(series)
+
+    def _not_run(
+        self,
+        state: dict[str, Any],
+        event: dict[str, Any],
+        now: datetime,
+        reason: str,
+        result: TickResult,
+    ) -> None:
+        """Nothing ran (not confirmed, deferred, rate limited, expired, busy): not an attempt.
+        Asked again later, but at most NOT_RUN_MAX times or NOT_RUN_WINDOW, then given up."""
+        event["not_run"] = int(event.get("not_run", 0)) + 1
+        since = event.setdefault("not_run_since", iso(now))
+        event["request_id"] = None
+        event["outcome"] = f"not_run:{reason}"
+        waited = (now - parse_time(since)).total_seconds()
+        if event["not_run"] >= NOT_RUN_MAX or waited >= NOT_RUN_WINDOW:
+            self._give_up(state, event, now, f"not_run:{reason}", result)
+            return
+        event["state"] = "new" if event["attempts"] == 0 else "waiting_retry"
+        event["next_check_at"] = iso(now + timedelta(seconds=NOT_RUN_RETRY))
+        self._log(event, now, f"not run ({reason}), retry later")
 
     def _collect(
         self, state: dict[str, Any], event: dict[str, Any], now: datetime, result: TickResult
@@ -591,13 +666,11 @@ class EventCore:
                 event["attempts"] -= 1
                 self._close_cleared(state, event, now, event["cleared"], result)
                 return
-            # Nothing ran: not an attempt. Ask again a little later.
+            # Nothing ran: not an attempt. Ask again a little later (bounded).
             event["attempts"] -= 1
-            event["state"] = "new"
-            event["request_id"] = None
-            event["next_check_at"] = iso(now + timedelta(seconds=NOT_RUN_RETRY))
-            event["outcome"] = f"not_run:{reason if reason in RETRY_REASONS else 'runner_busy'}"
-            self._log(event, now, f"not run ({event['outcome']}), retry later")
+            self._not_run(
+                state, event, now, reason if reason in RETRY_REASONS else "runner_busy", result
+            )
             return
         if reason == "cooldown" and event["attempts"] > 1:
             # A retry that met our own first run's cooldown: nothing ran, wait for it to end.
@@ -608,6 +681,8 @@ class EventCore:
             event["next_check_at"] = iso(now + timedelta(seconds=COOLDOWN_RECHECK))
             self._log(event, now, "retry met the cooldown; asking again later")
             return
+        event.pop("not_run", None)
+        event.pop("not_run_since", None)
         # The runner's start, not our submission: its cooldown counts from there.
         try:
             event["ran_at"] = iso(parse_time(res.get("started_at")))
