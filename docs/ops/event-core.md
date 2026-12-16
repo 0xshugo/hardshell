@@ -238,8 +238,11 @@ RSI 台帳: `rsi-20261216-001`（proposed、risk_class `high`、reduces_detectio
 
 ```bash
 cd /home/shugo/hardshell && git pull --ff-only
-# 1. venv を更新（hardshell events / jobs が入る）
-sudo operations/install-hardshell-executor.sh --wheel
+# 1. venv を更新（hardshell events / jobs が入る）。wheel はレビュー済みのツリーから作り、digest を固定して渡す
+uv build --wheel --out-dir dist/          # uv が無ければ: python3 -m pip wheel --no-deps -w dist/ .
+WHEEL=$(ls -t dist/hardshell-*.whl | head -1); sha256sum "$WHEEL"
+sudo operations/install-hardshell-executor.sh --dry-run --wheel "$WHEEL" --wheel-sha256 <上の hex>
+sudo operations/install-hardshell-executor.sh --wheel "$WHEEL" --wheel-sha256 <上の hex>
 # 2. 無効のまま配置して確認
 sudo operations/install-hardshell-events.sh --dry-run
 sudo operations/install-hardshell-events.sh
@@ -264,7 +267,8 @@ hardshell jobs list              # 各ジョブの最後の実行と exit
 systemctl list-timers 'hardshell-*' --no-pager
 ```
 
-**ロールバック**: `sudo operations/install-hardshell-events.sh --disable`。event core とジョブ timer を止め、
+**ロールバック**: `sudo operations/install-hardshell-events.sh --disable`。event core とジョブ timer を止め、実行中の
+`hardshell-events.service` / `hardshell-job@*.service` も止めてから、
 `hardshell-autoremediate.timer` を再び有効にし、`jobs.env` と Pushgateway の系列を消す。状態（`/var/lib/hardshell-events`、
 `/var/lib/hardshell-jobs`）と `notify.env` は残るので、`--enable` で同じ状態から再開できる。止めた後は Orca 側のオートメーション
 （[`scheduled-jobs-inventory.md`](scheduled-jobs-inventory.md) §3）を元に戻す。

@@ -103,6 +103,10 @@ def test_disable_rolls_back_and_clears_the_heartbeats(tmp_path: Path) -> None:
     assert out.returncode == 0, out.stderr
     text = out.stdout
     assert "disable --now hardshell-events.timer" in text
+    # Running services stop before the legacy trigger returns and the heartbeats go.
+    stop = text.index("systemctl stop hardshell-events.service hardshell-job@")
+    assert stop < text.index("enable --now hardshell-autoremediate.timer")
+    assert stop < text.index("-X DELETE")
     assert "enable --now hardshell-autoremediate.timer" in text
     assert f"rm -f {tmp_path / 'etc' / 'jobs.env'}" in text
     assert not re.search(r"rm .*notify\.env", text)  # the owner's file stays

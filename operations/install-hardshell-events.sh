@@ -30,7 +30,8 @@
 #      cooldown would refuse a double run anyway), then enable --now hardshell-events.timer
 #      and every job timer.
 # With --disable only:
-#   disable --now the event core and job timers, enable --now hardshell-autoremediate.timer
+#   disable --now the event core and job timers, stop a run in progress (hardshell-events.service,
+#   hardshell-job@*.service), enable --now hardshell-autoremediate.timer
 #   again if it is installed, delete the heartbeat groups from the Pushgateway (so
 #   HardshellScheduleStale does not keep firing on old series) and remove jobs.env. Unit
 #   files, state (/var/lib/hardshell-events, /var/lib/hardshell-jobs) and notify.env stay.
@@ -288,6 +289,10 @@ disable_live() {
   for timer in $(timers); do
     run systemctl disable --now "$timer"
   done
+  # Stopping a timer leaves a run in progress: stop the services too, so nothing files an
+  # issue or opens a PR after the rollback, or pushes a heartbeat after it was deleted.
+  step "stop a run in progress (event core, job instances)"
+  run systemctl stop hardshell-events.service 'hardshell-job@*.service'
   if [[ -f "$UNIT_DIR/$LEGACY_TIMER" ]]; then
     step "start $LEGACY_TIMER again"
     run systemctl enable --now "$LEGACY_TIMER"
