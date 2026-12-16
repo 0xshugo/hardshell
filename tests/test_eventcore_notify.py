@@ -334,11 +334,31 @@ def test_stopped_tick_sends_nothing(tmp_path: Path, spool: Path) -> None:
 
 def test_heartbeat_reports_the_outbox(tmp_path: Path, spool: Path) -> None:
     poster = Poster(status=500)
-    alerts = Alerts()
-    alerts.current = [alert("HardshellActionableCase")]
-    core = make(tmp_path, spool, alerts=alerts, sink=sink(poster))
+    report = base._early_warning(tmp_path / "ew.json", "a" * 16)
+    core = make(tmp_path, spool, early_warning=report, sink=sink(poster))
     res = core.tick()
     body = base.ec.heartbeat_metrics(core.state_dir, res, started=T0, now=T0)
     assert 'hardshell_events_outbox{kind="queued"} 1.000' in body
     assert 'hardshell_events_notices{kind="failed"} 1.000' in body
     assert state(tmp_path)["outbox"][0]["last_status"] == 500
+
+
+def test_unparsable_url_is_a_configuration_error() -> None:
+    for url in ("https://[broken/hook", "https://[::1", "http://[zz]/x"):
+        with pytest.raises(notify.SinkMisconfigured):
+            notify.check_url(url)
+
+
+def test_a_failing_receiver_costs_a_bounded_number_of_attempts(tmp_path: Path, spool: Path) -> None:
+    poster = Poster(status=503)
+    st = {"outbox": [], "sent": {}, "sent_times": [], "events": {}}
+    for i in range(20):
+        st["outbox"].append(
+            {"kind": "job_failed", "dedupe_key": f"{i:012x}", "status": "queued",
+             "created_at": notify.iso(T0), "task": "evidence-pack", "outcome": "exit_1"}
+        )  # fmt: skip
+    counters: dict[str, int] = {}
+    sink(poster).flush(st, T0, counters)
+    # One outage must not hold the state lock for every queued notice.
+    assert len(poster.calls) == notify.FAILURES_PER_FLUSH
+    assert counters["notify_failed"] == notify.FAILURES_PER_FLUSH

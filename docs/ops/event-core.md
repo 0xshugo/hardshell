@@ -157,7 +157,8 @@ hardshell events check add --kind case-cleared --case <case_id> --after 24h --ev
 - **重複排除**: `dedupe_key`（kind とイベントキーのハッシュ）が同じものは 24 時間に 1 回。
 - **レート制限**: 1 時間 6 件、1 日 30 件。超えた分は outbox に残して次の枠で送る（優先度: 承認・修復失敗・新 critical → チェック・ジョブ失敗 →
   慢性 → review_due → resolved）。outbox は 200 件まで、超えたら優先度の低い古いものから捨てて数える。
-- **送信失敗**: 1・2・4…60 分の backoff で再送し、24 時間で諦めて数える（`HardshellEventNotifyFailing`）。
+- **送信失敗**: 1・2・4…60 分の backoff で再送し、24 時間で諦めて数える（`HardshellEventNotifyFailing`）。1 回の送信で 2 件失敗したら
+  残りは次の tick に回す（受け手の停止で状態のロックを長く握らない）。URL が解析できない設定は拒否として扱い、tick 自体は続ける。
 - **Orca 側**: 常駐 webhook オートメーション 1 本が受け、`kind` に応じて手順（triage、承認サマリ、自己評価…）を起動する。
   Community の利用者は任意の受け手（chat の incoming webhook、自前のサーバ）を指せる。
 

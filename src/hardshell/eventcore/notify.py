@@ -47,6 +47,9 @@ DENY_TERMS_ENV = "HARDSHELL_EVENTS_DENY_TERMS"
 MIN_KEY_LEN = 16
 PER_HOUR = 6
 PER_DAY = 30
+# Failed sends per flush: an unreachable receiver (10 s timeout each) must not hold the
+# state lock for the whole outbox.
+FAILURES_PER_FLUSH = 2
 DEDUPE_WINDOW = 24 * 3600
 GIVE_UP_AFTER = 24 * 3600
 OUTBOX_MAX = 200
@@ -98,13 +101,17 @@ def check_url(url: str) -> str:
     """Accept https anywhere, http to loopback only; never credentials in the URL."""
     if len(url) > 2048 or any(ch.isspace() for ch in url):
         raise SinkMisconfigured("url")
-    parts = urlsplit(url)
-    if parts.username or parts.password or not parts.hostname:
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        _ = parts.port  # raises on a bad port
+    except ValueError as exc:  # unbalanced brackets and the like: never echo the value
+        raise SinkMisconfigured("url") from exc
+    if parts.username or parts.password or not host:
         raise SinkMisconfigured("url")
     if parts.scheme == "https":
         return url
     if parts.scheme == "http":
-        host = parts.hostname
         try:
             loopback = ipaddress.ip_address(host).is_loopback
         except ValueError:
@@ -292,6 +299,7 @@ class Sink:
         if self.deny_terms:
             r.use_deny_terms(self.deny_terms)
         sent: list[str] = []
+        failures = 0
         queued = [n for n in state["outbox"] if n.get("status") == "queued"]
         queued.sort(key=lambda n: (PRIORITY.get(n["kind"], 9), n["created_at"]))
         for entry in queued:
@@ -344,6 +352,9 @@ class Sink:
                 entry["next_try_at"] = iso(now + timedelta(minutes=backoff))
                 entry["last_status"] = status
                 _bump(counters, "notify_failed")
+                failures += 1
+                if failures >= FAILURES_PER_FLUSH:
+                    break  # the receiver is down: the rest waits for the next tick
         return sent
 
 
