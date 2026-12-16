@@ -67,6 +67,7 @@ def no_stop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 def make(tmp_path: Path, spool: Path, **kw) -> ec.EventCore:
     kw.setdefault("report", None)
+    kw.setdefault("early_warning", None)
     kw.setdefault("alertmanager", "http://127.0.0.1:9093")
     core = ec.EventCore(
         state_dir=tmp_path / "state",
@@ -124,7 +125,9 @@ def test_route_table_is_fixed_and_only_uses_approved_verbs() -> None:
     assert routes.route_for("AppRestartLoop", {"container": "task-api"}, "warning").name == (
         "warning"
     )
-    assert routes.route_for("HardshellActionableCase", {}, "critical").name == "actionable-case"
+    assert routes.route_for("HardshellActionableCase", {}, "critical").name == "actionable-summary"
+    case = {"case": "a" * 16}
+    assert routes.route_for("HardshellActionableCase", case, "critical").name == "actionable-case"
     assert routes.route_for("HostRootDiskHigh", {}, "critical").name == "critical"
     assert routes.route_for("HostRootDiskHigh", {}, "warning").name == "warning"
     verbs = {r.action.verb for r in routes.ROUTES.values() if r.action}
@@ -166,6 +169,29 @@ def test_firing_loop_requests_one_restart_and_collects_the_report(
     assert (
         "解消: AppRestartLoop" in (tmp_path / "state" / "reports" / f"{event['id']}.md").read_text()
     )
+
+
+def test_result_is_collected_after_the_alert_cleared(tmp_path: Path, spool: Path) -> None:
+    alerts, clock = Alerts(), Clock()
+    alerts.current = [alert("AppRestartLoop", "warning", container=POSTIZ)]
+    core = make(tmp_path, spool, alerts=alerts, clock=clock)
+    core.tick()
+    ((request_id, _),) = requests(spool)
+    alerts.current = []  # the restart cleared the alert before the next tick
+    clock.advance(minutes=1)
+    res = core.tick()
+    assert res.resolved == []
+    (event,) = state(tmp_path)["events"].values()
+    assert event["state"] == "requested" and event["cleared"] == "alert_cleared"
+    answer(spool, request_id, "failed", "exit_1", {"ok": False, "stage": "restart"})
+    clock.advance(minutes=1)
+    res = core.tick()
+    assert res.resolved == [event["id"]] and res.given_up == []
+    event = state(tmp_path)["events"][event["id"]]
+    assert event["state"] == "resolved" and event["outcome"] == "exit_1"
+    assert "cleared" not in event
+    text = (tmp_path / "state" / "reports" / f"{event['id']}.md").read_text()
+    assert "解消: AppRestartLoop" in text and POSTIZ in text
 
 
 def test_not_run_results_are_not_attempts_and_are_asked_again(tmp_path: Path, spool: Path) -> None:
@@ -302,6 +328,13 @@ def test_fetch_alertmanager_uses_v2_active_only() -> None:
     with pytest.raises(ingest.IngestError):
         ingest.fetch_alertmanager(transport=httpx.MockTransport(broken))
 
+    def too_many(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[alert("X")] * (ingest.MAX_ALERTS + 1))
+
+    # A cut list would resolve the alerts left out: the poll counts as unreadable.
+    with pytest.raises(ingest.IngestError, match="too_many_alerts"):
+        ingest.fetch_alertmanager(transport=httpx.MockTransport(too_many))
+
 
 # --- runner residue from the daily report ---------------------------------------------------
 
@@ -374,12 +407,49 @@ def test_warnings_are_quiet_until_chronic(tmp_path: Path, spool: Path) -> None:
     assert core.tick().notices == []
 
 
-def test_actionable_case_needs_approval(tmp_path: Path, spool: Path) -> None:
-    alerts = Alerts()
-    alerts.current = [alert("HardshellActionableCase")]
-    res = make(tmp_path, spool, alerts=alerts).tick()
+def _early_warning(path: Path, *case_ids: str, at: datetime = T0) -> Path:
+    cases = [{"case_id": c, "status": "actionable", "product": "nginx"} for c in case_ids]
+    cases.append({"case_id": "f" * 16, "status": "potentially_affected"})
+    path.write_text(json.dumps({"cases": cases}))
+    os.utime(path, (at.timestamp(), at.timestamp()))
+    return path
+
+
+def test_each_actionable_case_needs_its_own_approval(tmp_path: Path, spool: Path) -> None:
+    alerts, clock = Alerts(), Clock()
+    # The aggregate alert only counts cases: it is watched, never announced.
+    alerts.current = [alert("HardshellActionableCase", status="actionable")]
+    report = _early_warning(tmp_path / "ew.json", "a" * 16)
+    core = make(tmp_path, spool, alerts=alerts, clock=clock, early_warning=report)
+    res = core.tick()
     assert [n.split(":")[0] for n in res.notices] == ["approval_needed"]
     assert requests(spool) == []
+    # A second case while the first is still actionable: a second approval.
+    clock.advance(minutes=30)
+    _early_warning(report, "a" * 16, "b" * 16, at=clock())
+    res = core.tick()
+    assert [n.split(":")[0] for n in res.notices] == ["approval_needed"]
+    st = state(tmp_path)
+    routes = sorted(e["route"] for e in st["events"].values())
+    assert routes == ["actionable-case", "actionable-case", "actionable-summary"]
+    # The first case is fixed: only its event resolves (and tells the receiver).
+    clock.advance(minutes=30)
+    _early_warning(report, "b" * 16, at=clock())
+    res = core.tick()
+    assert [n.split(":")[0] for n in res.notices] == ["resolved"]
+    assert len(res.resolved) == 1
+
+
+def test_unreadable_early_warning_resolves_no_case(tmp_path: Path, spool: Path) -> None:
+    clock = Clock()
+    report = _early_warning(tmp_path / "ew.json", "a" * 16)
+    core = make(tmp_path, spool, clock=clock, early_warning=report)
+    core.tick()
+    clock.advance(minutes=5)
+    report.write_text("{broken")
+    os.utime(report, (clock().timestamp(), clock().timestamp()))
+    res = core.tick()
+    assert res.resolved == [] and res.errors == ["early-warning: JSONDecodeError"]
 
 
 # --- Stop Switch ----------------------------------------------------------------------------
@@ -392,7 +462,15 @@ def test_stop_switch_stops_everything(tmp_path: Path, spool: Path) -> None:
     core = make(tmp_path, spool, alerts=alerts)
     res = core.tick()
     assert res.stopped and ec.exit_code(res) == stopswitch.EXIT_STOPPED
-    assert requests(spool) == [] and not (tmp_path / "state" / "state.json").exists()
+    assert requests(spool) == []
+    # Only the heartbeat's first run is kept, so the watchdog counts a stop from the start.
+    saved = state(tmp_path)
+    assert saved["events"] == {} and saved["heartbeat"] == {"first_run": ec.iso(T0)}
+    core.now.advance(minutes=30)
+    core.tick()
+    assert state(tmp_path)["heartbeat"] == {"first_run": ec.iso(T0)}
+    body = ec.heartbeat_metrics(core.state_dir, res, started=core.now(), now=core.now())
+    assert f"hardshell_job_last_success_timestamp_seconds {T0.timestamp():.3f}" in body
 
 
 def test_stop_switch_override_only_adds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

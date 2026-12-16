@@ -86,8 +86,11 @@ def fetch_alertmanager(
         raise IngestError(type(exc).__name__) from exc
     if not isinstance(data, list):
         raise IngestError("not_a_list")
+    if len(data) > MAX_ALERTS:
+        # A cut list would resolve the alerts left out: treat it as unreadable instead.
+        raise IngestError("too_many_alerts")
     alerts = []
-    for raw in data[:MAX_ALERTS]:
+    for raw in data:
         alert = normalise_alert(raw)
         if alert is not None:
             alerts.append(alert)

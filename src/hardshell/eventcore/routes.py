@@ -15,8 +15,9 @@ from hardshell.opsq.verbs import RESTART_CONTAINERS
 
 # Labels that tell one alert series from another for the same alert name. Others (pm2 app,
 # instance, values) only describe it, so several series of one container stay one event.
-KEY_LABELS = ("container", "name", "unit", "task", "mode", "job")
+KEY_LABELS = ("container", "name", "unit", "task", "mode", "job", "case")
 RUNNER_RESIDUE = "RunnerResidue"  # synthetic alert name for the daily-report trigger
+ACTIONABLE_ALERT = "HardshellActionableCase"
 MINUTE = 60
 HOUR = 3600
 DAY = 86_400
@@ -52,14 +53,25 @@ RUNNER_RESIDUE_ROUTE = Route(
     # Verified on the next daily report after the run; no sooner than this.
     verify_after=30 * MINUTE,
 )
+# One event per case_id of the shared early-warning report (core._ingest_cases).
 ACTIONABLE_CASE = Route(name="actionable-case", notify_kind="approval_needed")
+# The Alertmanager alert only counts cases; the cases themselves are followed above.
+ACTIONABLE_SUMMARY = Route(name="actionable-summary", notify_resolved=False)
 CRITICAL = Route(name="critical", notify_kind="new_critical", notify_after=15 * MINUTE)
 WARNING = Route(name="warning", notify_resolved=False)
 ROUTES = {
-    r.name: r for r in (APP_RESTART_LOOP, RUNNER_RESIDUE_ROUTE, ACTIONABLE_CASE, CRITICAL, WARNING)
+    r.name: r
+    for r in (
+        APP_RESTART_LOOP,
+        RUNNER_RESIDUE_ROUTE,
+        ACTIONABLE_CASE,
+        ACTIONABLE_SUMMARY,
+        CRITICAL,
+        WARNING,
+    )
 }
 # Alert names the core knows by name (the outbound notice may carry these, nothing else).
-NAMED_ALERTS = frozenset({"AppRestartLoop", "HardshellActionableCase", RUNNER_RESIDUE})
+NAMED_ALERTS = frozenset({"AppRestartLoop", ACTIONABLE_ALERT, RUNNER_RESIDUE})
 
 
 def route_for(alertname: str, labels: dict[str, Any], severity: str) -> Route:
@@ -67,8 +79,8 @@ def route_for(alertname: str, labels: dict[str, Any], severity: str) -> Route:
         return APP_RESTART_LOOP
     if alertname == RUNNER_RESIDUE:
         return RUNNER_RESIDUE_ROUTE
-    if alertname == "HardshellActionableCase":
-        return ACTIONABLE_CASE
+    if alertname == ACTIONABLE_ALERT:
+        return ACTIONABLE_CASE if labels.get("case") else ACTIONABLE_SUMMARY
     if severity == "critical":
         return CRITICAL
     return WARNING

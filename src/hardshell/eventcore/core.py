@@ -3,7 +3,8 @@
 Order of a tick (docs/ops/event-core.md section 2):
 
 1. Stop Switch: if engaged, do nothing but the heartbeat (exit 4).
-2. Ingest: Alertmanager (loopback pull) and the inbox; the daily report for runner residue.
+2. Ingest: Alertmanager (loopback pull) and the inbox; the daily report for runner residue;
+   the shared early-warning report for actionable cases (one event per case).
 3. Route new events; request the route's tier A verb through the ops queue.
 4. Collect results of earlier requests; write completion reports; resolve or escalate.
 5. Queue notices for what needs judgement (sent by :mod:`hardshell.eventcore.notify`).
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -52,8 +54,10 @@ from hardshell.opsq.verbs import build_request
 STATE_SCHEMA = "hardshell.events/v1"
 DEFAULT_STATE_DIR = Path("/var/lib/hardshell-events")
 DEFAULT_REPORT = Path("/var/lib/hardshell-shared/daily-latest.json")
+DEFAULT_EARLY_WARNING = Path("/var/lib/hardshell-shared/early-warning.json")
 REQUESTER = "orca-control"
 TASK = "event-core"
+_CASE_ID = re.compile(r"^[0-9a-f]{8,64}$")
 TICK_INTERVAL = 60  # seconds; the timer's period (the watchdog's expected interval)
 RESULT_TIMEOUT = 30 * 60  # no result this long after a request -> no_result
 NOT_RUN_RETRY = 10 * 60  # a request that did not run is asked again after this
@@ -121,6 +125,7 @@ class EventCore:
     spool_dir: Path = DEFAULT_SPOOL
     alertmanager: str | None = DEFAULT_ALERTMANAGER
     report: Path | None = DEFAULT_REPORT
+    early_warning: Path | None = DEFAULT_EARLY_WARNING
     dry_run: bool = False
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     fetch: Callable[[str], list[dict[str, Any]]] = fetch_alertmanager
@@ -143,6 +148,7 @@ class EventCore:
         result = TickResult()
         if self.stop():
             result.stopped = True
+            self._stopped_heartbeat()
             return result
         with locked(self.state_path):
             state = load_state(self.state_path)
@@ -150,6 +156,7 @@ class EventCore:
             batch = read_inbox(self.inbox)
             self._ingest_alerts(state, now, batch.alerts, result)
             self._ingest_report(state, now, result)
+            self._ingest_cases(state, now, result)
             if batch.rejected or batch.checks:
                 self._count(state, "inbox_rejected", batch.rejected + len(batch.checks))
             for event_id in list(state["open"].values()):
@@ -157,6 +164,10 @@ class EventCore:
                     result.stopped = True
                     break
                 self._advance(state, state["events"][event_id], now, result)
+            for event in list(state["events"].values()):
+                # A request whose alert cleared before its result came: still collect it.
+                if event["state"] == "requested" and event.get("cleared") and not result.stopped:
+                    self._collect(state, event, now, result)
             self._notices(state, now, result)
             self._prune(state, now)
             if not self.dry_run:
@@ -169,6 +180,21 @@ class EventCore:
                 for path in batch.consumed:
                     path.unlink(missing_ok=True)
         return result
+
+    def _stopped_heartbeat(self) -> None:
+        """Keep a stable first-run time while stopped: the watchdog sees a stop from the start."""
+        if self.dry_run:
+            return
+        with locked(self.state_path):
+            try:
+                state = load_state(self.state_path)
+            except RuntimeError:
+                return
+            beat = state["heartbeat"]
+            if "first_run" in beat:
+                return
+            beat["first_run"] = iso(self.now())
+            write_atomic(self.state_path, json.dumps(state, indent=1, sort_keys=True))
 
     # --------------------------------------------------------------- ingest
     def _ingest_alerts(
@@ -301,6 +327,50 @@ class EventCore:
         if not self.dry_run:
             state["report_mtime"] = mtime
 
+    def _ingest_cases(self, state: dict[str, Any], now: datetime, result: TickResult) -> None:
+        """One event per actionable case of the shared early-warning report.
+
+        ``HardshellActionableCase`` counts cases, so a second case while the first is still
+        actionable is no new alert. Cases are followed by ``case_id`` here instead; an
+        unreadable report resolves nothing.
+        """
+        if self.early_warning is None:
+            return
+        try:
+            mtime = self.early_warning.stat().st_mtime
+        except OSError:
+            return
+        if float(state.get("cases_mtime", 0)) >= mtime:
+            return
+        try:
+            data = json.loads(self.early_warning.read_text(encoding="utf-8"))
+            cases = data["cases"]
+            if not isinstance(cases, list):
+                raise ValueError("cases")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            result.errors.append(f"early-warning: {type(exc).__name__}")
+            return
+        name = rt.ACTIONABLE_ALERT
+        current: set[str] = set()
+        for case in cases:
+            if not isinstance(case, dict) or case.get("status") != "actionable":
+                continue
+            case_id = case.get("case_id")
+            if not isinstance(case_id, str) or not _CASE_ID.match(case_id):
+                continue
+            labels = {"alertname": name, "severity": "critical", "case": case_id}
+            key = event_key(name, labels)
+            current.add(key)
+            self._fire(
+                state, key, name, labels, iso(now), now, False, result, source="early-warning"
+            )
+        for key, event_id in list(state["open"].items()):
+            event = state["events"][event_id]
+            if event.get("source") == "early-warning" and key not in current:
+                self._resolve_key(state, key, now, "case_cleared", result)
+        if not self.dry_run:
+            state["cases_mtime"] = mtime
+
     # -------------------------------------------------------------- advance
     def _advance(
         self, state: dict[str, Any], event: dict[str, Any], now: datetime, result: TickResult
@@ -371,6 +441,10 @@ class EventCore:
             "counts": event.get("counts", {}),
         }
         if reason in RETRY_REASONS or helper.get("stage") == "runner_busy":
+            if event.get("cleared"):  # nothing ran and nothing is left to fix
+                event["attempts"] -= 1
+                self._close_cleared(state, event, now, event["cleared"], result)
+                return
             # Nothing ran: not an attempt. Ask again a little later.
             event["attempts"] -= 1
             event["state"] = "new"
@@ -399,6 +473,11 @@ class EventCore:
         report: str | None,
         result: TickResult,
     ) -> None:
+        if event.get("cleared"):
+            if report:
+                self._write_report(event, report)
+            self._close_cleared(state, event, now, outcome, result)
+            return
         event["state"] = "verifying"
         event["outcome"] = outcome
         route = rt.ROUTES[event["route"]]
@@ -418,6 +497,10 @@ class EventCore:
     ) -> None:
         if report:
             self._write_report(event, report)
+        if event.get("cleared"):
+            # The alert went away, but the run failed: keep the failure as the outcome.
+            self._close_cleared(state, event, now, outcome, result)
+            return
         self._give_up(state, event, now, outcome, result)
 
     def _give_up(
@@ -443,6 +526,12 @@ class EventCore:
             return
         event = state["events"][event_id]
         was = event["state"]
+        if was == "requested":
+            # The result is still to come: collect it, then close (see _close_cleared).
+            event["cleared"] = why
+            event["resolved_at"] = iso(now)
+            self._log(event, now, f"{why} while requested; collecting the result")
+            return
         event["state"] = "resolved"
         event["resolved_at"] = iso(now)
         if was != "given_up":
@@ -452,6 +541,25 @@ class EventCore:
         route = rt.ROUTES[event["route"]]
         if route.action is not None or event["notified"]:
             self._write_report(event, render_resolution(event, why))
+        if event["notified"] and route.notify_resolved:
+            self._queue_notice(state, event, "resolved", now, result)
+
+    def _close_cleared(
+        self,
+        state: dict[str, Any],
+        event: dict[str, Any],
+        now: datetime,
+        outcome: str,
+        result: TickResult,
+    ) -> None:
+        why = event.pop("cleared")
+        event["state"] = "resolved"
+        event["outcome"] = outcome
+        event["request_id"] = None
+        self._log(event, now, f"resolved ({why}) after the result ({outcome})")
+        result.resolved.append(event["id"])
+        self._write_report(event, render_resolution(event, why))
+        route = rt.ROUTES[event["route"]]
         if event["notified"] and route.notify_resolved:
             self._queue_notice(state, event, "resolved", now, result)
 

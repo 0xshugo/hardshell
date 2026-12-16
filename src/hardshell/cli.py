@@ -1018,6 +1018,10 @@ def events_tick_command(
     report: Annotated[
         Path, typer.Option("--report", help="Daily report (runner residue trigger)")
     ] = Path("/var/lib/hardshell-shared/daily-latest.json"),
+    early_warning: Annotated[
+        Path,
+        typer.Option("--early-warning", help="Shared early-warning report (actionable cases)"),
+    ] = Path("/var/lib/hardshell-shared/early-warning.json"),
     spool: _SpoolOption = _OPS_SPOOL,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Decide, but request, save and send nothing")
@@ -1035,6 +1039,7 @@ def events_tick_command(
         spool_dir=spool,
         alertmanager=alertmanager or None,
         report=report,
+        early_warning=early_warning,
         dry_run=dry_run,
     )
     try:
