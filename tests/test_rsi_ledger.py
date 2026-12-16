@@ -83,6 +83,7 @@ def test_repo_ledger_has_three_events_for_each_seeded_change():
         "rsi-20261205-002": ["proposed", "approved", "adopted"],
         "rsi-20261215-001": ["proposed"],
         "rsi-20261215-002": ["proposed"],
+        "rsi-20261216-001": ["proposed"],
     }
 
 
