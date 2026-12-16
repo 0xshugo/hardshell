@@ -155,6 +155,7 @@ def test_event_core_units_match_the_core() -> None:
         "SuccessExitStatus=4",
         "StateDirectory=hardshell-events",
         "ReadWritePaths=/var/spool/hardshell-ops/requests",
+        "ReadWritePaths=-/var/lib/hardshell-jobs",
         "ProtectSystem=strict",
         "NoNewPrivileges=true",
         "CapabilityBoundingSet=",

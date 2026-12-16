@@ -35,6 +35,8 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/spool/hardshell-ops/requests
+# The job timers' outbox: their failed notices are retried from here every minute.
+ReadWritePaths=-/var/lib/hardshell-jobs
 PrivateTmp=true
 PrivateDevices=true
 ProtectKernelTunables=true
