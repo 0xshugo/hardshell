@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from hardshell.eventcore import followup as fu
+from hardshell.eventcore import notify
 from hardshell.eventcore import routes as rt
 from hardshell.eventcore.ingest import (
     DEFAULT_ALERTMANAGER,
@@ -119,6 +120,8 @@ class TickResult:
     resolved: list[str] = field(default_factory=list)
     given_up: list[str] = field(default_factory=list)
     notices: list[str] = field(default_factory=list)
+    sent: list[str] = field(default_factory=list)
+    sink_error: bool = False
     errors: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -138,6 +141,7 @@ class EventCore:
     stop: Callable[[], bool] = stop_engaged
     prometheus: str = fu.DEFAULT_PROMETHEUS
     query: Callable[[str, str], list[Any]] | None = None
+    sink: notify.Sink | None = None
 
     @property
     def state_path(self) -> Path:
@@ -185,6 +189,10 @@ class EventCore:
                 if event["state"] == "requested" and event.get("cleared") and not result.stopped:
                     self._collect(state, event, now, result)
             self._notices(state, now, result)
+            if self.sink is not None and not self.dry_run and not result.stopped:
+                result.sent = self.sink.flush(state, now, state["counters"])
+            else:
+                notify.trim_outbox(state, state["counters"])
             self._prune(state, now)
             if not self.dry_run:
                 beat = state["heartbeat"]
@@ -829,7 +837,7 @@ class EventCore:
 def exit_code(result: TickResult) -> int:
     if result.stopped:
         return EXIT_STOPPED
-    return 1 if result.ingest_ok is False else 0
+    return 1 if result.ingest_ok is False or result.sink_error else 0
 
 
 def heartbeat_metrics(
@@ -848,6 +856,7 @@ def heartbeat_metrics(
         if route in open_by_route:
             open_by_route[route] += 1
     queued = sum(1 for n in state["outbox"] if n.get("status") == "queued")
+    counters = state.get("counters", {})
     return format_task_metrics(
         last_run=started.timestamp(),
         last_success=parse_time(success).timestamp(),
@@ -857,7 +866,16 @@ def heartbeat_metrics(
         stop_switch=result.stopped,
         extra={
             "hardshell_events_open": {k.replace("-", "_"): v for k, v in open_by_route.items()},
-            "hardshell_events_outbox": {"queued": queued},
+            "hardshell_events_outbox": {
+                "queued": queued,
+                "failing": notify.failing(state),
+                "sink_misconfigured": int(result.sink_error),
+            },
+            "hardshell_events_notices": {
+                k.removeprefix("notify_"): v
+                for k, v in sorted(counters.items())
+                if k.startswith("notify_")
+            },
         },
     )
 
@@ -883,6 +901,16 @@ def render_resolution(event: dict[str, Any], why: str) -> str:
         f"- 発火: {event['first_seen']} → 解消: {event['resolved_at']}",
     ]
     return "\n".join(lines) + "\n"
+
+
+def show(event_id: str, state_dir: Path = DEFAULT_STATE_DIR) -> dict[str, Any] | None:
+    """One event with its history and report, for the receiver of a notice (host only)."""
+    state = load_state(state_dir / "state.json")
+    event = state["events"].get(event_id)
+    if event is None:
+        return None
+    report = state_dir / "reports" / f"{event_id}.md"
+    return {**event, "report": report.read_text(encoding="utf-8") if report.exists() else None}
 
 
 def status(state_dir: Path = DEFAULT_STATE_DIR) -> dict[str, Any]:

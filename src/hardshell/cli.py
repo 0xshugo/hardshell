@@ -1032,8 +1032,17 @@ def events_tick_command(
 
     from hardshell.eventcore.core import EventCore, exit_code, heartbeat_metrics
     from hardshell.eventcore.metrics import push_task_metrics
+    from hardshell.eventcore.notify import Sink, SinkMisconfigured
+    from hardshell.eventcore.stopswitch import stop_engaged
 
     started = datetime.now(UTC)
+    sink_error = False
+    try:
+        sink = Sink.from_env(stop=stop_engaged)
+    except SinkMisconfigured as exc:
+        # Never echo the value: only that it was refused.
+        typer.echo(f"notification sink refused ({exc}); notices stay queued", err=True)
+        sink, sink_error = None, True
     core = EventCore(
         state_dir=state_dir,
         spool_dir=spool,
@@ -1041,12 +1050,14 @@ def events_tick_command(
         report=report,
         early_warning=early_warning,
         dry_run=dry_run,
+        sink=sink,
     )
     try:
         result = core.tick()
     except RuntimeError as exc:
         typer.echo(f"event core refused: {exc}", err=True)
         raise typer.Exit(78) from exc
+    result.sink_error = sink_error
     typer.echo(json.dumps(result.as_dict(), ensure_ascii=False))
     if not dry_run:
         body = heartbeat_metrics(state_dir, result, started=started, now=datetime.now(UTC))
@@ -1054,6 +1065,27 @@ def events_tick_command(
     code = exit_code(result)
     if code:
         raise typer.Exit(code)
+
+
+@events_app.command(name="show")
+def events_show_command(
+    event_id: Annotated[str, typer.Argument(help="Event id from a notice or the status")],
+    state_dir: Annotated[
+        Path, typer.Option("--state-dir", help="Event core state directory")
+    ] = _EVENTS_STATE,
+) -> None:
+    """One event with labels, history and report (host only; notices carry the id only)."""
+    from hardshell.eventcore.core import show
+
+    try:
+        event = show(event_id, state_dir)
+    except RuntimeError as exc:
+        typer.echo(f"cannot read the state: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    if event is None:
+        typer.echo("no such event", err=True)
+        raise typer.Exit(1)
+    typer.echo(json.dumps(event, indent=2, ensure_ascii=False))
 
 
 @events_app.command(name="status")
