@@ -47,7 +47,7 @@ Status: 棚卸しと移設先の決定。移設の実装は [`event-core.md`](ev
 | オートメーション | 周期 | 何をするか | 種類 | 移設先 |
 |---|---|---|---|---|
 | `hardshell-alert-triage` | 30 分ごと（precheck `precheck-critical-alerts.sh` が exit 0 のときだけ LLM 起動） | 15 分以上 firing の critical を読み、ランブックの診断を実行して必要なら Orca Item、resolved なら Item を閉じる | 混在（precheck は決定的、診断と Item 判断は判断） | **決定的部分はイベントコア**（取り込み、15 分の閾値、重複排除、resolved の検出、自動修復のある経路の除外）。**判断部分は webhook 起動**（`new_critical` / `resolved` 通知で 1 回だけ起動）。30 分ごとのポーリングは不要 |
-| `hardshell-actionable-review` | 30 分ごと（precheck `precheck-actionable.sh`） | `status=actionable` のケースを playbook に沿って「要承認」サマリに整える | 混在 | **決定的部分はイベントコア**（`HardshellActionableCase` → `approval_needed` 通知）。**判断部分は webhook 起動**。30 分ごとのポーリングは不要 |
+| `hardshell-actionable-review` | 30 分ごと（precheck `precheck-actionable.sh`） | `status=actionable` のケースを playbook に沿って「要承認」サマリに整える | 混在 | **決定的部分はイベントコア**（`early-warning.json` の actionable ケースごとに `approval_needed` 通知）。**判断部分は webhook 起動**。30 分ごとのポーリングは不要 |
 | HardShell フィードバックループ（日次 8:40） | 毎日 08:40 JST | `feedback_queue.py`、`filer.py --apply`（1 回 5 件・1 日 5 件、Stop Switch）、`evidence_pack.py`、`upstream_metrics.py`、月初に `prepare_release.py --open-pr` | 決定的（スクリプトを順に実行するだけ。LLM は出力の目視確認だけ） | **HardShell の timer**（`hardshell-job@feedback-queue` ほか、[`event-core.md`](event-core.md) §6）。失敗は stale アラートと `job_failed` 通知 |
 | RSI 日次記録と自己評価（月曜は週次振り返り） | 毎日 07:30 JST | `score_report.py --out`（決定的）＋自己評価・週次振り返り（判断） | 混在 | **score_report は HardShell の timer**（`hardshell-job@score-report`）。**自己評価・週次振り返りは webhook 起動**（score-report 成功後の `review_due` 通知） |
 | Security check: The week's merged changes | 月曜 09:00 JST | 1 週間にマージされた PR の秘密情報・危険なコードの確認 | 判断 | **webhook 起動**（`hardshell-job@review-weekly` が月曜に `review_due` を出す）。スケジュールは HardShell 側 |

@@ -61,12 +61,12 @@ JSON のみ、既知のキーのみ）、処理後に削除する。将来 Alert
 
 ### 4.1 イベント
 
-1 つのアラートの 1 回の発火（episode）が 1 イベント。キーは `alertname` と主要ラベル（`container`、`name`、`unit`、`task`、`mode`）。
+1 つのアラートの 1 回の発火（episode）が 1 イベント。キーは `alertname` と主要ラベル（`container`、`name`、`unit`、`task`、`mode`、`job`、ケースは `case`）。
 id はキーと `startsAt` のハッシュ（16 hex）。状態は `state.json`（スキーマ `hardshell.events/v1`）に持つ:
 
 | フィールド | 意味 |
 |---|---|
-| `id`, `key`, `source` | イベント id、重複排除キー（12 hex）、`alertmanager` / `report` / `check` |
+| `id`, `key`, `source` | イベント id、重複排除キー（12 hex）、`alertmanager` / `report` / `early-warning` / `check` |
 | `alertname`, `severity`, `labels` | 経路決定に使う値（ラベルはホストに残るだけで外へは出ない） |
 | `route`, `state` | 経路名と状態（下表） |
 | `attempts`, `max_attempts` | 修復・検証の試行数と上限 |
@@ -87,10 +87,15 @@ id はキーと `startsAt` のハッシュ（16 hex）。状態は `state.json`�
 |---|---|---|---|---|---|
 | `app-restart-loop` | `AppRestartLoop` で `container` が `RESTART_CONTAINERS`（postiz のみ） | `restart-container <container>` を opsd へ依頼 | 15 分後に同じアラートが消えているか | 24 時間後に 1 回だけ再依頼（opsd のクールダウンと同じ）、計 2 回で打ち切り | 打ち切りで `remediation_failed` |
 | `runner-residue` | daily レポートに古い runner ディレクトリ（`autoremediate.RunnerEvidence.due()`） | `runner-prune` を依頼 | 依頼後に出た次の daily レポートで残骸が消えたか（最長 48 時間待つ） | 同上 | 打ち切りで `remediation_failed` |
-| `actionable-case` | `HardshellActionableCase` | なし（playbook はオーナー承認が必要） | — | — | `approval_needed`（1 回）、解消で `resolved` |
+| `actionable-case` | 共有 `early-warning.json` の `status=actionable` のケース（`case_id` ごとに 1 イベント） | なし（playbook はオーナー承認が必要） | — | — | ケースごとに `approval_needed`（1 回）、ケースが actionable でなくなったら `resolved` |
+| `actionable-summary` | Alertmanager の `HardshellActionableCase`（件数の集計アラート） | なし（ケースは上の経路で個別に追う） | — | — | 無し |
 | `critical` | 上記以外の `severity=critical` | なし | — | — | 15 分以上 firing で `new_critical`、解消で `resolved` |
 | `warning` | 上記以外の `severity=warning` | なし | — | — | 通常は無し |
 | （全経路共通）慢性 | 同じキーが 72 時間以上連続、または 7 日で 3 回以上発火 | — | — | — | `chronic_alert`（同じキーは 7 日に 1 回） |
+
+`HardshellActionableCase` は `status` ラベルしか持たない集計アラートなので、既に 1 件 actionable の間に 2 件目が出ても
+新しい発火にならない。そこでケースはアラートではなく `/var/lib/hardshell-shared/early-warning.json` から `case_id` ごとに追い、
+新しく actionable になったケースそれぞれに `approval_needed` を出す（ファイルが読めない間は何も解消しない）。
 
 opsd の結果が `deferred_resource_guard`・`stop_switch`・`rate_limit_exceeded`・`expired`・`runner_busy` など「何も実行していない」なら
 試行に数えず 10 分後に再依頼する。`cooldown`（24 時間以内に別経路が実行済み）は実行済みとして検証へ進む。
