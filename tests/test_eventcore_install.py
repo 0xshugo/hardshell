@@ -216,3 +216,65 @@ def test_event_core_units_match_the_core() -> None:
         assert "notify.env" not in text and "HARDSHELL_EVENTS_" not in text
     assert "OnUnitActiveSec=1min" in timer.splitlines()
     assert core.TICK_INTERVAL == 60
+
+
+def _stub_venv(tmp_path: Path, events_help: str, jobs_help: str, lines: int = 20000) -> Path:
+    """A venv whose `hardshell` prints the matching word first, then `lines` of filler.
+
+    Over a pipe, `grep -q` quits at the first match; with this much text behind it the
+    writer is still writing and dies of SIGPIPE (141), which `set -o pipefail` reports.
+    """
+    pad = "x" * 60
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    stub = venv / "bin" / "hardshell"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'case "$1" in\n'
+        f'  events) printf "%s\\n" "{events_help}" ;;\n'
+        f'  jobs) printf "%s\\n" "{jobs_help}" ;;\n'
+        "  *) exit 2 ;;\n"
+        "esac\n"
+        f"for ((i = 0; i < {lines}; i++)); do printf 'filler help line %s {pad}\\n' \"$i\"; done\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return venv
+
+
+def test_venv_check_survives_a_long_help_text(tmp_path: Path) -> None:
+    # Regression: `hardshell events --help | grep -q tick` under pipefail failed with
+    # SIGPIPE whenever the help was longer than the pipe buffer, so a good venv read as bad.
+    venv = _stub_venv(tmp_path, "tick  run one event-core tick", "run  run one job")
+    env = {"EVENTS_INSTALL_VENV": str(venv)}
+    out = install(tmp_path, env=env)
+    assert out.returncode == 0, out.stderr
+    assert "has no 'hardshell events'" not in out.stdout
+    verify = install(tmp_path, "--verify", env=env)
+    assert "  ok    venv has the events and jobs commands" in verify.stdout
+
+
+def test_venv_check_still_fails_without_the_commands(tmp_path: Path) -> None:
+    venv = _stub_venv(tmp_path, "usage: hardshell events", "usage: hardshell jobs", lines=50)
+    env = {"EVENTS_INSTALL_VENV": str(venv)}
+    out = install(tmp_path, env=env)
+    assert f"warn: {venv} has no 'hardshell events' / 'hardshell jobs'" in out.stdout
+    verify = install(tmp_path, "--verify", env=env)
+    assert "  FAIL  venv has the events and jobs commands" in verify.stdout
+
+
+def test_venv_seam_is_ignored_outside_dry_run(tmp_path: Path) -> None:
+    text = INSTALL.read_text(encoding="utf-8")
+    seam = text.index("EVENTS_INSTALL_VENV")
+    assert text.rindex('if [[ " $* " == *" --dry-run "* ]]', 0, seam) > text.index("# Test seam")
+
+
+def test_no_installer_pipes_into_grep_q_under_pipefail() -> None:
+    # `cmd | grep -q` plus pipefail is a SIGPIPE race; capture the output, then match it.
+    pattern = re.compile(r"\|\s*grep\s+-[A-Za-z]*q")
+    for script in (ROOT / "operations").rglob("*.sh"):
+        text = script.read_text(encoding="utf-8")
+        if "pipefail" not in text:
+            continue
+        code = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+        assert not [ln for ln in code if pattern.search(ln)], script

@@ -74,6 +74,7 @@ DATA_DIR=""
 if [[ " $* " == *" --dry-run "* ]]; then
   UNIT_DIR="${EVENTS_INSTALL_UNIT_DIR:-$UNIT_DIR}"
   ETC_DIR="${EVENTS_INSTALL_ETC_DIR:-$ETC_DIR}"
+  VENV="${EVENTS_INSTALL_VENV:-$VENV}"
   JOBS_ENV=$ETC_DIR/jobs.env
   LEGACY_STATE=$ETC_DIR/legacy-autoremediate.state
 fi
@@ -192,9 +193,15 @@ timers() {
   done
 }
 
+# Capture the help text first, then match it. `... --help | grep -q` under pipefail is wrong:
+# grep -q exits at the first match, the writer gets SIGPIPE (141) on a long help text and the
+# whole check reads as "command missing" although it is there.
 venv_has_commands() {
-  "$VENV/bin/hardshell" events --help 2>/dev/null | grep -q tick &&
-    "$VENV/bin/hardshell" jobs --help 2>/dev/null | grep -q run
+  local out
+  out=$("$VENV/bin/hardshell" events --help 2>/dev/null) || return 1
+  [[ "$out" == *tick* ]] || return 1
+  out=$("$VENV/bin/hardshell" jobs --help 2>/dev/null) || return 1
+  [[ "$out" == *run* ]]
 }
 
 stop_note() {

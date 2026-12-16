@@ -102,7 +102,9 @@ run systemctl daemon-reload
 #    only enable this if that breadth is acceptable. version.json already records the
 #    last watch result without it.
 if [[ "$WITH_JOURNAL" -eq 1 ]]; then
-  if id -nG "$ORCA_USER" 2>/dev/null | tr ' ' '\n' | grep -qx systemd-journal; then
+  # Capture first: `| grep -q` under pipefail can fail the pipeline with SIGPIPE.
+  groups_of=$(id -nG "$ORCA_USER" 2>/dev/null || true)
+  if [[ " $groups_of " == *" systemd-journal "* ]]; then
     echo "$ORCA_USER is already in systemd-journal"
   else
     run usermod -aG systemd-journal "$ORCA_USER"
