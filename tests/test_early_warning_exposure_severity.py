@@ -1,5 +1,7 @@
 """Exposure classes, official-image backport label, unknown severity, PHP fix availability."""
 
+from pathlib import Path
+
 import pytest
 
 from hardshell.analysis import rules
@@ -160,10 +162,11 @@ def test_parsed_severity_is_unchanged():
 
 @pytest.mark.asyncio
 async def test_unparsable_severity_raises_a_feed_gap():
+    """A Severity label is on the page but its value is unreadable: layout drift -> gap."""
     import httpx
 
     def handle(request):
-        return httpx.Response(200, text=UNLABELLED_HTML)
+        return httpx.Response(200, text=ODD_LABEL_HTML)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         feed = await fetch_nginx(client)
@@ -269,3 +272,39 @@ def test_php_unreleased_fix():
     assert case["fixed"] is None
     assert case["fix_availability"] == "unreleased"
     assert case["fixed_versions"] == []
+
+
+REAL_PAGE = Path(__file__).parent / "fixtures" / "nginx_security_advisories_2026-12-17.html"
+
+
+async def _fetch(html):
+    import httpx
+
+    def handle(request):
+        return httpx.Response(200, text=html)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        return await fetch_nginx(client)
+
+
+@pytest.mark.asyncio
+async def test_real_page_without_severity_labels_raises_no_gap():
+    """nginx.org lists no severity at all: unknown stays unknown, but no permanent gap."""
+    html = REAL_PAGE.read_text(encoding="utf-8")
+    assert "severity" not in html.lower()
+    feed = await _fetch(html)
+    assert len(feed["advisories"]) > 20
+    assert {a["severity"] for a in feed["advisories"]} == {"unknown"}
+    assert not [g for g in feed["gaps"] if g["reason"] == "nginx_severity_unparsed"]
+    # Detection is untouched: advisories still carry floors/ranges for the exposure judgement.
+    assert all(a["fixed_versions"] and a["vulnerable_ranges"] for a in feed["advisories"])
+
+
+@pytest.mark.asyncio
+async def test_real_page_with_a_severity_label_still_gaps_on_unreadable_entries():
+    html = REAL_PAGE.read_text(encoding="utf-8").replace(
+        "<br>Not vulnerable:", "<br>Severity: <b>important</b><br>Not vulnerable:", 1
+    )
+    feed = await _fetch(html)
+    gaps = [g for g in feed["gaps"] if g["reason"] == "nginx_severity_unparsed"]
+    assert gaps and gaps[0]["advisory_ids"]
