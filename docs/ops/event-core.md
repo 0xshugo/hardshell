@@ -308,6 +308,7 @@ systemctl list-timers 'hardshell-*' --no-pager
 ```python
 import hashlib, hmac, time
 
+
 def verified(body: bytes, header: str, key: bytes, max_age: int = 300) -> bool:
     parts = dict(p.split("=", 1) for p in header.split(","))
     t = int(parts["t"])
