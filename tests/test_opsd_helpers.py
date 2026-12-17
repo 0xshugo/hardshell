@@ -278,7 +278,7 @@ def test_prune_deletes_through_a_transient_unit_as_the_runner_user() -> None:
     assert not re.search(r"^\s*AS_RUNNER=\(setpriv", code, re.M)
     assert re.search(r'AS_RUNNER=\(\s*"\$SYSTEMD_RUN" --quiet --wait --collect --pipe', code)
     for prop in (
-        'User=$RUNNER_USER',
+        "User=$RUNNER_USER",
         "NoNewPrivileges=yes",
         "CapabilityBoundingSet=",
         "ProtectSystem=strict",
@@ -327,7 +327,8 @@ def test_prune_reports_when_the_transient_unit_cannot_start(
 ) -> None:
     env, _ = runner
     env.pop("OPSD_NO_SETPRIV")
-    env["OPSD_SYSTEMD_RUN"] = str(_exe(tmp_path / "bin" / "systemd-run", "echo 'Failed to connect to bus' >&2\nexit 1\n"))
+    broken = _exe(tmp_path / "bin" / "systemd-run", "echo 'Failed to connect to bus' >&2\nexit 1\n")
+    env["OPSD_SYSTEMD_RUN"] = str(broken)
     env["OPSD_PGREP"] = "true"  # idle check is not what is under test
     rep = _report(_prune(env).stdout)
     assert rep["setpriv_ok"] is False and rep["runner_dir_writable"] is False
