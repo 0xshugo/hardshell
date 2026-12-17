@@ -16,19 +16,29 @@
 #
 # Steps: find the runner's service -> wait (up to 10 min) until the runner is idle (no
 # Runner.Worker, no self-update) -> list targets -> backup tarball (root, 0600, kept 7 days)
-# -> delete AS THE RUNNER USER (setpriv; root never deletes) -> verify the service is still
-# active and `externals` still resolves.
+# -> delete AS THE RUNNER USER (a transient systemd unit, see below; root never deletes) ->
+# verify the service is still active and `externals` still resolves.
+#
+# Why not setpriv: hardshell-opsd runs with NoNewPrivileges=yes + RestrictSUIDSGID=yes, and on
+# systemd 255 that pair drops CAP_SETUID from the permitted/effective set of opsd's children
+# (it stays in the bounding set), so `setpriv --reuid` died with setresuid EPERM. Instead each
+# runner-user command is `systemd-run --wait --collect --pipe -p User=runner-user ...`: PID 1
+# starts it, so opsd needs no capability and its hardening stays as is. The transient unit gets
+# the narrowest sandbox: no capabilities, no network, read-only system and /home except
+# $RUNNER_DIR, a private /tmp, no new privileges.
 #
 # Output: progress lines, then one final line `REPORT {json}` for the completion report.
 # A target that could not be removed is explained in the report: failed_reasons (target ->
 # the first 200 bytes of the delete's stderr, printable ASCII only, absolute-path prefixes
 # stripped), failed_foreign_owned (target -> files inside not owned by the runner user), and
-# runner_dir_owner / runner_dir_mode / setpriv_ok / runner_dir_writable (as the runner user).
+# runner_dir_owner / runner_dir_mode / setpriv_ok / runner_dir_writable (as the runner user;
+# setpriv_ok is kept as the field name: it now means "a command could be run as the runner user
+# through the transient unit").
 # Exit: 0 pruned or nothing to prune, 1 verify failed, 2 runner not found / unsafe layout,
 # 3 backup failed (nothing deleted), 4 not enough disk for the backup, 75 runner stayed busy.
 #
 # Test seams (never set in the unit): OPSD_RUNNER_DIR, OPSD_RUNNER_USER, OPSD_BACKUP_DIR,
-# OPSD_SYSTEMCTL, OPSD_PGREP, OPSD_SLEEP, OPSD_NO_SETPRIV=1 (run deletions as the caller).
+# OPSD_SYSTEMCTL, OPSD_PGREP, OPSD_SLEEP, OPSD_SYSTEMD_RUN, OPSD_NO_SETPRIV=1 (run as the caller).
 # jq filters are single-quoted on purpose ($vars are jq variables, not shell).
 # shellcheck disable=SC2016
 set -uo pipefail
@@ -41,6 +51,7 @@ BACKUP_DIR="${OPSD_BACKUP_DIR:-/var/backups/hardshell}"
 SYSTEMCTL="${OPSD_SYSTEMCTL:-/usr/bin/systemctl}"
 PGREP="${OPSD_PGREP:-pgrep}"
 SLEEP="${OPSD_SLEEP:-sleep}"
+SYSTEMD_RUN="${OPSD_SYSTEMD_RUN:-/usr/bin/systemd-run}"
 JQ=/usr/bin/jq
 command -v "$JQ" >/dev/null 2>&1 || JQ=jq
 IDLE_WAIT_TRIES=20   # x 30 s = 10 min
@@ -57,7 +68,18 @@ report() {
 if [[ "${OPSD_NO_SETPRIV:-}" == "1" ]]; then
   AS_RUNNER=()
 else
-  AS_RUNNER=(setpriv "--reuid=$RUNNER_USER" "--regid=$RUNNER_USER" --init-groups --)
+  # Transient unit as the runner user, narrowest sandbox; only $RUNNER_DIR is writable.
+  AS_RUNNER=("$SYSTEMD_RUN" --quiet --wait --collect --pipe
+    -p "User=$RUNNER_USER" -p RuntimeMaxSec=300
+    -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p AmbientCapabilities=
+    -p ProtectSystem=strict -p ProtectHome=read-only -p "ReadWritePaths=$RUNNER_DIR"
+    -p PrivateTmp=yes -p PrivateDevices=yes -p PrivateNetwork=yes -p PrivateIPC=yes
+    -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes
+    -p ProtectControlGroups=yes -p ProtectClock=yes -p ProtectHostname=yes
+    -p RestrictNamespaces=yes -p RestrictRealtime=yes -p RestrictSUIDSGID=yes
+    -p LockPersonality=yes -p MemoryDenyWriteExecute=yes -p SystemCallArchitectures=native
+    -p SystemCallFilter=@system-service -p UMask=0077
+    --)
 fi
 as_runner() { "${AS_RUNNER[@]}" "$@"; }
 # err_clip: stderr text made safe for the REPORT: one line, printable ASCII only, absolute-path
@@ -168,7 +190,7 @@ fi
 say "backup: $backup"
 
 # --- 5. delete as the runner user ----------------------------------------------------------
-# Diagnostics first (cheap, read-only): can the runner user get through setpriv and write in
+# Diagnostics first (cheap, read-only): can a transient unit run as the runner user and write in
 # the runner directory at all? Tells a read-only mount or a permission problem from the rest.
 runner_dir_owner="$(stat -c %U -- "$RUNNER_DIR" 2>/dev/null | err_clip)"
 runner_dir_mode="$(stat -c %a -- "$RUNNER_DIR" 2>/dev/null | err_clip)"

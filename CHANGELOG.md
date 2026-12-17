@@ -6,6 +6,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **runner-prune deletes through a transient systemd unit, not setpriv** (2026-12-17): with
+  `NoNewPrivileges=yes` and `RestrictSUIDSGID=yes` systemd 255 drops CAP_SETUID from opsd's
+  children, so `setpriv --reuid=runner-user` failed with setresuid EPERM. The delete now runs
+  as `systemd-run --wait --collect -p User=runner-user` with a minimal sandbox (only the runner
+  directory writable); `hardshell-opsd.service` hardening is unchanged.
+
 ### Changed
 
 - **AI triage is now a fixed table first; models only see what it cannot decide** (2026-12-15):
