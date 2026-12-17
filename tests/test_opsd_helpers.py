@@ -271,14 +271,68 @@ def test_prune_reports_an_empty_reason_map_on_success(
     assert rep["setpriv_ok"] is True and rep["runner_dir_writable"] is True
 
 
-def test_prune_deletes_through_setpriv_as_the_runner_user() -> None:
+def test_prune_deletes_through_a_transient_unit_as_the_runner_user() -> None:
     code = PRUNE.read_text()
-    assert 'AS_RUNNER=(setpriv "--reuid=$RUNNER_USER"' in code
+    # setpriv needs CAP_SETUID in the permitted set, which NoNewPrivileges + RestrictSUIDSGID
+    # take away from opsd's children (systemd 255): the delete runs in a systemd-run unit.
+    assert not re.search(r"^\s*AS_RUNNER=\(setpriv", code, re.M)
+    assert re.search(r'AS_RUNNER=\(\s*"\$SYSTEMD_RUN" --quiet --wait --collect --pipe', code)
+    for prop in (
+        "User=$RUNNER_USER",
+        "NoNewPrivileges=yes",
+        "CapabilityBoundingSet=",
+        "ProtectSystem=strict",
+        "ProtectHome=read-only",
+        "ReadWritePaths=$RUNNER_DIR",
+        "PrivateNetwork=yes",
+    ):
+        assert f"-p {prop}" in code or f'-p "{prop}"' in code, prop
     assert re.search(r"as_runner rm -rf --one-file-system", code)
     # Root never deletes: every `rm -rf` goes through as_runner (the backup cleanup is find).
     assert len(re.findall(r"\brm -rf\b", code)) == 1
     for keep in ("bin.", "_diag"):
         assert f'add "{keep}' not in code
+
+
+def test_prune_runs_the_runner_commands_through_systemd_run(
+    runner: tuple[dict[str, str], Path], tmp_path: Path
+) -> None:
+    env, rd = runner
+    env.pop("OPSD_NO_SETPRIV")
+    log = tmp_path / "sdrun.log"
+    # A fake systemd-run: records its arguments, then runs the command after `--` as the caller.
+    fake = _exe(
+        tmp_path / "bin" / "systemd-run",
+        f'printf "%s\\n" "$*" >> "{log}"\n'
+        'while [[ "$1" != "--" ]]; do shift; done\nshift\nexec "$@"\n',
+    )
+    env["OPSD_SYSTEMD_RUN"] = str(fake)
+    result = _prune(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    rep = _report(result.stdout)
+    assert rep["ok"] is True and rep["setpriv_ok"] is True and rep["runner_dir_writable"] is True
+    calls = log.read_text().splitlines()
+    assert calls and all(
+        "--wait --collect" in c
+        and "User=runner-user" in c
+        and f"ReadWritePaths={rd}" in c
+        and "NoNewPrivileges=yes" in c
+        for c in calls
+    )
+    assert sum("rm -rf --one-file-system" in c for c in calls) == 3
+
+
+def test_prune_reports_when_the_transient_unit_cannot_start(
+    runner: tuple[dict[str, str], Path], tmp_path: Path
+) -> None:
+    env, _ = runner
+    env.pop("OPSD_NO_SETPRIV")
+    broken = _exe(tmp_path / "bin" / "systemd-run", "echo 'Failed to connect to bus' >&2\nexit 1\n")
+    env["OPSD_SYSTEMD_RUN"] = str(broken)
+    env["OPSD_PGREP"] = "true"  # idle check is not what is under test
+    rep = _report(_prune(env).stdout)
+    assert rep["setpriv_ok"] is False and rep["runner_dir_writable"] is False
+    assert rep["ok"] is False and len(rep["failed"]) == 3
 
 
 # ---------------------------------------------------------- restart-container
