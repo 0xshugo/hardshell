@@ -451,8 +451,8 @@ def main(
     parser.add_argument(
         "--case-index",
         type=Path,
-        default=files.DEFAULT_HOME / "case-index.json",
-        help="local case map kept across runs (never exported)",
+        help="local case map kept across runs (never exported); default: next to the packs "
+        "(--out), else ~/feedback/case-index.json",
     )
     args = parser.parse_args(argv)
     now = (now or datetime.now(UTC)).astimezone(UTC).replace(microsecond=0)
@@ -466,7 +466,11 @@ def main(
         return 4
     try:
         outs = [files.check_out_path(p) for p in (args.out, args.canonical_out) if p]
-        index_path = files.check_out_path(args.case_index)
+        # Next to the packs: that directory is the one the caller made writable. The home's
+        # ~/feedback is read-only under the job unit (ProtectSystem=strict), which made
+        # every scheduled run exit 2.
+        default_index = (args.out or files.DEFAULT_HOME) / "case-index.json"
+        index_path = files.check_out_path(args.case_index or default_index)
         early_warning = _optional_json(args.early_warning)
         index = update_case_index(
             _optional_json(index_path), (early_warning or {}).get("cases") or []
