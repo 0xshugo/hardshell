@@ -26,7 +26,8 @@ from typing import Any
 from hardshell.eventcore import notify
 from hardshell.eventcore.metrics import format_task_metrics, push_task_metrics
 from hardshell.eventcore.stopswitch import EXIT_STOPPED, stop_engaged
-from hardshell.feedback.files import JST, iso, locked, parse_time, write_atomic
+from hardshell.feedback import redact
+from hardshell.feedback.files import JST, iso, locked, parse_time, scrub_paths, write_atomic
 
 DAY = 86_400
 DEFAULT_STATE_DIR = Path("/var/lib/hardshell-jobs")
@@ -34,7 +35,26 @@ DEFAULT_REPO = "https://github.com/0xshugo/hardshell.git"
 DATA_ENV = "HARDSHELL_JOBS_DATA"
 REPO_ENV = "HARDSHELL_JOBS_REPO"
 STEP_TIMEOUT = 1800
-OUTPUT_TAIL = 4000
+STDERR_LINES = 40  # lines of a failed step's stderr kept in the journal summary
+STDERR_CHARS = 4000
+
+
+def stderr_tail(text: str | None) -> list[str]:
+    """The last lines of a failed step's stderr, safe for the journal.
+
+    Host paths become ``<path>``, control characters go, and the lines must pass the deny
+    list (``check_text``); otherwise only the reason is kept. Empty stderr gives ``[]``.
+    """
+    lines = (text or "").splitlines()[-STDERR_LINES:]
+    cleaned = "\n".join("".join(c if c.isprintable() else " " for c in ln) for ln in lines)
+    cleaned = scrub_paths(cleaned).strip()[-STDERR_CHARS:]
+    if not cleaned:
+        return []
+    try:
+        redact.check_text(cleaned)
+    except redact.RedactionError as exc:
+        return [f"[stderr withheld: {str(exc).rsplit(':', 1)[-1]}]"]
+    return cleaned.splitlines()
 
 
 @dataclass(frozen=True)
@@ -259,8 +279,13 @@ class JobRunner:
                 return
             argv = [part.format_map(values) for part in template]
             done = self._call(argv, cwd=self.checkout)
-            result.steps.append({"step": Path(argv[2]).name if len(argv) > 2 else argv[0],
-                                 "exit": done.returncode})  # fmt: skip
+            entry: dict[str, Any] = {
+                "step": Path(argv[2]).name if len(argv) > 2 else argv[0],
+                "exit": done.returncode,
+            }
+            if done.returncode != 0:
+                entry["stderr_tail"] = stderr_tail(done.stderr)
+            result.steps.append(entry)
             if done.returncode != 0:
                 # A script that stopped for the Stop Switch exits 4 itself (filer, release).
                 result.exit_code = done.returncode
@@ -273,7 +298,8 @@ class JobRunner:
             self.checkout.parent.mkdir(parents=True, exist_ok=True)
             done = self._call(["git", "clone", "--quiet", self.repo, str(self.checkout)])
             if done.returncode != 0:
-                result.steps.append({"step": "git clone", "exit": done.returncode})
+                result.steps.append({"step": "git clone", "exit": done.returncode,
+                                     "stderr_tail": stderr_tail(done.stderr)})  # fmt: skip
                 return False
         for argv in (
             ["git", "-C", str(self.checkout), "status", "--porcelain"],
@@ -282,7 +308,8 @@ class JobRunner:
         ):
             done = self._call(argv)
             if done.returncode != 0 or (argv[3] == "status" and done.stdout.strip()):
-                result.steps.append({"step": f"git {argv[3]}", "exit": done.returncode or 1})
+                result.steps.append({"step": f"git {argv[3]}", "exit": done.returncode or 1,
+                                     "stderr_tail": stderr_tail(done.stderr)})  # fmt: skip
                 return False
         return True
 

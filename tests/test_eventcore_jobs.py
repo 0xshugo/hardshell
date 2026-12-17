@@ -29,10 +29,13 @@ def no_stop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 class FakeRun:
     """Records argv; git status is clean unless told otherwise; scripts exit as told."""
 
-    def __init__(self, exits: dict[str, int] | None = None, dirty: bool = False) -> None:
+    def __init__(
+        self, exits: dict[str, int] | None = None, dirty: bool = False, stderr: str = ""
+    ) -> None:
         self.calls: list[list[str]] = []
         self.exits = exits or {}
         self.dirty = dirty
+        self.stderr = stderr
 
     def __call__(self, argv: list[str], **kw) -> subprocess.CompletedProcess:
         self.calls.append(argv)
@@ -40,7 +43,7 @@ class FakeRun:
             Path(argv[-1], ".git").mkdir(parents=True)
         out = " M x\n" if self.dirty and "status" in argv else ""
         code = next((c for name, c in self.exits.items() if any(name in a for a in argv)), 0)
-        return subprocess.CompletedProcess(argv, code, out, "")
+        return subprocess.CompletedProcess(argv, code, out, self.stderr if code else "")
 
     def scripts(self) -> list[str]:
         return [Path(c[2]).name for c in self.calls if c[0].endswith("python3")]
@@ -342,3 +345,29 @@ def test_cli_rejects_unknown_tasks() -> None:
 
     out = CliRunner().invoke(app, ["jobs", "run", "rm-rf"])
     assert out.exit_code == 2
+
+
+def test_failed_step_puts_the_stderr_tail_in_the_summary(tmp_path: Path) -> None:
+    noise = "".join(f"line {i}\n" for i in range(100))
+    err = noise + "OSError: [Errno 30] Read-only file system: '/var/lib/somewhere/x.tmp'\n"
+    run = FakeRun(exits={"evidence_pack.py": 2}, stderr=err)
+    result = runner(tmp_path, run).run_job("evidence-pack")
+    assert result.outcome == "step_failed" and result.exit_code == 2
+    (step,) = result.steps
+    tail = step["stderr_tail"]
+    assert len(tail) == jobs.STDERR_LINES and "Read-only file system" in tail[-1]
+    assert "/var/lib" not in json.dumps(result.__dict__)  # host paths are scrubbed
+    assert "line 99" in tail[-2] and "line 0" not in tail
+
+
+def test_stderr_tail_is_withheld_when_it_hits_the_deny_list() -> None:
+    from hardshell.feedback import redact
+
+    redact.use_deny_terms(["secretproj"])
+    try:
+        (line,) = jobs.stderr_tail("boom in SecretProj handler\n")
+    finally:
+        redact.use_deny_terms([])
+    assert line.startswith("[stderr withheld") and "secretproj" not in line.lower()
+    assert jobs.stderr_tail("") == [] and jobs.stderr_tail(None) == []
+    assert jobs.stderr_tail("a\x1b[31mred\x00\n") == ["a [31mred"]

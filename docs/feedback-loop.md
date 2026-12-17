@@ -193,7 +193,7 @@ with a code from a fixed list (for example `no_receipt_source`, `no_advisory_pub
 number and share of measures that are not unknown; it feeds `evidence_pack_coverage` (§6).
 
 A remediated case drops out of the next early-warning report, so the generator keeps a local
-case index (`--case-index`, default `~/feedback/case-index.json`, 0600): case id → advisory id,
+case index (`--case-index`, default `case-index.json` next to the packs (`--out`), else `~/feedback/case-index.json`; 0600): case id → advisory id,
 asset id and publication time, merged on every run. It is only used to join receipts and the
 score history to their cases; it is never part of a pack.
 

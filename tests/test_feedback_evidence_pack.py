@@ -394,3 +394,39 @@ def test_halted_output_names_no_path(tmp_path: Path, capsys) -> None:
     assert ep.main(args, now=NOW, stop_file=stop) == 4
     seen = capsys.readouterr()
     assert str(tmp_path) not in seen.out + seen.err
+
+
+def test_main_default_case_index_is_next_to_the_packs_not_in_an_unwritable_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """Under hardshell-job@.service only the data dir is writable (ProtectSystem=strict)
+    and ~/feedback is not: with no --case-index the run used to die with exit 2."""
+    blocker = tmp_path / "home"
+    blocker.write_text("not a directory")  # any write below it fails, even as root
+    monkeypatch.setattr(ep.files, "DEFAULT_HOME", blocker / "feedback")
+    ew = tmp_path / "early-warning.json"
+    ew.write_text(json.dumps(EARLY_WARNING))
+    out = tmp_path / "data" / "feedback" / "evidence"
+    args = ["--month", "2026-12", "--early-warning", str(ew), "--out", str(out)]
+    assert ep.main(args, now=NOW, stop_file=tmp_path / "STOP") == 0
+    index = out / "case-index.json"
+    assert set(json.loads(index.read_text())) == {"c1", "c2", "c4", "c5"}
+    assert index.stat().st_mode & 0o777 == 0o600
+    capsys.readouterr()
+    # Not a pack: upstream metrics only read evidence-pack-YYYY-MM.json.
+    assert sorted(p.name for p in out.iterdir()) == [
+        "case-index.json",
+        "evidence-pack-2026-12.json",
+    ]
+
+
+def test_main_without_out_still_uses_the_home_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.setattr(ep.files, "DEFAULT_HOME", tmp_path / "feedback")
+    ew = tmp_path / "early-warning.json"
+    ew.write_text(json.dumps(EARLY_WARNING))
+    args = ["--month", "2026-12", "--early-warning", str(ew)]
+    assert ep.main(args, now=NOW, stop_file=tmp_path / "STOP") == 0
+    assert (tmp_path / "feedback" / "case-index.json").exists()
+    capsys.readouterr()
