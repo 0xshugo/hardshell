@@ -12,7 +12,7 @@ import pytest
 
 from hardshell.analysis.triage import model_state, new_stats, triage_batch
 from hardshell.watch_metrics import format_watch_metrics
-from tests.test_request_budgets import clock, funded_ledger, policy
+from tests.test_request_budgets import budget_ledger, clock, policy
 from tests.test_triage_gating import LLM_URL, Fakes, client_for, nginx_case
 
 KEY = "test-key"
@@ -26,14 +26,13 @@ LLM_DOWN = {
 
 def haiku_config(**over):
     config = policy()
-    config["providers"]["jev"]["enabled"] = False
     config["providers"]["haiku"] = json.loads(EXAMPLE.read_text())["providers"]["haiku"]
     config["providers"]["haiku"].update({"enabled": True, **over})
     return config
 
 
 def ledger(tmp_path, config=None):
-    return funded_ledger(tmp_path / "ai", config or haiku_config(), clock=clock)
+    return budget_ledger(tmp_path / "ai", config or haiku_config(), clock=clock)
 
 
 def answer(advisory, *, stop="end_turn", steps=("verify_vendor_patch",), usage=(900, 120)):
@@ -85,9 +84,9 @@ async def run(cases, fakes, budget, readiness=LLM_DOWN, key=KEY):
         )
 
 
-def test_example_policy_ships_jev_and_haiku_off():
+def test_example_policy_ships_haiku_off_and_no_jev():
     providers = json.loads(EXAMPLE.read_text())["providers"]
-    assert providers["jev"]["enabled"] is False and providers["haiku"]["enabled"] is False
+    assert "jev" not in providers and providers["haiku"]["enabled"] is False
     assert providers["haiku"]["model"] == "claude-haiku-5-5"
 
 

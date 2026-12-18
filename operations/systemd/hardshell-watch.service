@@ -9,7 +9,7 @@ Group=shugo
 WorkingDirectory=/home/shugo/hardshell
 EnvironmentFile=-/home/shugo/hardshell/build/state/ai/provider.env
 ExecStart=/home/shugo/hardshell/.venv/bin/python -m hardshell watch --ai -o /home/shugo/hardshell/build/early-warning.json
-# Worst case AI phase: one local LLM call <= 90 s + one Haiku fallback <= 20 s, plus Jev <= 30 s
+# Worst case AI phase: one local LLM call <= 90 s + one Haiku fallback <= 20 s
 # if a policy enables it (see ai-policy.example.json),
 # on top of inventory, feeds and notification. Was 240 when the AI phase could take ~90 s.
 TimeoutStartSec=300
@@ -20,5 +20,5 @@ ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/home/shugo/hardshell/build
 PrivateTmp=true
-# AI is fail-closed until live provider funding and the local budget both pass.
+# AI is fail-closed until the local budget passes.
 # Docker access remains privileged even when the collector only issues read-only commands.

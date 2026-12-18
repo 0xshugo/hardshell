@@ -195,7 +195,7 @@ watch 自身の Discord 通知（HIGH / digest）が失敗しているか webhoo
 
 ### HardshellAIUnavailable
 
-AI（ローカル LLM と、有効にした場合の Jev / Haiku）の準備確認（`ai_readiness`）が、予算消化以外の理由で 2 時間続けて失敗している。AI は助言のみで、
+AI（ローカル LLM と、有効にした場合の Haiku）の準備確認（`ai_readiness`）が、予算消化以外の理由で 2 時間続けて失敗している。AI は助言のみで、
 検知・共有・通知には影響しない（watch は exit 3 で終わるが `early-warning.json` などは公開され、unit は
 `SuccessExitStatus=2 3` なので failed にならない）。決定表の助言はモデルが全部不可でも付く。
 止まるのは表で決まらない（`uncertain`）ケースへのモデルの助言だけ。理由は orca-control から読める。
@@ -204,9 +204,8 @@ AI（ローカル LLM と、有効にした場合の Jev / Haiku）の準備確�
 jq .ai /var/lib/hardshell-shared/version.json
 ```
 
-`providers.<llm|jev|haiku>.reason` が原因。Haiku の主な値は `provider_key_missing` /
-`price_quote_expired`。Jev の `funding_authentication_required` / `provider_funds_insufficient` /
-`provider_funds_expiring` / `price_quote_expired` / `organization_binding_missing_or_mismatch`、LLM の `local_model_unavailable` /
+`providers.<llm|haiku>.reason` が原因。Haiku の主な値は `provider_key_missing` /
+`price_quote_expired`、LLM の `local_model_unavailable` /
 `invalid_local_model_config` が主な値。LLM は `docker ps` で `hardshell-llm` コンテナの状態を確認する。
 Tier とコマンドは [`runbook-alerts.md`](runbook-alerts.md#hardshellaiunavailable)。
 
@@ -610,9 +609,6 @@ curl -s http://127.0.0.1:9099/api/v1/rules \
   不可、`timeout` / `http_error` で失敗、または同じ要求の過去の失敗で再送しないときだけ。
   `parse_error`、1 回の実行の上限、日次・月次の消化では使わない。送るのは検証済みの `model_state`
   フィールドだけ。
-- **Jev**（`providers.jev`、既定 `enabled: false`）: 有効にすると `uncertain` をローカル LLM より先に
-  判定し、`unrelated` なら LLM を呼ばない（`llm.reason = jev_not_relevant`）。無効なら呼ばず、残高も
-  確認せず、`ai_readiness` にも出さない。有効で不可の間は、台帳にある回答だけを再生する。
 - **準備確認はプロバイダごと**。`ai_readiness` で ready なプロバイダだけで実行する（`*_budget_exhausted` は
   キャッシュ再生のため ready 扱い）。
   - 全部不可のときだけ、`uncertain` のケースを `deferred`（`ai_pipeline_unavailable`）にする。
@@ -622,11 +618,11 @@ curl -s http://127.0.0.1:9099/api/v1/rules \
     劣化は `hardshell_watch_ai_ready == 0` / `HardshellAIUnavailable` で見る。
 - **1 回の watch 実行あたりの上限はプロバイダごと**（`ai-policy.json` の `providers.<name>` で上書き可）:
 
-  | キー | Jev 既定 | LLM 既定 | Haiku 既定 | 意味 |
-  | --- | --- | --- | --- | --- |
-  | `timeout_seconds` | 10 | 90 | 20 | 1 回の呼び出しの上限（全体のデッドライン） |
-  | `run_budget_seconds` | 30 | = timeout × `max_calls_per_run` | = 同左 | その実行で使える時間。timeout 未満にはならない |
-  | `max_calls_per_run` | なし | 1 | 1 | キャッシュに無い呼び出しの回数 |
+  | キー | LLM 既定 | Haiku 既定 | 意味 |
+  | --- | --- | --- | --- |
+  | `timeout_seconds` | 90 | 20 | 1 回の呼び出しの上限（全体のデッドライン） |
+  | `run_budget_seconds` | = timeout × `max_calls_per_run` | = 同左 | その実行で使える時間。timeout 未満にはならない |
+  | `max_calls_per_run` | 1 | 1 | キャッシュに無い呼び出しの回数 |
 
   呼び出しは「その timeout 全体が残り予算に収まる」ときだけ開始する。収まらない・上限に達したケースは
   `deferred`（`run_time_budget` / `run_call_limit`）で次の実行に回り、予約は取り消すので日次上限も
@@ -636,7 +632,7 @@ curl -s http://127.0.0.1:9099/api/v1/rules \
 - **watch 全体の締切**: `ai-policy.json` のトップレベル `watch_deadline_seconds`（既定 210、プロセス開始
   からの経過）。呼び出しは「経過 + その呼び出しの timeout 全体 + 余裕 15 秒」が締切に収まるときだけ開始し、
   収まらないケースは `deferred`（`watch_deadline`）にする。unit の `TimeoutStartSec`（旧 240 秒）で watch が
-  kill されて共有が止まるのを、unit の更新前でも防ぐための上限。Jev も同じ判定を受ける。
+  kill されて共有が止まるのを、unit の更新前でも防ぐための上限。
 - 失敗した呼び出しは `ai_review.<provider> == "failed"` のまま `ai_review.failure_reasons.<provider>` に
   `timeout` / `http_error` / `refusal`（Haiku が回答を拒否）/ `parse_error` を記録する。
 - AI の出力は助言のみ。`ai_review` 以外は書き換えず、ケースの削除・severity/priority の引き下げ・実行はしない。
@@ -653,7 +649,7 @@ curl -s http://127.0.0.1:9099/api/v1/rules \
 （review = 決定表で決まった件、uncertain = モデルに回した件）、`hardshell_watch_ai_run_skips{provider,reason}`、
 `hardshell_watch_ai_run_deferrals{reason}`、`hardshell_watch_ai_deferred_cases`、台帳の累計
 `hardshell_watch_ai_calls_total{provider}`。プロバイダ不可で呼ばなかった分は
-`ai_run_skips{provider="jev",reason="jev_unavailable"}` / `{provider="llm",reason="llm_unavailable"}`、
+`ai_run_skips{provider="llm",reason="llm_unavailable"}`、
 両方不可は `ai_run_deferrals{reason="ai_pipeline_unavailable"}` と `ai_deferred_cases` に出る。
 
 準備確認の結果は `hardshell_watch_ai_ready{provider}`（1 = ready、0 = unavailable。`--ai` の実行のみ）と

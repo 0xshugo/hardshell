@@ -503,7 +503,7 @@ def test_exit_3_publishes_a_fresh_report_with_ai_reasons(prod_tree):
     home, shared = prod_tree
     report = json.loads((home / "build" / "early-warning.json").read_text())
     report["ai_readiness"] = {
-        "jev": {"status": "unavailable", "reason": "funding_authentication_required"},
+        "haiku": {"status": "unavailable", "reason": "provider_key_missing"},
         "llm": {"status": "ready", "reason": None, "model": "qwen3:1.7b"},
     }
     (home / "build" / "early-warning.json").write_text(json.dumps(report))
@@ -521,10 +521,10 @@ def test_exit_3_publishes_a_fresh_report_with_ai_reasons(prod_tree):
     assert version["watch"]["exit_status"] == 3
     assert version["watch"]["service_result"] == "success"
     assert version["watch"]["share_decision"] == "publish"
-    assert version["ai"]["unavailable"] == ["jev"]
-    assert version["ai"]["providers"]["jev"] == {
+    assert version["ai"]["unavailable"] == ["haiku"]
+    assert version["ai"]["providers"]["haiku"] == {
         "status": "unavailable",
-        "reason": "funding_authentication_required",
+        "reason": "provider_key_missing",
     }
     assert version["ai"]["providers"]["llm"] == {"status": "ready", "reason": None}
     assert version["ai"]["call_failed"] is False
@@ -536,16 +536,16 @@ def test_version_ai_reports_failed_calls_and_sanitizes_the_report(prod_tree):
     home, shared = prod_tree
     report = json.loads((home / "build" / "early-warning.json").read_text())
     report["ai_readiness"] = {
-        "jev": {"status": "ready"},
+        "haiku": {"status": "ready"},
         "llm": {"status": "unavailable", "reason": 'x"} secret-token Bearer abc'},
         "evil": {"status": "unavailable", "reason": "should_not_appear"},
     }
-    report["cases"] = [{"case_id": "c1", "ai_review": {"jev": "failed", "llm": {"status": "ok"}}}]
+    report["cases"] = [{"case_id": "c1", "ai_review": {"haiku": "failed", "llm": {"status": "ok"}}}]
     (home / "build" / "early-warning.json").write_text(json.dumps(report))
     version = _version(home, shared, EXIT_CODE="exited", EXIT_STATUS="3")
     assert version["ai"]["call_failed"] is True
     assert version["ai"]["providers"] == {
-        "jev": {"status": "ready", "reason": None},
+        "haiku": {"status": "ready", "reason": None},
         "llm": {"status": "unavailable", "reason": None},
     }
     assert "secret" not in json.dumps(version)

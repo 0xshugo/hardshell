@@ -12,34 +12,31 @@ from hardshell.analysis.triage import review
 from hardshell.intel.polite import PoliteSource, SourceDeferredError
 
 
-def funded_ledger(*args, **kwargs):
-    ledger = RealBudgetLedger(*args, **kwargs)
-    ledger.funding = {
-        "status": "ready",
-        "checked_at": ledger.clock(),
-        "usable_nano_usd": 10_000_000_000,
-        "expires_at": ledger.clock() + 86400 * 30,
-    }
-    return ledger
+def budget_ledger(*args, **kwargs):
+    return RealBudgetLedger(*args, **kwargs)
 
 
-def policy(calls=10, monthly_calls=100, inputs=655360):
+HAIKU = "claude-haiku-5-5"
+HAIKU_URL = "https://api.anthropic.com/v1/messages"
+
+
+def policy(calls=10, monthly_calls=100, inputs=163840):
     return {
         "providers": {
-            "jev": {
+            "haiku": {
                 "enabled": True,
-                "model": "jev-1.13.0",
+                "model": HAIKU,
                 "price_valid_until": "2026-10-29T00:00:00Z",
                 "daily": {
                     "calls": calls,
                     "input_tokens": inputs,
-                    "output_tokens": 0,
+                    "output_tokens": 102400,
                     "usd": "0.10",
                 },
                 "monthly": {
                     "calls": monthly_calls,
-                    "input_tokens": 6553600,
-                    "output_tokens": 0,
+                    "input_tokens": 1638400,
+                    "output_tokens": 1024000,
                     "usd": "1.00",
                 },
             },
@@ -64,7 +61,7 @@ def clock():
 
 
 def payload(i=0):
-    return {"model": "jev-1.13.0", "state": str(i)}
+    return {"model": HAIKU, "max_tokens": 1024, "state": str(i)}
 
 
 @pytest.mark.asyncio
@@ -82,44 +79,44 @@ async def test_missing_budget_never_calls_paid_api():
                 "status": "potentially_affected",
             },
             client=client,
-            jev_key="test",
+            haiku_key="test",
         )
     assert calls == []
-    assert decision["jev"]["reason"] == "budget_not_configured"
+    assert decision["llm"] == "not_configured"
 
 
 def test_reservations_survive_restart_and_failure_without_refund(tmp_path):
-    ledger = funded_ledger(tmp_path, policy(calls=1), clock=clock)
-    ticket = ledger.admit("jev", "jev-1.13.0", payload(), "https://api.typesafe.ai/v1/systemone")
+    ledger = budget_ledger(tmp_path, policy(calls=1), clock=clock)
+    ticket = ledger.admit("haiku", HAIKU, payload(), HAIKU_URL)
     ledger.finish(ticket)
-    restarted = funded_ledger(tmp_path, policy(calls=1), clock=clock)
+    restarted = budget_ledger(tmp_path, policy(calls=1), clock=clock)
     with pytest.raises(BudgetDeniedError, match="daily_budget_exhausted"):
-        restarted.admit("jev", "jev-1.13.0", payload(1), "https://api.typesafe.ai/v1/systemone")
-    assert restarted.totals()[0]["input_reserved"] == 65536
+        restarted.admit("haiku", HAIKU, payload(1), HAIKU_URL)
+    assert restarted.totals()[0]["input_reserved"] == 16384
 
 
 def test_monthly_and_input_and_dollar_limits_apply_before_request(tmp_path):
     for kind in ("month", "input", "dollar"):
         config = policy()
-        cap = config["providers"]["jev"]
+        cap = config["providers"]["haiku"]
         if kind == "month":
             cap["monthly"]["calls"] = 0
         elif kind == "input":
-            cap["daily"]["input_tokens"] = 65535
+            cap["daily"]["input_tokens"] = 16383
         else:
             cap["monthly"]["usd"] = "0.001"
-        ledger = funded_ledger(tmp_path / kind, config, clock=clock)
+        ledger = budget_ledger(tmp_path / kind, config, clock=clock)
         with pytest.raises(BudgetDeniedError, match="budget_exhausted"):
-            ledger.admit("jev", "jev-1.13.0", payload(), "endpoint")
+            ledger.admit("haiku", HAIKU, payload(), "endpoint")
         assert ledger.totals() == []
 
 
 def test_same_input_is_cached_across_restart_without_new_reservation(tmp_path):
-    ledger = funded_ledger(tmp_path, policy(calls=1), clock=clock)
-    ticket = ledger.admit("jev", "jev-1.13.0", payload(), "endpoint")
+    ledger = budget_ledger(tmp_path, policy(calls=1), clock=clock)
+    ticket = ledger.admit("haiku", HAIKU, payload(), "endpoint")
     ledger.finish(ticket, {"answers": {}, "usage": {"input_tokens": 100}})
-    result = funded_ledger(tmp_path, policy(calls=1), clock=clock).admit(
-        "jev", "jev-1.13.0", payload(), "endpoint"
+    result = budget_ledger(tmp_path, policy(calls=1), clock=clock).admit(
+        "haiku", HAIKU, payload(), "endpoint"
     )
     assert result["cached"]["usage"]["input_tokens"] == 100
     assert ledger.totals()[0]["calls"] == 1
@@ -127,12 +124,12 @@ def test_same_input_is_cached_across_restart_without_new_reservation(tmp_path):
 
 def test_parallel_admission_does_not_overspend(tmp_path):
     config = policy(calls=1)
-    funded_ledger(tmp_path, config, clock=clock)
+    budget_ledger(tmp_path, config, clock=clock)
 
     def attempt(i):
         try:
-            return funded_ledger(tmp_path, config, clock=clock).admit(
-                "jev", "jev-1.13.0", payload(i), "endpoint"
+            return budget_ledger(tmp_path, config, clock=clock).admit(
+                "haiku", HAIKU, payload(i), "endpoint"
             )
         except BudgetDeniedError:
             return None
@@ -143,19 +140,17 @@ def test_parallel_admission_does_not_overspend(tmp_path):
 
 
 def test_price_expiry_unknown_model_and_usage_violation_fail_closed(tmp_path):
-    ledger = funded_ledger(tmp_path, policy(), clock=clock)
+    ledger = budget_ledger(tmp_path, policy(), clock=clock)
     with pytest.raises(BudgetDeniedError):
-        ledger.admit("jev", "jev-latest", {"model": "jev-latest"}, "endpoint")
-    ticket = ledger.admit("jev", "jev-1.13.0", payload(), "endpoint")
+        ledger.admit("haiku", "claude-haiku-9", {"model": "claude-haiku-9"}, "endpoint")
+    ticket = ledger.admit("haiku", HAIKU, payload(), "endpoint")
     with pytest.raises(BudgetDeniedError, match="usage_contract_violation"):
-        ledger.finish(ticket, {"usage": {"input_tokens": 65537}})
+        ledger.finish(ticket, {"usage": {"input_tokens": 16385}})
     with pytest.raises(BudgetDeniedError, match="usage_contract_violation"):
-        funded_ledger(tmp_path, policy(), clock=clock).admit(
-            "jev", "jev-1.13.0", payload(1), "endpoint"
-        )
-    expired = funded_ledger(tmp_path / "expired", policy(), clock=lambda: clock() + 10 * 86400)
+        budget_ledger(tmp_path, policy(), clock=clock).admit("haiku", HAIKU, payload(1), "endpoint")
+    expired = budget_ledger(tmp_path / "expired", policy(), clock=lambda: clock() + 10 * 86400)
     with pytest.raises(BudgetDeniedError, match="price_quote_expired"):
-        expired.admit("jev", "jev-1.13.0", payload(), "endpoint")
+        expired.admit("haiku", HAIKU, payload(), "endpoint")
 
 
 @pytest.mark.asyncio
@@ -248,50 +243,6 @@ async def test_legacy_weekly_analysis_cannot_bypass_budgets(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_same_case_twice_makes_one_paid_request(tmp_path):
-    calls = []
-    case = {
-        "product": "php",
-        "installed": "8.4.21",
-        "fixed": "8.4.27",
-        "advisory_id": "CVE-2026-109618",
-        "status": "potentially_affected",
-    }
-    answer = {
-        "answers": {
-            "relevance": {
-                "type": "choice",
-                "choice": "review",
-                "confidence": 1,
-                "probabilities": {"review": 1, "unrelated": 0, "uncertain": 0},
-            }
-        },
-        "usage": {"input_tokens": 1000, "output_tokens": 20},
-    }
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda r: calls.append(r) or httpx.Response(200, json=answer))
-    ) as client:
-        for _ in range(2):
-            result = await review(
-                case,
-                jev_key="test",
-                client=client,
-                budget=funded_ledger(tmp_path, policy(), clock=clock),
-            )
-            assert result["jev"]["choice"] == "review"
-    assert len(calls) == 1
-
-
-def test_unconfirmed_provider_billing_cap_blocks_external_ai(tmp_path):
-    config = policy()
-    config["providers"]["jev"]["provider_budget_confirmed"] = False
-    ledger = RealBudgetLedger(tmp_path, config, clock=clock)
-    with pytest.raises(BudgetDeniedError, match="provider_funds_unverified"):
-        ledger.admit("jev", "jev-1.13.0", payload(), "endpoint")
-    assert ledger.totals() == []
-
-
-@pytest.mark.asyncio
 async def test_full_php_fetch_reuses_cache_without_extra_network_requests(tmp_path):
     from hardshell.intel.vendor import fetch_php
 
@@ -341,20 +292,20 @@ async def test_legacy_long_next_at_is_capped_by_feed_interval(tmp_path):
 
 
 def test_replay_reads_the_existing_cache_key_and_writes_nothing(tmp_path):
-    ledger = funded_ledger(tmp_path, policy(), clock=clock)
-    payload, url = {"model": "jev-1.13.0", "q": "é"}, "https://api.typesafe.ai/v1/systemone"
-    assert ledger.replay("jev", "jev-1.13.0", payload, url) is None
+    ledger = budget_ledger(tmp_path, policy(), clock=clock)
+    payload, url = {"model": HAIKU, "max_tokens": 1024, "q": "é"}, HAIKU_URL
+    assert ledger.replay("haiku", HAIKU, payload, url) is None
     assert ledger.totals() == []
-    ticket = ledger.admit("jev", "jev-1.13.0", payload, url)
+    ticket = ledger.admit("haiku", HAIKU, payload, url)
     with pytest.raises(BudgetDeniedError, match="previous_attempt_requires_review"):
-        ledger.replay("jev", "jev-1.13.0", payload, url)
+        ledger.replay("haiku", HAIKU, payload, url)
     ledger.finish(ticket, {"answers": 1})
-    assert ledger.replay("jev", "jev-1.13.0", payload, url) == {"answers": 1}
-    assert ledger.replay("jev", "jev-1.14.0", payload, url) is None
+    assert ledger.replay("haiku", HAIKU, payload, url) == {"answers": 1}
+    assert ledger.replay("haiku", "claude-haiku-4", payload, url) is None
     # The key format is unchanged: rows written before this method existed still match.
     data = json.dumps(payload, sort_keys=True, ensure_ascii=False)
-    expected = hashlib.sha256(json.dumps(["jev", "jev-1.13.0", url, data, 1]).encode()).hexdigest()
+    expected = hashlib.sha256(json.dumps(["haiku", HAIKU, url, data, 1]).encode()).hexdigest()
     with ledger.connect() as db:
         assert db.execute("SELECT key FROM requests").fetchone()[0] == expected
-    ledger.policy["providers"]["jev"]["cache_revision"] = 2
-    assert ledger.replay("jev", "jev-1.13.0", payload, url) is None
+    ledger.policy["providers"]["haiku"]["cache_revision"] = 2
+    assert ledger.replay("haiku", HAIKU, payload, url) is None

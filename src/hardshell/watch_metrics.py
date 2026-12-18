@@ -46,7 +46,6 @@ def _ai_lines(report: dict[str, Any]) -> list[str]:
         "# TYPE hardshell_watch_ai_run_events gauge",
     ]
     for provider, (calls, hits, failed) in {
-        "jev": ("jev_calls", "jev_cache_hits", "jev_failed"),
         "llm": ("llm_runs", "llm_cache_hits", "llm_failed"),
         "haiku": ("haiku_calls", "haiku_cache_hits", "haiku_failed"),
     }.items():
@@ -61,7 +60,7 @@ def _ai_lines(report: dict[str, Any]) -> list[str]:
             "# TYPE hardshell_watch_ai_run_skips gauge",
         ]
     )
-    for provider in ("jev", "llm", "haiku"):
+    for provider in ("llm", "haiku"):
         skips = stats.get(provider + "_skips")
         for reason, n in sorted((skips if isinstance(skips, dict) else {}).items()):
             lines.append(
@@ -75,7 +74,7 @@ def _ai_lines(report: dict[str, Any]) -> list[str]:
             "# TYPE hardshell_watch_ai_run_failures gauge",
         ]
     )
-    for provider in ("jev", "llm", "haiku"):
+    for provider in ("llm", "haiku"):
         reasons = stats.get(provider + "_fail_reasons")
         for reason, n in sorted((reasons if isinstance(reasons, dict) else {}).items()):
             labels = f'provider="{provider}",reason="{_label(reason)}"'
@@ -118,7 +117,7 @@ def _ai_lines(report: dict[str, Any]) -> list[str]:
             ]
         )
         for row in usage:
-            if isinstance(row, dict) and row.get("provider") in ("jev", "llm", "haiku"):
+            if isinstance(row, dict) and row.get("provider") in ("llm", "haiku"):
                 lines.append(
                     f'hardshell_watch_ai_calls_total{{provider="{row["provider"]}"}} '
                     f"{_count(row.get('calls'))}"

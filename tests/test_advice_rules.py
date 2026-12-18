@@ -229,7 +229,7 @@ def test_watch_detects_the_same_cases_with_ai_unavailable(tmp_path, monkeypatch)
     import hardshell.early_warning as warning
     from hardshell.cli import app
     from hardshell.intel import vendor
-    from tests.test_funding import _watch_offline
+    from tests.test_watch_ai import _watch_offline
 
     output = _watch_offline(tmp_path, monkeypatch)
     monkeypatch.setenv("HARDSHELL_HOME", str(tmp_path))
