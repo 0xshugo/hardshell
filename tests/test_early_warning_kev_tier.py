@@ -386,7 +386,7 @@ def test_watch_promotes_kev_cases_and_reports_the_notify_tier_apart(tmp_path, mo
     import hardshell.early_warning as warning
     from hardshell.cli import app
     from hardshell.intel import kev, vendor
-    from tests.test_funding import _watch_offline
+    from tests.test_watch_ai import _watch_offline
 
     output = _watch_offline(tmp_path, monkeypatch)
     monkeypatch.setenv("HARDSHELL_HOME", str(tmp_path))

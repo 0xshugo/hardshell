@@ -11,12 +11,6 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
-# Documented 64k input context, rounded up to 65,536 tokens per paid request.
-# Reserve the entire context, not an unverified tokenizer estimate.
-JEV_INPUT_CEILING = 65536
-JEV_INPUT_NANO_USD = 42  # $0.042/M input tokens; no long-context header is sent.
-JEV_MODELS = {"jev-1.13.0", "jev-1.14.0"}
-
 # Claude Haiku 5.5, prompts up to 100K tokens: $0.10/M input, $0.50/M output.
 HAIKU_MODEL = "claude-haiku-5-5"
 HAIKU_INPUT_NANO_USD = 100
@@ -43,7 +37,6 @@ class BudgetLedger:
             except (OSError, ValueError):
                 policy = {}
         self.policy = policy
-        self.funding = None
         try:
             with self.connect() as db:
                 db.executescript("""
@@ -121,13 +114,7 @@ class BudgetLedger:
         data = json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False)
         if len(data.encode()) > 8192:
             raise BudgetDeniedError("request_input_limit")
-        if provider == "jev":
-            if model not in JEV_MODELS:
-                raise BudgetDeniedError("unpriced_or_unpinned_model")
-            self._check_quote(config)
-            inputs, outputs = JEV_INPUT_CEILING, 0
-            cost = inputs * JEV_INPUT_NANO_USD
-        elif provider == "haiku":
+        if provider == "haiku":
             if model != HAIKU_MODEL:
                 raise BudgetDeniedError("unpriced_or_unpinned_model")
             self._check_quote(config)
@@ -188,20 +175,6 @@ class BudgetLedger:
                     or used[3] + cost > cap
                 ):
                     raise BudgetDeniedError(period + "_budget_exhausted")
-            if provider == "jev":
-                proof = self.funding or {}
-                checked = proof.get("checked_at", 0)
-                if proof.get("status") != "ready" or not 0 <= now - checked <= 5:
-                    raise BudgetDeniedError("provider_funds_unverified")
-                if proof.get("expires_at", 0) < now + 86400:
-                    raise BudgetDeniedError("provider_funds_expiring")
-                reserved = db.execute(
-                    "SELECT COALESCE(SUM(nano_usd_reserved),0) FROM requests "
-                    "WHERE provider=? AND at>=?",
-                    (provider, checked),
-                ).fetchone()[0]
-                if proof.get("usable_nano_usd", 0) < reserved + cost:
-                    raise BudgetDeniedError("provider_funds_insufficient")
             cursor = db.execute(
                 "INSERT INTO requests(provider,model,key,at,day,month,"
                 "input_reserved,output_reserved,nano_usd_reserved,status) "
@@ -270,12 +243,7 @@ class BudgetLedger:
             config = self.policy.get("providers", {}).get(provider, {})
             if config.get("enabled") is not True or not config.get("model"):
                 raise BudgetDeniedError("budget_not_configured")
-            if provider == "jev":
-                if config["model"] not in JEV_MODELS:
-                    raise BudgetDeniedError("unpriced_or_unpinned_model")
-                self._check_quote(config)
-                inputs, outputs, cost = JEV_INPUT_CEILING, 0, JEV_INPUT_CEILING * JEV_INPUT_NANO_USD
-            elif provider == "haiku":
+            if provider == "haiku":
                 if config["model"] != HAIKU_MODEL:
                     raise BudgetDeniedError("unpriced_or_unpinned_model")
                 self._check_quote(config)

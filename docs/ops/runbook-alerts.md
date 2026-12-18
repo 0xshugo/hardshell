@@ -197,7 +197,7 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 
 ### HardshellAIUnavailable
 
-- **意味**: AI プロバイダ（`llm`、ポリシーで有効にした場合の `jev` / `haiku`）の準備確認が、予算上限の消化**以外**の理由で 2 時間続けて失敗している（日次・月次の消化は対象外。[`HardshellAIMonthlyBudgetExhausted`](#hardshellaimonthlybudgetexhausted) / [`HardshellAIDailyBudgetShort`](#hardshellaidailybudgetshort)）。AI は助言のみ（ケースの追加・削除・格下げをしない）なので、検知・共有・Discord 通知は止まらない。決定表（`ai_review.rules`）の助言はモデルが全部不可でも付く。止まるのは表で決まらない（`uncertain`）ケースへのモデルの助言だけで、全部不可のときにその分が `ai_pipeline_unavailable` で `deferred` になる。watch は exit 3（AI degraded）で終わるが、`early-warning.json` と daily / weekly は公開され、unit は `SuccessExitStatus=2 3` なので failed にならない（exit 1 は failed）。
+- **意味**: AI プロバイダ（`llm`、ポリシーで有効にした場合の `haiku`）の準備確認が、予算上限の消化**以外**の理由で 2 時間続けて失敗している（日次・月次の消化は対象外。[`HardshellAIMonthlyBudgetExhausted`](#hardshellaimonthlybudgetexhausted) / [`HardshellAIDailyBudgetShort`](#hardshellaidailybudgetshort)）。AI は助言のみ（ケースの追加・削除・格下げをしない）なので、検知・共有・Discord 通知は止まらない。決定表（`ai_review.rules`）の助言はモデルが全部不可でも付く。止まるのは表で決まらない（`uncertain`）ケースへのモデルの助言だけで、全部不可のときにその分が `ai_pipeline_unavailable` で `deferred` になる。watch は exit 3（AI degraded）で終わるが、`early-warning.json` と daily / weekly は公開され、unit は `SuccessExitStatus=2 3` なので failed にならない（exit 1 は failed）。
 - **診断**:
   ```bash
   jq .ai /var/lib/hardshell-shared/version.json
@@ -206,10 +206,9 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
   ```
   `.ai.providers.<provider>.reason` が原因（`.ai.unavailable` は準備できていないプロバイダ、`.ai.call_failed` は準備はできたが呼び出しが失敗したケースがあるか）。`.ai` が `null` なら `build/early-warning.json` を読めていない（`watch.exit_status` も確認）。
 - **原因**:
-  - **Jev**（`jev`）: `organization_binding_missing_or_mismatch`（Mac mini の資金確認ブリッジで、ブラウザの TypeSafe 組織 cookie が無いか保存した session と違う）、`funding_bridge_unavailable`（ブリッジに届かない・応答が検証できない）、`provider_funding_credentials_missing`（`TYPESAFE_API_KEY` またはコンソール cookie が `provider.env` に無い）、`typesafe_login_missing`（資金確認ブリッジ側の Mac mini で TypeSafe にログインしていない）、`funding_authentication_required`（コンソールのセッション期限切れ。同じ認証情報では再試行しない）、`provider_funds_insufficient` / `provider_funds_expiring`（残高・クレジットが月額上限未満、または 24 時間以内に失効）、`funding_rate_limited` / `funding_provider_unavailable` / `funding_interface_unavailable`（コンソール側の障害・仕様変更。課金画面のスクレイピングなので変わると失敗する）、`price_quote_expired`（`policy.json` の `price_valid_until` が過ぎた）、`budget_not_configured` / `unpriced_or_unpinned_model`（policy が無効）、`usage_contract_violation`、`budget_store_unavailable`（台帳を開けない）。
   - **Haiku**（`haiku`、有効にした場合だけ）: `provider_key_missing`（`ANTHROPIC_API_KEY` がない）、`price_quote_expired`、`budget_not_configured` / `unpriced_or_unpinned_model`、`usage_contract_violation`。
   - **LLM**（`llm`）: `local_model_unavailable`（`hardshell-llm` コンテナが停止・unhealthy、または指定モデルが無い）、`invalid_local_model_config`（`HARDSHELL_LLM_URL` が `http://127.0.0.1:<port>/v1` 形式でない、`HARDSHELL_LLM_MODEL` が policy の `model` と違う）。LLM のモデル確認は上限を使い切っていても行うので、予算切れの間の停止もここに出る。
-- **修正**: bot ができること: `jq .ai` で理由と各プロバイダの状態を報告する。`jev` が出ていて使わないなら、`policy.json` の `providers.jev.enabled` を `false` にするようオーナーに依頼する。人が必要なこと（Shugo）: `organization_binding_missing_or_mismatch` は Mac mini の Hermes Chrome で TypeSafe Console のログインと選択中の組織を確認し、API キーを発行した組織へ戻す。`typesafe_login_missing` は Mac mini 側で TypeSafe にログインし直す（bot は認証情報を扱わない）。Jev の認証・資金・価格の期限更新と `provider.env` / `policy.json` の修正（秘密情報なので bot は見ない）。LLM は Shugo が `hardshell-llm` を確認・再起動（`operations/compose.cpu-llm.yml`）。いずれも検知は動いているので急がない。
+- **修正**: bot ができること: `jq .ai` で理由と各プロバイダの状態を報告する。人が必要なこと（Shugo）: Haiku の `provider.env` / `policy.json` の修正（秘密情報なので bot は見ない）。LLM は Shugo が `hardshell-llm` を確認・再起動（`operations/compose.cpu-llm.yml`）。いずれも検知は動いているので急がない。
 - **Tier**: 0 / 0–2
 - **誤検知**: 上限消化では鳴らない。使う設定のプロバイダが 1 つでも不可なら exit 3 になり、`hardshell_watch_ai_ready{provider}` が 0 のプロバイダが不可の側（理由は `hardshell_watch_ai_unavailable{provider,reason}`）。決定表の助言と検知は動き続ける。
 

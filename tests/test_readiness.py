@@ -4,19 +4,19 @@ import pytest
 from hardshell.analysis.budget import BudgetLedger
 from hardshell.analysis.readiness import local_readiness
 from hardshell.analysis.triage import triage_batch
-from tests.test_request_budgets import clock, funded_ledger, payload, policy
+from tests.test_request_budgets import budget_ledger, clock, payload, policy
 from tests.test_triage_gating import READY, Fakes, client_for, ledger, llm, nginx_case
 
 
 def test_budget_health_is_readonly_and_detects_exhaustion_and_quote_expiry(tmp_path):
-    ledger = funded_ledger(tmp_path, policy(calls=1), clock=clock)
-    assert ledger.readiness("jev")["status"] == "ready"
+    ledger = budget_ledger(tmp_path, policy(calls=1), clock=clock)
+    assert ledger.readiness("haiku")["status"] == "ready"
     assert ledger.totals() == []
-    ticket = ledger.admit("jev", "jev-1.13.0", payload(), "endpoint")
+    ticket = ledger.admit("haiku", "claude-haiku-5-5", payload(), "endpoint")
     ledger.finish(ticket)
-    assert ledger.readiness("jev")["reason"] == "daily_budget_exhausted"
+    assert ledger.readiness("haiku")["reason"] == "daily_budget_exhausted"
     ledger.clock = lambda: clock() + 31 * 86400
-    assert ledger.readiness("jev")["reason"] == "price_quote_expired"
+    assert ledger.readiness("haiku")["reason"] == "price_quote_expired"
 
 
 @pytest.mark.asyncio
@@ -80,7 +80,6 @@ def test_monthly_cap_is_the_reason_when_both_caps_are_spent(tmp_path):
 async def test_model_fault_during_a_spent_cap_still_replays_cached_answers(tmp_path):
     budget, fakes = ledger(tmp_path), Fakes()
     faulty = {
-        "jev": {"status": "ready"},
         "llm": {
             "status": "unavailable",
             "reason": "local_model_unavailable",
@@ -88,7 +87,7 @@ async def test_model_fault_during_a_spent_cap_still_replays_cached_answers(tmp_p
         },
     }
     async with client_for(fakes) as client:
-        common = {"budget": budget, "jev_key": "k", "client": client, **llm()}
+        common = {"budget": budget, "client": client, **llm()}
         await triage_batch([nginx_case(1)], readiness=READY, **common)
         sent, cases = len(fakes.log), [nginx_case(1)]
         await triage_batch(cases, readiness=faulty, **common)

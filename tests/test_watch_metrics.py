@@ -102,13 +102,13 @@ def test_metrics_sh_uses_07_threshold_for_high_epss(tmp_path):
 def test_ai_ready_is_one_or_zero_per_provider():
     report = {
         "ai_readiness": {
-            "jev": {"status": "unavailable", "reason": "funding_authentication_required"},
+            "haiku": {"status": "unavailable", "reason": "provider_key_missing"},
             "llm": {"status": "ready", "model": "qwen3:1.7b"},
         }
     }
     lines = format_watch_metrics(report, now=0).splitlines()
     assert "# TYPE hardshell_watch_ai_ready gauge" in lines
-    assert 'hardshell_watch_ai_ready{provider="jev"} 0' in lines
+    assert 'hardshell_watch_ai_ready{provider="haiku"} 0' in lines
     assert 'hardshell_watch_ai_ready{provider="llm"} 1' in lines
 
 
@@ -118,10 +118,10 @@ def test_ai_ready_is_absent_when_ai_was_not_run():
 
 
 def test_ai_ready_labels_and_values_are_sanitized():
-    report = {"ai_readiness": {'x"}\ny': {"status": "ready"}, "jev": "not-a-dict"}}
+    report = {"ai_readiness": {'x"}\ny': {"status": "ready"}, "haiku": "not-a-dict"}}
     text = format_watch_metrics(report, now=0)
     assert 'hardshell_watch_ai_ready{provider="x___y"} 1' in text.splitlines()
-    assert 'provider="jev"' not in text
+    assert 'provider="haiku"' not in text
 
 
 @pytest.mark.parametrize("status", [0, 2, 3])
@@ -152,10 +152,10 @@ async def test_push_includes_exit_status_and_ai_ready(monkeypatch):
             super().__init__(*args, **kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
-    report = {"ai_readiness": {"jev": {"status": "unavailable", "reason": "price_quote_expired"}}}
+    report = {"ai_readiness": {"haiku": {"status": "unavailable", "reason": "price_quote_expired"}}}
     assert await push_watch_metrics(report, "http://127.0.0.1:9091", exit_status=3) is True
     assert "hardshell_watch_exit_status 3" in posted[0].splitlines()
-    assert 'hardshell_watch_ai_ready{provider="jev"} 0' in posted[0].splitlines()
+    assert 'hardshell_watch_ai_ready{provider="haiku"} 0' in posted[0].splitlines()
 
 
 def test_metrics_sh_pushes_scanner_ok_per_scanner(tmp_path):
@@ -224,15 +224,14 @@ def test_metrics_sh_omits_scanner_ok_for_reports_without_scanner_status(tmp_path
 def test_ai_unavailable_carries_the_reason_for_every_provider():
     report = {
         "ai_readiness": {
-            "jev": {"status": "unavailable", "reason": "organization_binding_missing_or_mismatch"},
+            "haiku": {"status": "unavailable", "reason": "price_quote_expired"},
             "llm": {"status": "ready"},
         }
     }
     lines = format_watch_metrics(report, now=0).splitlines()
     assert "# TYPE hardshell_watch_ai_unavailable gauge" in lines
     assert (
-        'hardshell_watch_ai_unavailable{provider="jev",'
-        'reason="organization_binding_missing_or_mismatch"} 1'
+        'hardshell_watch_ai_unavailable{provider="haiku",reason="price_quote_expired"} 1'
     ) in lines
     # Pushes are POSTs, so a recovered provider must overwrite its old reason series.
     assert 'hardshell_watch_ai_unavailable{provider="llm",reason="none"} 0' in lines
@@ -240,6 +239,6 @@ def test_ai_unavailable_carries_the_reason_for_every_provider():
 
 
 def test_ai_unavailable_reason_is_sanitized():
-    report = {"ai_readiness": {"jev": {"status": "unavailable", "reason": 'x"} 9\nboom'}}}
+    report = {"ai_readiness": {"haiku": {"status": "unavailable", "reason": 'x"} 9\nboom'}}}
     text = format_watch_metrics(report, now=0)
-    assert 'hardshell_watch_ai_unavailable{provider="jev",reason="x___9_boom"} 1' in text
+    assert 'hardshell_watch_ai_unavailable{provider="haiku",reason="x___9_boom"} 1' in text

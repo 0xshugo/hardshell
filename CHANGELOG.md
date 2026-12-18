@@ -6,6 +6,20 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Removed
+
+- **Jev funding check and the Jev triage provider** (2026-12-19): the owner dropped Jev on
+  2026-12-15, and Jev could not run without the funding check. `analysis/funding.py` and
+  `analysis/funding_bridge.py` (TypeSafe console scraping and the signed Mac mini bridge client),
+  the Jev call path in `triage.py` / `budget.py` / `cli.py`, the `jev` entry in
+  `ai-policy.example.json`, the funding tests and the matching docs are gone. Triage is the fixed
+  table, then the local LLM, then optional Claude Haiku. This also closes CodeQL
+  `py/weak-sensitive-data-hashing` alert #3 (the API-key SHA-256 in `funding_bridge.py`). An old
+  `providers.jev` entry in a deployed `policy.json` is ignored. Outside the repo: stop the funding
+  broker on the Mac mini (`:18537`) and drop `TYPESAFE_API_KEY`,
+  `HARDSHELL_TYPESAFE_BILLING_COOKIE`, `HARDSHELL_JEV_MODEL`, `HARDSHELL_FUNDING_URL` and
+  `funding-public.pem` from the host.
+
 ### Fixed
 
 - **runner-prune deletes through a transient systemd unit, not setpriv** (2026-12-17): with

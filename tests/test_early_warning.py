@@ -96,29 +96,13 @@ async def test_real_http_contract_and_two_cve_match():
 
 
 @pytest.mark.asyncio
-async def test_jev_to_local_llm_keeps_private_identity_out_and_cannot_execute(budget):
+async def test_local_llm_keeps_private_identity_out_and_cannot_execute(budget):
     seen = []
 
     def handle(request):
-        data = json.loads(request.content)
         assert "private-server" not in request.content.decode()
         assert "sha256" not in request.content.decode()
         seen.append(request.url.host)
-        if request.url.host == "api.typesafe.ai":
-            assert data["questions"]["relevance"]["type"] == "choice"
-            return httpx.Response(
-                200,
-                json={
-                    "answers": {
-                        "relevance": {
-                            "type": "choice",
-                            "choice": "review",
-                            "confidence": 0.99,
-                            "probabilities": {"review": 1, "unrelated": 0, "uncertain": 0},
-                        }
-                    }
-                },
-            )
         return httpx.Response(
             200,
             json={
@@ -142,13 +126,12 @@ async def test_jev_to_local_llm_keeps_private_identity_out_and_cannot_execute(bu
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         decision = await review(
             case,
-            jev_key="test-key",
             llm_url="http://127.0.0.1:11434/v1",
             llm_model="local-test",
             client=client,
             budget=budget,
         )
-    assert seen == ["api.typesafe.ai", "127.0.0.1"]
+    assert seen == ["127.0.0.1"]
     assert decision["llm"]["status"] == "advice_ready"
     assert decision["status"] == "needs_review" and decision["executable"] is False
     assert case["priority"] == "P1"
@@ -159,8 +142,14 @@ async def test_jev_to_local_llm_keeps_private_identity_out_and_cannot_execute(bu
 async def test_model_failure_retains_review_case(reply, budget):
     case = build_report(intel(), inventory(), NOW)["cases"][0]
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: reply)) as client:
-        decision = await review(case, jev_key="test", client=client, budget=budget)
-    assert decision["jev"] == "failed" and decision["status"] == "needs_review"
+        decision = await review(
+            case,
+            llm_url="http://127.0.0.1:11434/v1",
+            llm_model="local-test",
+            client=client,
+            budget=budget,
+        )
+    assert decision["llm"] == "failed" and decision["status"] == "needs_review"
 
 
 @pytest.mark.asyncio
@@ -240,19 +229,20 @@ async def test_oversized_model_response_cannot_drop_case(budget):
     ) as client:
         decision = await review(
             build_report(intel(), inventory(), NOW)["cases"][0],
-            jev_key="test",
+            llm_url="http://127.0.0.1:11434/v1",
+            llm_model="local-test",
             client=client,
             budget=budget,
         )
-    assert decision["jev"] == "failed"
+    assert decision["llm"] == "failed"
     assert decision["status"] == "needs_review"
 
 
 @pytest.fixture
 def budget(tmp_path):
-    from tests.test_request_budgets import clock, funded_ledger, policy
+    from tests.test_request_budgets import budget_ledger, clock, policy
 
-    return funded_ledger(tmp_path / "ai", policy(), clock=clock)
+    return budget_ledger(tmp_path / "ai", policy(), clock=clock)
 
 
 def test_collect_php_collects_all_containers_without_budget_exceeded(monkeypatch):

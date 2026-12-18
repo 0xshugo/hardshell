@@ -288,7 +288,7 @@ def test_scan_stale_checks_each_mode_in_parentheses() -> None:
 
 def test_hardshell_rule_metrics_are_emitted_by_hardshell() -> None:
     # A run with AI enabled and a known exit status emits the AI and exit-status series too.
-    ai_report = {"ai_readiness": {"jev": {"status": "ready"}, "llm": {"status": "unavailable"}}}
+    ai_report = {"ai_readiness": {"haiku": {"status": "ready"}, "llm": {"status": "unavailable"}}}
     emitted = set(
         re.findall(
             r"^([a-z_]+)[{ ]",

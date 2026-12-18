@@ -2,8 +2,7 @@
 
 Pipeline: the deterministic table (``rules.py``) answers every case it has a row for. Only
 ``uncertain`` cases go to a model: the local LLM, and, when that is unavailable or times
-out, optionally Claude Haiku (off by default, bring your own key). Jev is kept but off by
-default; when a policy enables it, it filters the uncertain cases before the local LLM.
+out, optionally Claude Haiku (off by default, bring your own key).
 """
 
 from __future__ import annotations
@@ -11,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import os
 import re
 import time
 from urllib.parse import urlparse
@@ -43,7 +41,7 @@ CVE_RE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,19}")
 DPKG_RE = re.compile(r"(?:[0-9]+:)?[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.+~]{1,40}")
 DEB_CODENAMES = {"deb11": "bullseye", "deb12": "bookworm", "deb13": "trixie"}
 CODENAMES = set(DEB_CODENAMES.values()) | {"focal", "jammy", "noble"}
-TRIAGE_PROVIDERS = ("jev", "llm", "haiku")
+TRIAGE_PROVIDERS = ("llm", "haiku")
 HAIKU_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2026-10-21"
 
@@ -115,10 +113,6 @@ def model_state(case):
 def new_stats():
     """Counters behind the cost KPIs; every key is a bounded, code-like label."""
     return {
-        "jev_calls": 0,
-        "jev_cache_hits": 0,
-        "jev_failed": 0,
-        "jev_skips": {},
         "llm_runs": 0,
         "llm_cache_hits": 0,
         "llm_failed": 0,
@@ -129,7 +123,6 @@ def new_stats():
         "haiku_skips": {},
         "rules_review": 0,
         "rules_uncertain": 0,
-        "jev_fail_reasons": {},
         "llm_fail_reasons": {},
         "haiku_fail_reasons": {},
         "deferrals": {},
@@ -138,12 +131,11 @@ def new_stats():
 
 # Per-provider limits for one watch run; ``ai-policy.json`` may override them under
 # ``providers.<name>`` (``timeout_seconds``, ``run_budget_seconds``, ``max_calls_per_run``).
-# Jev answers in about a second, so its budget allows a few calls. The local LLM
-# (qwen3:1.7b on 1 CPU) needs up to ~60 s per call: its timeout has to clear that with room to
-# spare, and it gets one call per run so the whole AI phase stays far below TimeoutStartSec.
+# The local LLM (qwen3:1.7b on 1 CPU) needs up to ~60 s per call: its timeout has to clear
+# that with room to spare, and it gets one call per run so the whole AI phase stays far
+# below TimeoutStartSec.
 # Haiku only stands in for a local call that could not answer, so it also gets one per run.
 DEFAULT_LIMITS = {
-    "jev": {"timeout_seconds": 10.0, "run_budget_seconds": 30.0, "max_calls_per_run": None},
     "llm": {"timeout_seconds": 90.0, "run_budget_seconds": None, "max_calls_per_run": 1},
     "haiku": {"timeout_seconds": 20.0, "run_budget_seconds": None, "max_calls_per_run": 1},
 }
@@ -197,7 +189,7 @@ def provider_limits(policy, provider):
 class RunLimits:
     """Per-run, per-provider call and time allowance, checked before a call is sent.
 
-    Time is the wall-clock spent in that provider's own calls, so a slow LLM never eats Jev's
+    Time is the wall-clock spent in that provider's own calls, so a slow LLM never eats Haiku's
     allowance (or the reverse). A call may start only if its full timeout fits in what is
     left; cached replays never reach it and cost nothing.
     """
@@ -284,23 +276,7 @@ async def metered_json(client, url, *, budget, provider, stats=None, run=None, *
     timeout = (run or RunLimits(budget.policy if budget else None)).timeout(provider)
     if budget is None:
         raise BudgetDeniedError("budget_not_configured")
-    try:
-        ticket = budget.admit(provider, kwargs["json"]["model"], kwargs["json"], url)
-    except BudgetDeniedError as exc:
-        if provider != "jev" or exc.code != "provider_funds_unverified":
-            raise
-        from hardshell.analysis.funding import check_funding
-
-        proof = await check_funding(
-            budget,
-            api_key=kwargs.get("headers", {}).get("Authorization", "").removeprefix("Bearer "),
-            cookie=os.environ.get("HARDSHELL_TYPESAFE_BILLING_COOKIE"),
-            client=client,
-            for_request=True,
-        )
-        if proof["status"] != "ready":
-            raise BudgetDeniedError(proof["reason"])
-        ticket = budget.admit(provider, kwargs["json"]["model"], kwargs["json"], url)
+    ticket = budget.admit(provider, kwargs["json"]["model"], kwargs["json"], url)
     if "cached" in ticket:
         _bump(stats, provider + "_cache_hits")
         return ticket["cached"]
@@ -310,7 +286,7 @@ async def metered_json(client, url, *, budget, provider, stats=None, run=None, *
             budget.release(ticket)
             raise BudgetDeniedError(denied)
         run.calls[provider] += 1
-    _bump(stats, {"jev": "jev_calls", "llm": "llm_runs", "haiku": "haiku_calls"}[provider])
+    _bump(stats, {"llm": "llm_runs", "haiku": "haiku_calls"}[provider])
     started = run.monotonic() if run is not None else 0.0
     try:
         body = await post_json(client, url, deadline=timeout, timeout=timeout, **kwargs)
@@ -324,42 +300,9 @@ async def metered_json(client, url, *, budget, provider, stats=None, run=None, *
     return body
 
 
-def _apply_jev_answer(decision, stats, body):
-    """Record Jev's validated answer (fresh or replayed), or "failed" when it is malformed."""
-    try:
-        answer = body["answers"]["relevance"]
-        choice, confidence = answer["choice"], answer["confidence"]
-        probs = answer["probabilities"]
-        if (
-            answer["type"] != "choice"
-            or choice not in ("review", "unrelated", "uncertain")
-            or type(confidence) not in (int, float)
-            or not math.isfinite(confidence)
-            or not 0 <= confidence <= 1
-            or set(probs) != {"review", "unrelated", "uncertain"}
-            or any(
-                type(p) not in (int, float) or not math.isfinite(p) or not 0 <= p <= 1
-                for p in probs.values()
-            )
-            or abs(sum(probs.values()) - 1) > 0.02
-        ):
-            raise ValueError("invalid_model_answer")
-        decision["jev"] = {
-            "choice": choice,
-            "confidence": confidence,
-            "model": body.get("model"),
-            "usage": body.get("usage", {}),
-        }
-    except (KeyError, TypeError, ValueError) as exc:
-        decision["jev"] = "failed"
-        _record_failure(decision, stats, "jev", exc)
-
-
 async def review(
     case,
     *,
-    jev_key=None,
-    jev_model="jev-1.13.0",
     llm_url=None,
     llm_model=None,
     client=None,
@@ -377,15 +320,12 @@ async def review(
     failed its check although its cached answers may still be replayed.
 
     An unavailable provider is not called; the case records ``skipped`` for it so the
-    remaining provider can still produce advice (see ``triage_batch``). An unavailable Jev
-    still replays its stored answer for a case it already judged.
+    remaining provider can still produce advice (see ``triage_batch``).
     """
     if client is None:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False) as owned:
             return await review(
                 case,
-                jev_key=jev_key,
-                jev_model=jev_model,
                 llm_url=llm_url,
                 llm_model=llm_model,
                 client=owned,
@@ -399,72 +339,10 @@ async def review(
     state = model_state(case)
     decision = {
         "status": "needs_review",
-        "jev": "not_configured",
         "llm": "not_configured",
         "executable": False,
         "requires_approval": True,
     }
-    label = "PHP" if state["product"] == "php" else state["product"]
-    jev_down = "jev" in unavailable
-    if jev_down or jev_key:
-        url = "https://api.typesafe.ai/v1/systemone"
-        request = {
-            "model": jev_model,
-            "state": state,
-            "questions": {
-                "relevance": {
-                    "type": "choice",
-                    "instructions": f"Does this {label} advisory require runtime review? "
-                    "Version evidence does not establish vendor patch status.",
-                    "criteria": {
-                        "review": f"An older or uncertain {label} runtime needs review",
-                        "unrelated": "Evidence explicitly excludes this product",
-                        "uncertain": "Evidence is incomplete or ambiguous",
-                    },
-                }
-            },
-        }
-        try:
-            if jev_down:
-                # Jev's answer is part of the LLM request, so an already judged case keeps
-                # it: dropping it would change the LLM cache key and re-run the LLM.
-                body = budget.replay("jev", jev_model, request, url) if budget else None
-                if body is not None:
-                    _bump(stats, "jev_cache_hits")
-            else:
-                body = await metered_json(
-                    client,
-                    url,
-                    budget=budget,
-                    provider="jev",
-                    stats=stats,
-                    run=run,
-                    headers={"Authorization": "Bearer " + jev_key},
-                    json=request,
-                )
-        except BudgetDeniedError as exc:
-            decision["jev"] = {"status": "deferred", "reason": exc.code}
-            _count(stats, "deferrals", "jev:" + exc.code)
-        except (httpx.HTTPError, TimeoutError, KeyError, TypeError, ValueError) as exc:
-            decision["jev"] = "failed"
-            _record_failure(decision, stats, "jev", exc)
-        else:
-            if jev_down and body is None:
-                decision["jev"] = {"status": "skipped", "reason": "jev_unavailable"}
-                _count(stats, "jev_skips", "jev_unavailable")
-            else:
-                _apply_jev_answer(decision, stats, body)
-    else:
-        _count(stats, "jev_skips", "not_configured")
-    # Jev, when enabled, is a cheap relevance filter: the slow local LLM runs only when Jev
-    # says review/uncertain. When Jev is not configured, failed, deferred or out of budget its
-    # answer is unknown, so the LLM may still run (fail open to advice, never to silence).
-    # Neither answer may discard, downgrade or execute a deterministic case: all are advice.
-    jev = decision["jev"]
-    if isinstance(jev, dict) and jev.get("choice") == "unrelated":
-        decision["llm"] = {"status": "skipped", "reason": "jev_not_relevant"}
-        _count(stats, "llm_skips", "jev_not_relevant")
-        return decision
     if "llm" in unavailable:
         decision["llm"] = {"status": "skipped", "reason": "llm_unavailable"}
         _count(stats, "llm_skips", "llm_unavailable")
@@ -718,8 +596,6 @@ async def triage_batch(
     readiness,
     feed_gaps=(),
     budget=None,
-    jev_key=None,
-    jev_model="jev-1.13.0",
     llm_url=None,
     llm_model=None,
     haiku_key=None,
@@ -738,7 +614,7 @@ async def triage_batch(
     cost nothing again because the ledger replays the cached response (same evidence and
     cache_revision).
 
-    Jev and Haiku take part only when the policy enables them. Readiness is per provider:
+    Haiku takes part only when the policy enables it. Readiness is per provider:
     with one unavailable the others still run; ``ai_pipeline_unavailable`` is only for an
     uncertain case in a run where no provider is ready.
 
@@ -752,8 +628,6 @@ async def triage_batch(
     stats, deferred = new_stats(), []
     policy = budget.policy if budget is not None else None
     run = RunLimits(policy, monotonic, watch_started)
-    if not policy_enabled(policy, "jev"):
-        jev_key = None
     if not policy_enabled(policy, "haiku"):
         haiku_key = None
 
@@ -768,8 +642,6 @@ async def triage_batch(
     # cached answers; any other failure (or a missing check) makes that provider unavailable.
     # The caller still exits 3 while any provider is unavailable.
     providers = ["llm"]
-    if policy_enabled(policy, "jev"):
-        providers.append("jev")
     if haiku_key:
         providers.append("haiku")
     down = tuple(
@@ -814,8 +686,6 @@ async def triage_batch(
         try:
             case["ai_review"] = await review(
                 case,
-                jev_key=jev_key,
-                jev_model=jev_model,
                 budget=budget,
                 llm_url=llm_url,
                 llm_model=llm_model,

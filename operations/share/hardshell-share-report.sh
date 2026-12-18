@@ -240,7 +240,7 @@ share_decision() {
 
 # Reads the AI readiness out of the watch's own report (as the owner, like every source file)
 # and prints one JSON object, or null when the report is missing or unreadable. Only fixed
-# vocabulary leaves it: provider names jev/llm/haiku, status ready|unavailable, reason as a short
+# vocabulary leaves it: provider names llm/haiku, status ready|unavailable, reason as a short
 # lowercase identifier, an ISO timestamp. Nothing else from the report is copied.
 AI_STATE_PY='
 import json, re, sys
@@ -255,7 +255,7 @@ try:
     readiness = report.get("ai_readiness")
     readiness = readiness if isinstance(readiness, dict) else {}
     providers = {}
-    for name in ("jev", "llm", "haiku"):
+    for name in ("llm", "haiku"):
         state = readiness.get(name)
         if not isinstance(state, dict):
             continue
@@ -267,7 +267,7 @@ try:
     failed = any(
         isinstance(c, dict)
         and isinstance(c.get("ai_review"), dict)
-        and "failed" in [c["ai_review"].get(p) for p in ("jev", "llm", "haiku")]
+        and "failed" in [c["ai_review"].get(p) for p in ("llm", "haiku")]
         for c in (report.get("cases") or [])
     )
     stamp = report.get("generated_at")

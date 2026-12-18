@@ -384,7 +384,7 @@ def status() -> None:
         for provider, readiness in saved.get("ai_readiness", {}).items():
             console.print(
                 f"  ai/{provider}: {readiness.get('status', 'unknown')} "
-                f"({readiness.get('reason', 'funding observed; see checked_at')})"
+                f"({readiness.get('reason', 'ok')})"
             )
         if not saved.get("ai_readiness"):
             console.print("  ai: not used on last watch (AI-less or unset)")
@@ -1509,7 +1509,7 @@ def watch(
     ] = None,
     output: Annotated[Path, typer.Option("--output", "-o")] = Path("build/early-warning.json"),
     ai: Annotated[
-        bool, typer.Option("--ai", help="Opt in to configured Jev/local LLM calls")
+        bool, typer.Option("--ai", help="Opt in to configured local LLM/Haiku calls")
     ] = False,
     config: Annotated[
         Path | None,
@@ -1646,7 +1646,6 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
         }
     if ai:
         from hardshell.analysis.budget import BudgetDeniedError, BudgetLedger
-        from hardshell.analysis.funding import check_funding
         from hardshell.analysis.readiness import local_readiness
         from hardshell.analysis.triage import policy_enabled, triage_batch
 
@@ -1664,19 +1663,8 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
                     os.environ.get("HARDSHELL_LLM_MODEL"),
                 )
             }
-            # Jev and Haiku are off unless the policy enables them: a disabled provider is
+            # Haiku is off unless the policy enables it: a disabled provider is
             # not checked, contacted or reported as unavailable.
-            if policy_enabled(budget.policy, "jev"):
-                jev = await check_funding(
-                    budget,
-                    api_key=os.environ.get("TYPESAFE_API_KEY"),
-                    cookie=os.environ.get("HARDSHELL_TYPESAFE_BILLING_COOKIE"),
-                )
-                capacity = budget.readiness("jev")
-                if capacity["status"] != "ready" and jev["status"] == "ready":
-                    jev = capacity
-                jev["budget"] = capacity
-                result["ai_readiness"]["jev"] = jev
             if policy_enabled(budget.policy, "haiku"):
                 result["ai_readiness"]["haiku"] = (
                     budget.readiness("haiku")
@@ -1696,8 +1684,6 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
             readiness=result["ai_readiness"],
             feed_gaps=result["feed_gaps"],
             budget=budget,
-            jev_key=os.environ.get("TYPESAFE_API_KEY"),
-            jev_model=os.environ.get("HARDSHELL_JEV_MODEL", "jev-1.13.0"),
             llm_url=os.environ.get("HARDSHELL_LLM_URL"),
             llm_model=os.environ.get("HARDSHELL_LLM_MODEL"),
             haiku_key=haiku_key,
@@ -1796,7 +1782,7 @@ def watch_exit_status(result: dict, *, ai: bool) -> tuple[int, list[str]]:
             if readiness.get("status") != "ready":
                 notes.append(f"AI unavailable ({provider}): {readiness.get('reason')}")
         if any(
-            "failed" in [c.get("ai_review", {}).get(p) for p in ("jev", "llm", "haiku")]
+            "failed" in [c.get("ai_review", {}).get(p) for p in ("llm", "haiku")]
             for c in result["cases"]
         ):
             notes.append("AI call failed; cases retained for review")
