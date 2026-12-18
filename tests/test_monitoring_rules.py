@@ -1066,3 +1066,25 @@ def test_collector_skips_calls_once_the_budget_is_used_up(
     result = _run_collector(fixture_env, "--print")
     assert result.returncode == 0
     assert "run budget (2s) used up" in result.stderr
+
+
+def test_expected_container_timeout_marks_docker_unreadable(
+    fixture_env: dict[str, str], tmp_path: Path
+) -> None:
+    # `docker ps` and the health inspect work; the inspect for host_container_expected hangs.
+    # The PUT would drop host_container_expected, so the readability gauge must say so.
+    docker = _write(
+        tmp_path / "bin" / "docker-slow-expected",
+        "#!/usr/bin/env bash\n"
+        'case "$1" in\n'
+        "  ps) echo aaaaaaaaaaaa ;;\n"
+        '  inspect) if [[ "$*" == *RestartPolicy* ]]; then sleep 20; fi; echo "/web healthy" ;;\n'
+        "esac\n",
+        0o755,
+    )
+    fixture_env.update(HOST_HEALTH_DOCKER=str(docker), HOST_HEALTH_STEP_TIMEOUT="1")
+    result = _run_collector(fixture_env, "--print")
+    s = _samples(result.stdout)
+    assert s["host_health_docker_readable"] == 0
+    assert 'host_container_health{name="web",status="healthy"}' in s
+    assert not any(k.startswith("host_container_expected") for k in s)

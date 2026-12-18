@@ -402,7 +402,7 @@ collect_containers() {
 # are never expected. A random-looking name is also skipped when only the restart policy marks
 # it, because compose/Coolify labels are the signal that someone deployed it.
 collect_expected_containers() {
-  local ids line name policy compose coolify count=0 header=0
+  local ids line name policy compose coolify raw rc count=0 header=0
   local -a id_list=()
   if [[ -z "$DOCKER" || "$DOCKER" == "none" ]]; then
     return 1
@@ -417,6 +417,16 @@ collect_expected_containers() {
     (( ${#id_list[@]} < MAX_CONTAINERS )) || break
   done <<< "$ids"
   (( ${#id_list[@]} > 0 )) || return 0
+  # inspect exits 1 when a container vanished since ps; only a timeout / exhausted budget
+  # (124, 137) means the list is incomplete.
+  raw="$(bounded "$DOCKER" inspect \
+           --format '{{.Name}} {{or .HostConfig.RestartPolicy.Name "no"}} {{or (index .Config.Labels "com.docker.compose.project") "-"}} {{or (index .Config.Labels "coolify.managed") "-"}}' \
+           -- "${id_list[@]}" 2>/dev/null | head -n "$MAX_CONTAINERS" | head -c 65536; exit "${PIPESTATUS[0]}")"
+  rc=$?
+  if (( rc == 124 || rc == 137 )); then
+    log "docker inspect timed out or ran out of budget; skipping host_container_expected"
+    return 1
+  fi
   while IFS=' ' read -r name policy compose coolify; do
     name="${name#/}"
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
@@ -433,9 +443,7 @@ collect_expected_containers() {
     fi
     emit "host_container_expected{name=\"$name\"} 1"
     count=$(( count + 1 ))
-  done < <(bounded "$DOCKER" inspect \
-             --format '{{.Name}} {{or .HostConfig.RestartPolicy.Name "no"}} {{or (index .Config.Labels "com.docker.compose.project") "-"}} {{or (index .Config.Labels "coolify.managed") "-"}}' \
-             -- "${id_list[@]}" 2>/dev/null | head -n "$MAX_CONTAINERS" | head -c 65536)
+  done <<< "$raw"
   return 0
 }
 
@@ -522,6 +530,7 @@ step paused_units collect_paused_units
 step containers collect_containers
 docker_ok=$?
 step expected_containers collect_expected_containers
+(( $? == 0 )) || docker_ok=1
 meta host_health_docker_readable gauge "1 if container health was read from the Docker API"
 emit "host_health_docker_readable $(( docker_ok == 0 ? 1 : 0 ))"
 step listeners collect_listeners
