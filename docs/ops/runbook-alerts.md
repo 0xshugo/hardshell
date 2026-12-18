@@ -405,7 +405,8 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
   systemctl status hardshell-host-health.timer hardshell-host-health.service --no-pager
   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9091/-/healthy
   ```
-- **原因**: timer 停止、Pushgateway 停止（`push to ... failed`）、スクリプトの root 所有コピーの欠落。
+- **journal を読めないとき**（orca-control）: 復旧後に Prometheus（`http://127.0.0.1:9099`）で、止まった区間の直後の run の `host_health_run_duration_seconds` / `host_health_step_duration_seconds{step}` / `host_health_last_start_timestamp_seconds` を見る。duration が長ければ最大の `step` が遅い呼び出し、duration が通常で start だけ遅ければ run が始まらなかった（timer / systemd / 前の run の残り）。他 job の `push_time_seconds` が止まっていなければ Pushgateway・ネットワークではない。
+- **原因**: timer 停止、Pushgateway 停止（`push to ... failed`）、スクリプトの root 所有コピーの欠落、収集器の外部呼び出し（`df` / `systemctl` / `docker` / `ss`）のハング（各 10 秒・run 全体 22 秒で打ち切る。それでも終了しない D 状態のプロセスは unit に残り、`TimeoutStartSec=30` + `TimeoutStopSec=10` 後まで次の run が始まらない）。
 - **修正**: Pushgateway なら `hardshell-ops apply-compose aoi-system`（あらもと）。timer / コピーは `sudo systemctl restart hardshell-host-health.timer` か `apply-monitoring.sh --apply`（Shugo）。
 - **Tier**: 0 / 1–2
 - **誤検知**: Pushgateway 再作成直後（次の 60 秒周期で解消、`for: 2m`）。

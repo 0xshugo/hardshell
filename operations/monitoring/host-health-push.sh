@@ -33,9 +33,21 @@
 #                                absent; ignored with a log line if not root-owned or group/world-writable)
 #   HOST_HEALTH_PAUSED_UNITS_SKIP_OWNER_CHECK  set to 1 ONLY in tests to skip the owner/mode check
 #
+#   HOST_HEALTH_STEP_TIMEOUT     default 10 (seconds; cap for one external call: df, systemctl,
+#                                docker, ss)
+#   HOST_HEALTH_BUDGET           default 22 (seconds; whole collection. Calls that would start
+#                                after it ends are skipped, so a run stays under the unit's
+#                                TimeoutStartSec=30 together with the 5 s push)
+#
+# Besides the health series it pushes how the run itself went, so a stall can be read afterwards:
+# host_health_last_start_timestamp_seconds, host_health_run_duration_seconds (collection only)
+# and host_health_step_duration_seconds{step}.
+#
 # Exit status is always 0. Problems are logged to stderr (journal) with a reason.
 
 set -uo pipefail
+
+is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
 
 PUSHGATEWAY_URL="${HOST_HEALTH_PUSHGATEWAY_URL:-http://127.0.0.1:9091}"
 JOB="${HOST_HEALTH_JOB:-host_health}"
@@ -50,14 +62,17 @@ MAX_CONTAINERS="${HOST_HEALTH_MAX_CONTAINERS:-200}"
 SS="${HOST_HEALTH_SS-ss}"
 MAX_LISTENERS="${HOST_HEALTH_MAX_LISTENERS:-200}"
 PAUSED_UNITS_FILE="${HOST_HEALTH_PAUSED_UNITS:-/etc/hardshell/paused-units}"
-DOCKER_TIMEOUT=10
+STEP_TIMEOUT="${HOST_HEALTH_STEP_TIMEOUT:-10}"
+BUDGET="${HOST_HEALTH_BUDGET:-22}"
+is_uint "$STEP_TIMEOUT" && (( STEP_TIMEOUT > 0 )) || STEP_TIMEOUT=10
+is_uint "$BUDGET" && (( BUDGET > 0 )) || BUDGET=22
 
 MODE="push"
 case "${1:-}" in
   --print) MODE="print" ;;
   "") ;;
   -h|--help)
-    sed -n '2,36p' "$0"
+    sed -n '2,46p' "$0"
     exit 0
     ;;
   *)
@@ -67,6 +82,42 @@ case "${1:-}" in
 esac
 
 log() { echo "host-health: $*" >&2; }
+
+# Wall clock in microseconds -> $NOW_US (no fork with bash >= 5).
+now_us() {
+  if [[ -n "${EPOCHREALTIME:-}" ]]; then NOW_US="${EPOCHREALTIME/[.,]/}"; else NOW_US="$(date +%s%6N)"; fi
+}
+now_us
+START_US="$NOW_US"
+DEADLINE_US=$(( START_US + BUDGET * 1000000 ))
+
+# bounded <cmd> [args]: run an external command under `timeout` (TERM, then KILL 1 s later),
+# capped at STEP_TIMEOUT and at what is left of the run budget. Without this a hung df /
+# systemctl / docker keeps the unit "activating" and the timer cannot start the next run.
+# Returns 124 (without running anything) once the budget is used up.
+bounded() {
+  local t
+  now_us
+  t=$(( (DEADLINE_US - NOW_US + 999999) / 1000000 ))
+  (( t <= STEP_TIMEOUT )) || t="$STEP_TIMEOUT"
+  if (( DEADLINE_US <= NOW_US || t < 1 )); then
+    return 124
+  fi
+  timeout -k 1 "$t" "$@"
+}
+
+# step <name> <function>: run a collector in this shell and record how long it took.
+STEP_METRICS=""
+step() {
+  local name="$1" t0 rc
+  now_us; t0="$NOW_US"
+  "$2"
+  rc=$?
+  now_us
+  STEP_METRICS+="host_health_step_duration_seconds{step=\"$name\"} $(fmt_us $(( NOW_US - t0 )))"$'\n'
+  return "$rc"
+}
+fmt_us() { printf '%d.%06d' $(( $1 / 1000000 )) $(( $1 % 1000000 )); }
 
 OUT=""
 emit() { OUT+="$1"$'\n'; }
@@ -88,8 +139,6 @@ read_line() {
 limit_value() {
   if [[ "$1" == "max" ]]; then printf '+Inf'; else printf '%s' "$1"; fi
 }
-
-is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
 
 # Value of "<key> <n>" in a flat-keyed cgroup file (memory.events, memory.stat, pids.events).
 keyed_value() {
@@ -159,7 +208,7 @@ collect_cgroup() {
 collect_rootfs() {
   local line used avail ratio
   # POSIX df: Filesystem 1024-blocks Used Available Capacity Mounted-on
-  line="$(df -P "$ROOTFS" 2>/dev/null | awk 'NR == 2 { print $3, $4 }')"
+  line="$(bounded df -P "$ROOTFS" 2>/dev/null | awk 'NR == 2 { print $3, $4 }')"
   read -r used avail <<< "$line"
   if ! is_uint "${used:-}" || ! is_uint "${avail:-}" || (( used + avail == 0 )); then
     log "df failed for $ROOTFS; skipping host_rootfs_used_ratio"
@@ -204,7 +253,7 @@ collect_units() {
       log "ignoring invalid unit name: $unit"
       continue
     fi
-    state="$("$SYSTEMCTL" is-active "$unit" 2>/dev/null)"
+    state="$(bounded "$SYSTEMCTL" is-active "$unit" 2>/dev/null)"
     case "$state" in
       active|reloading|refreshing) value=1 ;;
       inactive|failed|activating|deactivating|maintenance) value=0 ;;
@@ -230,7 +279,7 @@ collect_units() {
 # unit's SuccessExitStatus, so a deliberate stop counts as success.
 collect_auto_sync() {
   local out key value load="" active="" result="" status=""
-  out="$("$SYSTEMCTL" show hardshell-auto-sync.service \
+  out="$(bounded "$SYSTEMCTL" show hardshell-auto-sync.service \
     --property=LoadState,ActiveState,Result,ExecMainStatus 2>/dev/null)" || return 0
   while IFS='=' read -r key value; do
     case "$key" in
@@ -306,7 +355,7 @@ collect_containers() {
     log "invalid HOST_HEALTH_MAX_CONTAINERS=$MAX_CONTAINERS; using 200"
     MAX_CONTAINERS=200
   fi
-  if ! ids="$(timeout "$DOCKER_TIMEOUT" "$DOCKER" ps -q --no-trunc 2>/dev/null | head -c 65536)"; then
+  if ! ids="$(bounded "$DOCKER" ps -q --no-trunc 2>/dev/null | head -c 65536)"; then
     log "docker ps failed (daemon down or no access to the socket); skipping host_container_health"
     return 1
   fi
@@ -336,7 +385,7 @@ collect_containers() {
     fi
     emit "host_container_health{name=\"$name\",status=\"$status\"} 1"
     count=$(( count + 1 ))
-  done < <(timeout "$DOCKER_TIMEOUT" "$DOCKER" inspect \
+  done < <(bounded "$DOCKER" inspect \
              --format '{{.Name}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
              -- "${id_list[@]}" 2>/dev/null | head -n "$MAX_CONTAINERS" | head -c 65536)
   if (( count == 0 )); then
@@ -353,12 +402,12 @@ collect_containers() {
 # are never expected. A random-looking name is also skipped when only the restart policy marks
 # it, because compose/Coolify labels are the signal that someone deployed it.
 collect_expected_containers() {
-  local ids line name policy compose coolify count=0 header=0
+  local ids line name policy compose coolify raw rc count=0 header=0
   local -a id_list=()
   if [[ -z "$DOCKER" || "$DOCKER" == "none" ]]; then
     return 1
   fi
-  if ! ids="$(timeout "$DOCKER_TIMEOUT" "$DOCKER" ps -aq --no-trunc 2>/dev/null | head -c 65536)"; then
+  if ! ids="$(bounded "$DOCKER" ps -aq --no-trunc 2>/dev/null | head -c 65536)"; then
     log "docker ps -a failed; skipping host_container_expected"
     return 1
   fi
@@ -368,6 +417,16 @@ collect_expected_containers() {
     (( ${#id_list[@]} < MAX_CONTAINERS )) || break
   done <<< "$ids"
   (( ${#id_list[@]} > 0 )) || return 0
+  # inspect exits 1 when a container vanished since ps; only a timeout / exhausted budget
+  # (124, 137) means the list is incomplete.
+  raw="$(bounded "$DOCKER" inspect \
+           --format '{{.Name}} {{or .HostConfig.RestartPolicy.Name "no"}} {{or (index .Config.Labels "com.docker.compose.project") "-"}} {{or (index .Config.Labels "coolify.managed") "-"}}' \
+           -- "${id_list[@]}" 2>/dev/null | head -n "$MAX_CONTAINERS" | head -c 65536; exit "${PIPESTATUS[0]}")"
+  rc=$?
+  if (( rc == 124 || rc == 137 )); then
+    log "docker inspect timed out or ran out of budget; skipping host_container_expected"
+    return 1
+  fi
   while IFS=' ' read -r name policy compose coolify; do
     name="${name#/}"
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
@@ -384,9 +443,7 @@ collect_expected_containers() {
     fi
     emit "host_container_expected{name=\"$name\"} 1"
     count=$(( count + 1 ))
-  done < <(timeout "$DOCKER_TIMEOUT" "$DOCKER" inspect \
-             --format '{{.Name}} {{or .HostConfig.RestartPolicy.Name "no"}} {{or (index .Config.Labels "com.docker.compose.project") "-"}} {{or (index .Config.Labels "coolify.managed") "-"}}' \
-             -- "${id_list[@]}" 2>/dev/null | head -n "$MAX_CONTAINERS" | head -c 65536)
+  done <<< "$raw"
   return 0
 }
 
@@ -424,7 +481,7 @@ collect_listeners() {
     log "invalid HOST_HEALTH_MAX_LISTENERS=$MAX_LISTENERS; using 200"
     MAX_LISTENERS=200
   fi
-  if ! out="$(timeout "$DOCKER_TIMEOUT" "$SS" -ltnHp 2>/dev/null | head -n 1000 | head -c 262144)"; then
+  if ! out="$(bounded "$SS" -ltnHp 2>/dev/null | head -n 1000 | head -c 262144)"; then
     log "ss failed; skipping host_public_listener"
     return 1
   fi
@@ -460,25 +517,41 @@ collect_listeners() {
   return 0
 }
 
-collect_cgroup
+step cgroup collect_cgroup
 cgroup_ok=$?
 meta host_health_orca_server_cgroup_readable gauge "1 if orca-server.service cgroup files were readable"
 emit "host_health_orca_server_cgroup_readable $(( cgroup_ok == 0 ? 1 : 0 ))"
-collect_rootfs
-collect_memory
-collect_load
-collect_units
-collect_auto_sync
-collect_paused_units
-collect_containers
+step rootfs collect_rootfs
+step memory collect_memory
+step load collect_load
+step units collect_units
+step auto_sync collect_auto_sync
+step paused_units collect_paused_units
+step containers collect_containers
 docker_ok=$?
-collect_expected_containers
+step expected_containers collect_expected_containers
+(( $? == 0 )) || docker_ok=1
 meta host_health_docker_readable gauge "1 if container health was read from the Docker API"
 emit "host_health_docker_readable $(( docker_ok == 0 ? 1 : 0 ))"
-collect_listeners
+step listeners collect_listeners
 listeners_ok=$?
 meta host_health_listeners_readable gauge "1 if listening sockets were read with ss"
 emit "host_health_listeners_readable $(( listeners_ok == 0 ? 1 : 0 ))"
+
+# How this run went. PUT replaces the group, so after a stall these describe the first run that
+# finished: a duration near the budget names a slow run, and host_health_step_duration_seconds
+# names the step. A start time far after the previous push with a normal duration means the run
+# was not started (timer / systemd) rather than slow.
+now_us
+if (( NOW_US > DEADLINE_US )); then
+  log "run budget (${BUDGET}s) used up; later calls were skipped or cut short (see host_health_step_duration_seconds)"
+fi
+meta host_health_last_start_timestamp_seconds gauge "Unix time this collector run started"
+emit "host_health_last_start_timestamp_seconds $(fmt_us "$START_US")"
+meta host_health_run_duration_seconds gauge "Seconds this run spent collecting (before the push)"
+emit "host_health_run_duration_seconds $(fmt_us $(( NOW_US - START_US )))"
+meta host_health_step_duration_seconds gauge "Seconds one collection step took"
+OUT+="$STEP_METRICS"
 
 if [[ "$MODE" == "print" ]]; then
   printf '%s' "$OUT"
@@ -492,7 +565,7 @@ fi
 
 # PUT replaces the whole group, so metrics that disappear (e.g. cgroup gone) do not linger.
 endpoint="${PUSHGATEWAY_URL%/}/metrics/job/${JOB}"
-if ! printf '%s' "$OUT" | "$CURL" -fsS -m 10 -X PUT \
+if ! printf '%s' "$OUT" | "$CURL" -fsS --connect-timeout 2 -m 5 -X PUT \
     -H 'Content-Type: text/plain; version=0.0.4; charset=utf-8' \
     --data-binary @- "$endpoint" >/dev/null; then
   log "push to $endpoint failed; HostHealthPushStale will fire if this persists"
