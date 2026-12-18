@@ -786,7 +786,9 @@ def test_collector_uses_docker_read_only_and_unit_is_unprivileged() -> None:
     assert len(re.findall(r'bounded "\$DOCKER"', code)) == len(calls)
     # Every external call that can block goes through `bounded` (timeout -k, capped by the run
     # budget): no bare df / systemctl / ss.
-    assert not re.search(r'(\$\(|\| |^\s*)("\$SYSTEMCTL" (is-active|show)|df -P|"\$SS" -)', code, re.M)
+    assert not re.search(
+        r'(\$\(|\| |^\s*)("\$SYSTEMCTL" (is-active|show)|df -P|"\$SS" -)', code, re.M
+    )
     # `docker.service` is a monitored unit name and log messages mention docker; a bare docker
     # command invocation (outside double-quoted strings) is forbidden.
     unquoted = [re.sub(r'"[^"]*"', '""', ln) for ln in code.splitlines()]
@@ -1033,7 +1035,9 @@ def test_collector_reports_its_own_start_time_and_durations(fixture_env: dict[st
     assert len(steps) == 10
 
 
-def test_collector_stays_bounded_when_calls_hang(fixture_env: dict[str, str], tmp_path: Path) -> None:
+def test_collector_stays_bounded_when_calls_hang(
+    fixture_env: dict[str, str], tmp_path: Path
+) -> None:
     # df-independent: systemctl and docker both sleep far longer than the step timeout.
     hang = _write(tmp_path / "bin" / "hang", "#!/usr/bin/env bash\nsleep 30\n", 0o755)
     fixture_env.update(
@@ -1054,7 +1058,9 @@ def test_collector_stays_bounded_when_calls_hang(fixture_env: dict[str, str], tm
     assert "host_load1" in s
 
 
-def test_collector_skips_calls_once_the_budget_is_used_up(fixture_env: dict[str, str], tmp_path: Path) -> None:
+def test_collector_skips_calls_once_the_budget_is_used_up(
+    fixture_env: dict[str, str], tmp_path: Path
+) -> None:
     slow = _write(tmp_path / "bin" / "slow", "#!/usr/bin/env bash\nsleep 5\n", 0o755)
     fixture_env.update(HOST_HEALTH_SYSTEMCTL=str(slow), HOST_HEALTH_BUDGET="2")
     result = _run_collector(fixture_env, "--print")
