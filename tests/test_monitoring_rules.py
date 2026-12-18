@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -782,7 +783,10 @@ def test_collector_uses_docker_read_only_and_unit_is_unprivileged() -> None:
     # Docker is only reached through "$DOCKER" ps / inspect, each under `timeout`.
     calls = re.findall(r'"\$DOCKER" (\w+)', code)
     assert sorted(set(calls)) == ["inspect", "ps"]
-    assert len(re.findall(r'timeout "\$DOCKER_TIMEOUT" "\$DOCKER"', code)) == len(calls)
+    assert len(re.findall(r'bounded "\$DOCKER"', code)) == len(calls)
+    # Every external call that can block goes through `bounded` (timeout -k, capped by the run
+    # budget): no bare df / systemctl / ss.
+    assert not re.search(r'(\$\(|\| |^\s*)("\$SYSTEMCTL" (is-active|show)|df -P|"\$SS" -)', code, re.M)
     # `docker.service` is a monitored unit name and log messages mention docker; a bare docker
     # command invocation (outside double-quoted strings) is forbidden.
     unquoted = [re.sub(r'"[^"]*"', '""', ln) for ln in code.splitlines()]
@@ -798,6 +802,8 @@ def test_collector_uses_docker_read_only_and_unit_is_unprivileged() -> None:
         assert line in unit
     timer = (MON / "hardshell-host-health.timer").read_text()
     assert "OnUnitActiveSec=60s" in timer
+    assert "TimeoutStartSec=30" in unit
+    assert "TimeoutStopSec=10" in unit
 
 
 @pytest.mark.parametrize(
@@ -1015,3 +1021,42 @@ def test_collector_reports_the_last_auto_sync_run(
     samples = _samples(result.stdout)
     assert samples.get("host_auto_sync_failed") == failed
     assert samples.get("host_auto_sync_exit_status") == status
+
+
+def test_collector_reports_its_own_start_time_and_durations(fixture_env: dict[str, str]) -> None:
+    s = _samples(_run_collector(fixture_env, "--print").stdout)
+    assert abs(s["host_health_last_start_timestamp_seconds"] - time.time()) < 60
+    assert 0 <= s["host_health_run_duration_seconds"] < 30
+    steps = {k for k in s if k.startswith("host_health_step_duration_seconds{")}
+    assert 'host_health_step_duration_seconds{step="containers"}' in steps
+    assert 'host_health_step_duration_seconds{step="listeners"}' in steps
+    assert len(steps) == 10
+
+
+def test_collector_stays_bounded_when_calls_hang(fixture_env: dict[str, str], tmp_path: Path) -> None:
+    # df-independent: systemctl and docker both sleep far longer than the step timeout.
+    hang = _write(tmp_path / "bin" / "hang", "#!/usr/bin/env bash\nsleep 30\n", 0o755)
+    fixture_env.update(
+        HOST_HEALTH_SYSTEMCTL=str(hang),
+        HOST_HEALTH_DOCKER=str(hang),
+        HOST_HEALTH_STEP_TIMEOUT="1",
+        HOST_HEALTH_BUDGET="6",
+    )
+    started = time.monotonic()
+    result = _run_collector(fixture_env, "--print")
+    elapsed = time.monotonic() - started
+    assert result.returncode == 0
+    assert elapsed < 15, f"collector took {elapsed:.1f}s with hung dependencies"
+    s = _samples(result.stdout)
+    assert s["host_health_docker_readable"] == 0
+    assert s["host_health_run_duration_seconds"] < 10
+    assert s['host_health_step_duration_seconds{step="units"}'] >= 1
+    assert "host_load1" in s
+
+
+def test_collector_skips_calls_once_the_budget_is_used_up(fixture_env: dict[str, str], tmp_path: Path) -> None:
+    slow = _write(tmp_path / "bin" / "slow", "#!/usr/bin/env bash\nsleep 5\n", 0o755)
+    fixture_env.update(HOST_HEALTH_SYSTEMCTL=str(slow), HOST_HEALTH_BUDGET="2")
+    result = _run_collector(fixture_env, "--print")
+    assert result.returncode == 0
+    assert "run budget (2s) used up" in result.stderr

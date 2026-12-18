@@ -14,6 +14,9 @@ SupplementaryGroups=docker
 # Root-owned copy installed by operations/monitoring/apply-monitoring.sh.
 ExecStart=/usr/local/libexec/hardshell/host-health-push
 TimeoutStartSec=30
+# A wedged process must not hold the unit "deactivating" for the 90 s default: the timer cannot
+# start the next run until the previous one is gone.
+TimeoutStopSec=10
 Nice=10
 CPUQuota=10%
 MemoryMax=128M

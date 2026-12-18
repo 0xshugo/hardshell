@@ -8,6 +8,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **host-health collector: bounded calls and run self-metrics** (2026-12-19): on 2026-12-18
+  `HostHealthPushStale` fired twice (no push for 12 and 9 minutes) and the cause could not be read.
+  `df`, `systemctl`, `docker` and `ss` now run under `timeout -k 1` (10 s each, 22 s for the whole
+  run), the push uses `-m 5`, and the unit has `TimeoutStopSec=10`. The collector pushes
+  `host_health_last_start_timestamp_seconds`, `host_health_run_duration_seconds` and
+  `host_health_step_duration_seconds{step}`. Installing the new script and unit needs
+  `apply-monitoring.sh --apply` (root).
+
 - **runner-prune deletes through a transient systemd unit, not setpriv** (2026-12-17): with
   `NoNewPrivileges=yes` and `RestrictSUIDSGID=yes` systemd 255 drops CAP_SETUID from opsd's
   children, so `setpriv --reuid=runner-user` failed with setresuid EPERM. The delete now runs

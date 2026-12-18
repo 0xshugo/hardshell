@@ -51,6 +51,7 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 | 動いているべきコンテナ | `host_container_expected{name}`（restart policy が `no` 以外、または compose / Coolify ラベル付き。停止中も含む） | `host-health-push.sh`（`docker ps -aq` と `docker inspect --format`。read-only） |
 | 計画停止の unit | `systemd_unit_paused{unit}`（`/etc/hardshell/paused-units` の各行） | `host-health-push.sh`（ファイルが無ければ出さない） |
 | コンテナの healthcheck | `host_container_health{name,status}`（稼働中コンテナごとに 1。`status` は `healthy` / `unhealthy` / `starting` / `none`＝healthcheck なし）, `host_health_docker_readable` | `host-health-push.sh`（`docker ps -q` と `docker inspect --format` の read-only 呼び出しのみ。各 10 秒の timeout、最大 200 コンテナ） |
+| 収集器の自己計測 | `host_health_last_start_timestamp_seconds`, `host_health_run_duration_seconds`, `host_health_step_duration_seconds{step}` | `host-health-push.sh`（run の開始時刻・収集時間・ステップ別の秒数） |
 | 収集器自身 | `push_time_seconds{job="host_health"}` | Pushgateway が付与 |
 | コンテナ内のプロセスマネージャ（pm2） | `hardshell_app_restarts_total{container,manager,app,pm_id}`（pm2 の `restart_time`。pm2 自体が再起動すると 0 に戻る counter）, `hardshell_app_restarts_probe_ok{container,manager}`, `push_time_seconds{job="hardshell_app_restarts"}` | `app-restarts-push.sh`（60 秒ごと。allowlist のコンテナ＝現状 `postiz-nklfpjy8ssp6du6itxinr4jd` にだけ固定コマンド `pm2 jlist` を exec し、出力は jq で name / pm_id / restart_time だけ抜く。env を含む生出力は保存もログ出力もしない） |
 | コンテナ（制限付き） | `container_memory_working_set_bytes`, `container_spec_memory_limit_bytes`, `container_cpu_usage_seconds_total`, `container_spec_cpu_quota`（CPU 上限のあるコンテナだけが出す）, `container_spec_cpu_period` | cadvisor |
@@ -355,6 +356,14 @@ journalctl -u hardshell-host-health.service -n 20
 ```
 
 スクリプトは常に exit 0 で、失敗理由は journal に出る（`push to ... failed` なら Pushgateway 停止）。
+
+journal を読めないときは Prometheus で収集器の自己計測を見る（push した最後の run の値。PUT は group を置換する）:
+
+- `host_health_last_start_timestamp_seconds`: その run の開始時刻。`push_time_seconds` との差が `host_health_run_duration_seconds` より大きければ、run は遅かったのではなく **開始が遅れた**（timer / systemd 側、または前の run が unit に残っていた）。
+- `host_health_run_duration_seconds`: 収集にかかった秒数（push は含まない）。通常は十数秒。予算 22 秒（`HOST_HEALTH_BUDGET`）に近ければ遅い run。
+- `host_health_step_duration_seconds{step}`: `cgroup` / `rootfs` / `memory` / `load` / `units` / `auto_sync` / `paused_units` / `containers` / `expected_containers` / `listeners` ごとの秒数。どの呼び出しが遅いかが分かる。
+
+外部呼び出し（`df`・`systemctl`・`docker`・`ss`）はすべて `timeout -k 1` で 1 回 10 秒（`HOST_HEALTH_STEP_TIMEOUT`）かつ run 全体の予算内に制限される。予算を使い切ると残りの呼び出しは実行せず、その系列だけ欠ける。unit は `TimeoutStartSec=30` / `TimeoutStopSec=10`。
 
 ### HostHealthDockerUnreadable
 
