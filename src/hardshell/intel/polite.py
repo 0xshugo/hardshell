@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+CHANGELOG_STALE_MAX = 6 * 3600  # serve a cached ChangeLog this old when the budget is spent
+
 
 class SourceDeferredError(RuntimeError):
     pass
@@ -90,11 +92,25 @@ class PoliteSource:
                 "SELECT SUM(at>?),SUM(at>?) FROM attempts WHERE origin=?",
                 (now - 86400, now - 3600, origin),
             ).fetchone()
-            if (day or 0) >= 60 or (hour or 0) >= 4:
+            # Same origin budget, no extra requests: while a ChangeLog is due, other URLs
+            # leave one hourly/daily slot for it so the feeds cannot starve it.
+            reserve = 0 if is_changelog else int(self._changelog_due(db, origin, now))
+            if (day or 0) >= 60 - reserve or (hour or 0) >= 4 - reserve:
+                if is_changelog and not row:
+                    # Remember the starved ChangeLog so the next hour reserves a slot for it.
+                    db.execute("INSERT INTO urls(url,next_at) VALUES (?,0)", (url,))
+                    db.commit()  # the raise below would otherwise roll the marker back
                 if row and row["body"] is not None:
+                    fresh = (
+                        is_changelog
+                        and row["verified"] is not None
+                        and now - row["verified"] <= CHANGELOG_STALE_MAX
+                    )
+                    # A recent cached ChangeLog is served marked stale, not as a feed gap.
                     return {
                         **dict(row),
-                        "deferred_reason": "origin_request_budget_exhausted",
+                        "deferred_reason": None if fresh else "origin_request_budget_exhausted",
+                        "stale": fresh,
                     }, False
                 raise SourceDeferredError("origin_request_budget_exhausted")
             # Reserve before I/O: parallel processes and crashes cannot bypass admission.
@@ -106,6 +122,14 @@ class PoliteSource:
             )
             db.execute("DELETE FROM attempts WHERE at<?", (now - 2 * 86400,))
             return dict(row) if row else {}, True
+
+    @staticmethod
+    def _changelog_due(db, origin, now):
+        rows = db.execute(
+            "SELECT next_at FROM urls WHERE url GLOB ?",
+            (f"https://{origin}/ChangeLog-[0-9]*.php",),
+        ).fetchall()
+        return any(r["next_at"] <= now for r in rows)
 
     def fail(self, url, status=None, retry_after=None):
         now = self.clock()
@@ -141,6 +165,7 @@ class PoliteSource:
                     "mode": "cached",
                     "verified": row["verified"],
                     "deferred_reason": row.get("deferred_reason"),
+                    **({"stale": True} if row.get("stale") else {}),
                 }
             )
             return row["body"]
