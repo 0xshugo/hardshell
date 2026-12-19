@@ -309,3 +309,52 @@ def test_replay_reads_the_existing_cache_key_and_writes_nothing(tmp_path):
         assert db.execute("SELECT key FROM requests").fetchone()[0] == expected
     ledger.policy["providers"]["haiku"]["cache_revision"] = 2
     assert ledger.replay("haiku", HAIKU, payload, url) is None
+
+
+CHANGELOG = "https://www.php.net/ChangeLog-8.php"
+
+
+@pytest.mark.asyncio
+async def test_changelog_keeps_a_reserved_hourly_slot_once_starved(tmp_path):
+    at = [clock()]
+    seen = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda r: seen.append(str(r.url)) or httpx.Response(200, text="public")
+        )
+    ) as client:
+        source = PoliteSource(client, tmp_path, clock=lambda: at[0], jitter=lambda: 0)
+        for i in range(4):
+            await source.text(f"https://www.php.net/releases/{i}.php")
+        with pytest.raises(SourceDeferredError):  # starved: no cache, budget spent
+            await source.text(CHANGELOG)
+        at[0] += 3601
+        for i in range(10, 14):  # other URLs may use only 3 of the 4 slots now
+            try:
+                await source.text(f"https://www.php.net/releases/{i}.php")
+            except SourceDeferredError:
+                pass
+        assert await source.text(CHANGELOG) == "public"
+    assert seen.count(CHANGELOG) == 1
+    assert len([u for u in seen if u != CHANGELOG]) == 7  # 4 + 3, total rate unchanged
+
+
+@pytest.mark.asyncio
+async def test_spent_budget_serves_recent_cached_changelog_as_stale(tmp_path):
+    at = [clock()]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, text="body"))
+    ) as client:
+        source = PoliteSource(client, tmp_path, clock=lambda: at[0], jitter=lambda: 0)
+        await source.text(CHANGELOG)
+        at[0] += 3601  # changelog is due again, but the hour's budget is spent
+        with source.connect() as db:
+            db.executemany("INSERT INTO attempts VALUES (?,?)", [("www.php.net", at[0])] * 4)
+        assert await source.text(CHANGELOG) == "body"
+        obs = source.snapshot()[-1]
+        assert obs["stale"] is True and not obs.get("deferred_reason")
+        at[0] += 7 * 3600  # too old: back to a real gap
+        with source.connect() as db:
+            db.executemany("INSERT INTO attempts VALUES (?,?)", [("www.php.net", at[0])] * 4)
+        assert await source.text(CHANGELOG) == "body"
+        assert source.snapshot()[-1]["deferred_reason"] == "origin_request_budget_exhausted"
