@@ -74,10 +74,11 @@ ALERTS = [
 
 
 class FakeGh:
-    def __init__(self, *, open_markers=(), private=True, fail_create=False) -> None:
+    def __init__(self, *, open_markers=(), open_titles=(), private=True, fail_create=False) -> None:
         self.calls: list[list[str]] = []
         self.stdin: list[str | None] = []
         self.open_markers = dict(open_markers)
+        self.open_titles = dict(open_titles)
         self.private = private
         self.fail_create = fail_create
         self.next_number = 200
@@ -91,8 +92,11 @@ class FakeGh:
             vis = "PRIVATE" if self.private else "PUBLIC"
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"visibility": vis}), "")
         if sub == ["issue", "list"]:
-            assert cmd[cmd.index("--state") + 1] == "all"
             assert cmd[cmd.index("--author") + 1] == "@me"
+            if cmd[cmd.index("--state") + 1] == "open":
+                hits = [{"number": n, "title": t} for t, n in self.open_titles.items()]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(hits), "")
+            assert cmd[cmd.index("--state") + 1] == "all"
             search = cmd[cmd.index("--search") + 1]
             hits = [
                 {"number": n, "body": f"x <!-- {m} -->"}
@@ -107,7 +111,12 @@ class FakeGh:
             repo = cmd[cmd.index("--repo") + 1]
             url = f"https://github.com/{repo}/issues/{self.next_number}\n"
             return subprocess.CompletedProcess(cmd, 0, url, "")
+        if sub == ["issue", "comment"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         raise AssertionError(f"unexpected gh call {cmd}")
+
+    def comments(self) -> list[list[str]]:
+        return [c for c in self.calls if c[1:3] == ["issue", "comment"]]
 
     def creates(self) -> list[list[str]]:
         return [c for c in self.calls if c[1:3] == ["issue", "create"]]
@@ -265,6 +274,50 @@ def test_own_issue_with_the_marker_is_a_duplicate() -> None:
     assert report.duplicates == [{"key": row["dedupe_key"], "issue": 77}]
     assert row["status"] == "duplicate"
     assert row["issue"] == {"repo": "business", "number": 77}
+
+
+def friction(week: str, day: str) -> dict:
+    """The install_friction row as pr_signals builds it: the key holds the ISO week."""
+    fields = {"scope": "monitoring", "count": 3, "window": 14, "prs": [140, 141, 142]}
+    sig = fq.Signal(
+        "install_friction",
+        ("monitoring", week),
+        day,
+        fields,
+        {"scope": "monitoring", "prs": [140, 141, 142]},
+    )
+    return fq.build_row(sig)
+
+
+def test_same_signal_in_a_new_week_comments_instead_of_a_second_issue() -> None:
+    # #143 and #150 were filed with this title: the week in the key moved on, the title did not.
+    old, new = friction("2026-W51", "2026-12-14"), friction("2026-W52", "2026-12-17")
+    assert old["dedupe_key"] != new["dedupe_key"]
+    assert old["title"] == new["title"] == "Repeated fixes to monitoring in 14 days"
+    gh = FakeGh(open_titles={old["title"]: 143})
+    report = run_file([new], gh, apply=True, today="2026-12-20")
+    assert not gh.creates()
+    assert len(gh.comments()) == 1
+    assert gh.comments()[0][3] == "143"
+    assert report.duplicates == [{"key": new["dedupe_key"], "issue": 143, "commented": True}]
+    assert new["status"] == "duplicate"
+    assert new["issue"] == {"repo": "community", "number": 143}
+
+
+def test_open_issue_with_the_same_title_in_a_dry_run_comments_nothing() -> None:
+    row = friction("2026-W52", "2026-12-17")
+    gh = FakeGh(open_titles={row["title"]: 143})
+    report = run_file([row], gh, apply=False, today="2026-12-20")
+    assert not gh.creates() and not gh.comments()
+    assert report.duplicates[0]["issue"] == 143
+    assert row["status"] == "proposed"
+
+
+def test_a_different_title_is_still_filed() -> None:
+    row = friction("2026-W52", "2026-12-17")
+    gh = FakeGh(open_titles={"Repeated fixes to opsd in 14 days": 144})
+    run_file([row], gh, apply=True, today="2026-12-20")
+    assert len(gh.creates()) == 1 and not gh.comments()
 
 
 def test_duplicates_do_not_use_up_the_cap() -> None:

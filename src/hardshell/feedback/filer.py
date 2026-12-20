@@ -18,6 +18,10 @@ before each run). The filer:
   and marks the row ``filed``;
 - skips a row whose dedupe marker is already in an issue it opened (any state), and marks
   it ``duplicate``; a marker in someone else's issue does not count;
+- does not open a second issue for the same signal: some dedupe keys carry a week or month
+  that rolls over while the signal lasts (install friction in a sliding window), so a row
+  whose title equals the title of an issue it still has open adds a comment to that issue
+  instead, and is marked ``duplicate``;
 - never creates labels, releases or anything other than issues.
 """
 
@@ -170,6 +174,36 @@ class GitHub:
                 return int(issue["number"])
         return None
 
+    def own_open_issue_with_title(self, repo: str, title: str) -> int | None:
+        """An open issue this account opened whose title is exactly ``title``.
+
+        The title is built from the signal's fixed template and its scope, with no date, so it
+        names the signal even when the dedupe key (which can hold a week) has moved on.
+        """
+        out = self._gh(
+            "issue",
+            "list",
+            "--repo",
+            repo,
+            "--state",
+            "open",
+            "--author",
+            "@me",
+            "--search",
+            f'"{title}" in:title',
+            "--limit",
+            "20",
+            "--json",
+            "number,title",
+        )
+        for issue in json.loads(out):
+            if str(issue.get("title", "")) == title:
+                return int(issue["number"])
+        return None
+
+    def comment_issue(self, repo: str, number: int, body: str) -> None:
+        self._gh("issue", "comment", str(number), "--repo", repo, "--body-file", "-", stdin=body)
+
     def create_issue(self, repo: str, title: str, body: str, labels: list[str]) -> int:
         args = ["issue", "create", "--repo", repo, "--title", title, "--body-file", "-"]
         for label in labels:
@@ -289,6 +323,21 @@ def file_rows(
                 if apply:
                     row["status"] = "duplicate"
                     row["issue"] = {"repo": which, "number": existing}
+                    save(rows)
+                continue
+            open_same = github.own_open_issue_with_title(repo, title)
+            if open_same is not None:
+                report.duplicates.append(
+                    {"key": row["dedupe_key"], "issue": open_same, "commented": apply}
+                )
+                if apply:
+                    halted = stop_engaged(stop_file)
+                    if halted:
+                        report.halted = halted
+                        return report
+                    github.comment_issue(repo, open_same, "Seen again.\n\n" + body)
+                    row["status"] = "duplicate"
+                    row["issue"] = {"repo": which, "number": open_same}
                     save(rows)
                 continue
             entry = {"key": row["dedupe_key"], "repo": which, "title": title, "labels": labels}
