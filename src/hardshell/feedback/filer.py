@@ -335,10 +335,12 @@ def file_rows(
                     if halted:
                         report.halted = halted
                         return report
-                    github.comment_issue(repo, open_same, "Seen again.\n\n" + body)
+                    # Save first: a comment that was accepted but not confirmed must not be
+                    # posted again by the next run. A lost comment costs less than a repeat.
                     row["status"] = "duplicate"
                     row["issue"] = {"repo": which, "number": open_same}
                     save(rows)
+                    github.comment_issue(repo, open_same, "Seen again.\n\n" + body)
                 continue
             entry = {"key": row["dedupe_key"], "repo": which, "title": title, "labels": labels}
             if not apply:

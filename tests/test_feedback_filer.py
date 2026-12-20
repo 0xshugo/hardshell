@@ -304,6 +304,36 @@ def test_same_signal_in_a_new_week_comments_instead_of_a_second_issue() -> None:
     assert new["issue"] == {"repo": "community", "number": 143}
 
 
+def test_row_is_saved_as_duplicate_before_the_comment_is_posted() -> None:
+    row = friction("2026-W52", "2026-12-17")
+    gh = FakeGh(open_titles={row["title"]: 143})
+    seen: list[str] = []
+    real = gh.__call__
+
+    def spy(cmd, **kw):
+        if cmd[1:3] == ["issue", "comment"]:
+            seen.append(row["status"])
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return real(cmd, **kw)
+
+    saved: list[str] = []
+    report = filer.file_rows(
+        [row],
+        github=filer.GitHub(spy),
+        apply=True,
+        max_new=5,
+        daily_max=20,
+        today="2026-12-20",
+        stop_file=Path("/nonexistent/STOP"),
+        save=lambda rows: saved.append(rows[0]["status"]),
+    )
+    assert seen == ["duplicate"] and saved == ["duplicate"]
+    assert report.errors
+    # The next run sees a duplicate row, not a proposed one: no second comment.
+    again = run_file([row], gh, apply=True, today="2026-12-21")
+    assert not gh.comments() and not again.duplicates
+
+
 def test_open_issue_with_the_same_title_in_a_dry_run_comments_nothing() -> None:
     row = friction("2026-W52", "2026-12-17")
     gh = FakeGh(open_titles={row["title"]: 143})
