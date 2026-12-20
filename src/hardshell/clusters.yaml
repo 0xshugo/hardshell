@@ -173,5 +173,10 @@ clusters:
     owner: apt
     tier: approve
     fix: apt-get upgrade of the listed packages ({1}); kernel packages need a reboot window.
+    fix_unfixable: >-
+      No vendor fix yet for {1} (no fixed version in the scan): do not run apt-get
+      upgrade, it changes nothing. Track the distro security advisory; once a fixed
+      version ships, apt-get upgrade the packages (kernel packages then need a reboot
+      window).
     verify: The next daily drops the fixed package versions.
     rollback: apt-get install <package>=<previous version>.

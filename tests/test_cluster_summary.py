@@ -222,3 +222,38 @@ def test_cluster_command_rejects_a_bad_map(tmp_path: Path) -> None:
     report = _report(tmp_path / "r.json")
     res = CliRunner().invoke(app, ["cluster", str(report), "--clusters", str(bad)])
     assert res.exit_code == 2
+
+
+def test_os_packages_fix_text_follows_whether_a_fix_exists(
+    tmp_path: Path, cluster_map: ClusterMap
+) -> None:
+    def finding(cve: str, fixed: str | None) -> dict:
+        return {
+            "scanner": "trivy",
+            "id": cve,
+            "severity": "critical",
+            "title": cve,
+            "affected": "linux-image",
+            "current_version": "1",
+            "fixed_version": fixed,
+            "location": "os:ubuntu 24.04",
+            "metadata": {"target_type": "ubuntu"},
+        }
+
+    def os_row(findings: list[dict]) -> dict:
+        path = tmp_path / "r.json"
+        path.write_text(
+            json.dumps({"timestamp": "2026-12-13T21:07:00+00:00", "findings": findings})
+        )
+        rows = summarize_clusters(path, cluster_map)["clusters"]
+        return next(c for c in rows if c["key"] == "os-packages")
+
+    none_fixed = os_row([finding("CVE-1", None), finding("CVE-2", "")])
+    assert none_fixed["fixable"] == 0
+    assert "No vendor fix yet" in none_fixed["fix"]
+    assert "advisory" in none_fixed["fix"] and "reboot window" in none_fixed["fix"]
+    assert "fix_unfixable" not in none_fixed
+
+    some_fixed = os_row([finding("CVE-1", None), finding("CVE-2", "2")])
+    assert some_fixed["fixable"] == 1
+    assert some_fixed["fix"].startswith("apt-get upgrade of the listed packages")

@@ -187,6 +187,8 @@ class ClusterEntry(BaseModel):
     owner: str
     tier: ClusterTier
     fix: str
+    # Used instead of ``fix`` when no finding of the cluster has a fixed version yet.
+    fix_unfixable: str | None = None
     verify: str
     rollback: str
 
@@ -212,7 +214,7 @@ class ClusterEntry(BaseModel):
 
             return " ".join(_GROUP_REF.sub(sub, text).split())
 
-        return {
+        out = {
             "key": self.key,
             "owner": fill(self.owner),
             "tier": self.tier.value,
@@ -220,6 +222,9 @@ class ClusterEntry(BaseModel):
             "verify": fill(self.verify),
             "rollback": fill(self.rollback),
         }
+        if self.fix_unfixable:
+            out["fix_unfixable"] = fill(self.fix_unfixable)
+        return out
 
 
 class ClusterMap(BaseModel):
@@ -310,6 +315,10 @@ def summarize_clusters(
         if entry is None:
             unmatched += 1
             entry = {"key": None, "owner": "unknown", "tier": ClusterTier.DELEGATE.value}
+        # With no fixed version anywhere in the cluster, "upgrade" would do nothing.
+        unfixable = entry.pop("fix_unfixable", None)
+        if unfixable and counts.fixable == 0:
+            entry["fix"] = unfixable
         tiers[str(entry["tier"])] += counts.findings
         rows.append(
             {
