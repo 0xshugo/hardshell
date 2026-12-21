@@ -457,10 +457,14 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
         "  ps) printf '%s\\n' aaaaaaaaaaaa bbbbbbbbbbbb cccccccccccc dddddddddddd eeeeeeeeeeee ;;\n"
         "  inspect)\n"
         # name running health restart-policy compose coolify (one shared snapshot).
-        "    printf '%s\\n' '/task-api true unhealthy always - -' '/task-redis true healthy no - -'\n"
-        "    printf '%s\\n' '/dify-api true starting unless-stopped - -' '/freshrss true none no myproj -'\n"
-        "    printf '%s\\n' '/bad\"name true healthy always - -' '/stopped-web false none always - -'\n"
-        "    printf '%s\\n' '/eager_curie false none no - -' '/abc123-20261204T020000 false none no - true'\n"
+        "    printf '%s\\n' '/task-api true unhealthy always - -'\n"
+        "    printf '%s\\n' '/task-redis true healthy no - -'\n"
+        "    printf '%s\\n' '/dify-api true starting unless-stopped - -'\n"
+        "    printf '%s\\n' '/freshrss true none no myproj -'\n"
+        "    printf '%s\\n' '/bad\"name true healthy always - -'\n"
+        "    printf '%s\\n' '/stopped-web false none always - -'\n"
+        "    printf '%s\\n' '/eager_curie false none no - -'\n"
+        "    printf '%s\\n' '/abc123-20261204T020000 false none no - true'\n"
         "    printf '%s\\n' '/rand_name false none always - -' '/plain false none no - -'\n"
         "    exit 1 ;;\n"
         "  *) exit 2 ;;\n"
@@ -626,7 +630,7 @@ def test_collector_marks_only_deployed_containers_as_expected(
         'host_container_expected{name="stopped-web"}',  # restart policy, not running
     }
     # A stopped container is expected but has no health series.
-    assert "host_container_health{name=\"stopped-web\"" not in result.stdout
+    assert 'host_container_health{name="stopped-web"' not in result.stdout
     # Not expected: random adjective_surname job, restart-policy-only random name, plain
     # container without policy or labels, invalid name.
     assert "eager_curie" not in result.stdout
@@ -1108,7 +1112,7 @@ def test_stages_run_concurrently_and_stage_budget_isolates_a_slow_one(
         return _write(tmp_path / "bin" / name, f"#!/usr/bin/env bash\nsleep 3\n{body}\n", 0o755)
 
     fixture_env.update(
-        HOST_HEALTH_SYSTEMCTL=str(slow("sc", 'echo active')),
+        HOST_HEALTH_SYSTEMCTL=str(slow("sc", "echo active")),
         HOST_HEALTH_SS=str(slow("ss-slow", "echo 'LISTEN 0 1 0.0.0.0:22 0.0.0.0:*'")),
         HOST_HEALTH_STAGE_BUDGET="5",
         HOST_HEALTH_BUDGET="20",
