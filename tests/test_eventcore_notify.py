@@ -443,3 +443,17 @@ def test_notice_without_an_event_is_rejected_not_sent_with_a_placeholder() -> No
     counters: dict[str, int] = {}
     sink(poster).flush(st, T0 + timedelta(minutes=1), counters)
     assert poster.calls == [] and st["outbox"][0]["status"] == "rejected"
+
+
+def test_job_event_row_lost_before_the_ledger_was_saved_is_made_again() -> None:
+    poster = Poster(status=503)
+    st = review_state(1)
+    ledger: dict = {"events": {}}
+    s = sink(poster)
+    s.flush(st, T0 + timedelta(minutes=1), {}, ledger=ledger)
+    event_id = st["outbox"][0]["event_id"]
+    ledger["events"].clear()  # the tick died before state.json was written
+    poster.status = 200
+    s.flush(st, T0 + timedelta(minutes=5), {}, ledger=ledger)
+    assert poster.bodies()[-1]["event_id"] == event_id and event_id in ledger["events"]
+    assert st["outbox"][0]["status"] == "sent"

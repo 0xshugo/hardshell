@@ -391,7 +391,10 @@ class Sink:
                 _bump(counters, "notify_rate_limited")
                 break  # the rest waits for the next window, highest priority first
             try:
-                if not entry.get("event_id") and entry["kind"] in JOB_KINDS:
+                # The id is deterministic, so a row lost to an interrupted tick is made again.
+                if entry["kind"] in JOB_KINDS and entry.get("event_id") not in book.get(
+                    "events", {}
+                ):
                     entry["event_id"] = materialize_event(entry, book, now)
                 notice = build_notice(entry, book, now)
             except (r.RedactionError, KeyError, ValueError):
