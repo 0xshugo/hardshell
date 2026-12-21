@@ -456,15 +456,12 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
         'case "$1" in\n'
         "  ps) printf '%s\\n' aaaaaaaaaaaa bbbbbbbbbbbb cccccccccccc dddddddddddd eeeeeeeeeeee ;;\n"
         "  inspect)\n"
-        '    if [[ "$*" == *RestartPolicy* ]]; then\n'
-        "      printf '%s\\n' '/task-api always - -' '/freshrss no myproj -'\n"
-        "      printf '%s\\n' '/dify-api unless-stopped - -'\n"
-        "      printf '%s\\n' '/eager_curie no - -' '/abc123-20261204T020000 no - true'\n"
-        "      printf '%s\\n' '/rand_name always - -' '/plain no - -' '/bad\"name always - -'\n"
-        "      exit 0\n"
-        "    fi\n"
-        "    printf '%s\\n' '/task-api unhealthy' '/task-redis healthy' '/dify-api starting'\n"
-        "    printf '%s\\n' '/freshrss none' '/bad\"name healthy'\n"
+        # name running health restart-policy compose coolify (one shared snapshot).
+        "    printf '%s\\n' '/task-api true unhealthy always - -' '/task-redis true healthy no - -'\n"
+        "    printf '%s\\n' '/dify-api true starting unless-stopped - -' '/freshrss true none no myproj -'\n"
+        "    printf '%s\\n' '/bad\"name true healthy always - -' '/stopped-web false none always - -'\n"
+        "    printf '%s\\n' '/eager_curie false none no - -' '/abc123-20261204T020000 false none no - true'\n"
+        "    printf '%s\\n' '/rand_name false none always - -' '/plain false none no - -'\n"
         "    exit 1 ;;\n"
         "  *) exit 2 ;;\n"
         "esac\n",
@@ -626,7 +623,10 @@ def test_collector_marks_only_deployed_containers_as_expected(
         'host_container_expected{name="freshrss"}',  # compose project label
         'host_container_expected{name="dify-api"}',  # restart policy
         'host_container_expected{name="abc123-20261204T020000"}',  # Coolify label
+        'host_container_expected{name="stopped-web"}',  # restart policy, not running
     }
+    # A stopped container is expected but has no health series.
+    assert "host_container_health{name=\"stopped-web\"" not in result.stdout
     # Not expected: random adjective_surname job, restart-policy-only random name, plain
     # container without policy or labels, invalid name.
     assert "eager_curie" not in result.stdout
@@ -723,14 +723,13 @@ def test_collector_push_failure_still_exits_zero(fixture_env: dict[str, str]) ->
 def test_collector_docker_calls_are_read_only_and_bounded(fixture_env: dict[str, str]) -> None:
     assert _run_collector(fixture_env, "--print").returncode == 0
     calls = Path(fixture_env["DOCKER_LOG"]).read_text().splitlines()
-    assert calls[0] == "ps -q --no-trunc"
+    # One shared snapshot feeds host_container_health and host_container_expected.
+    assert len(calls) == 2
+    assert calls[0] == "ps -aq --no-trunc"
     assert calls[1].startswith("inspect --format ")
     assert calls[1].endswith("-- aaaaaaaaaaaa bbbbbbbbbbbb cccccccccccc dddddddddddd eeeeeeeeeeee")
-    # host_container_expected: the same read-only pair over `docker ps -a`.
-    assert len(calls) == 4
-    assert calls[2] == "ps -aq --no-trunc"
-    assert calls[3].startswith("inspect --format ")
-    assert "RestartPolicy.Name" in calls[3]
+    assert "RestartPolicy.Name" in calls[1]
+    assert "State.Health" in calls[1]
 
 
 def test_collector_caps_the_number_of_containers(fixture_env: dict[str, str]) -> None:
@@ -1032,7 +1031,11 @@ def test_collector_reports_its_own_start_time_and_durations(fixture_env: dict[st
     steps = {k for k in s if k.startswith("host_health_step_duration_seconds{")}
     assert 'host_health_step_duration_seconds{step="containers"}' in steps
     assert 'host_health_step_duration_seconds{step="listeners"}' in steps
-    assert len(steps) == 10
+    assert len(steps) == 11
+    assert 'host_health_step_duration_seconds{step="docker_snapshot"}' in steps
+    timed_out = {k: v for k, v in s.items() if k.startswith("host_health_step_timed_out{")}
+    assert set(timed_out.values()) == {0.0}
+    assert len(timed_out) == 5
 
 
 def test_collector_stays_bounded_when_calls_hang(
@@ -1068,23 +1071,66 @@ def test_collector_skips_calls_once_the_budget_is_used_up(
     assert "run budget (2s) used up" in result.stderr
 
 
-def test_expected_container_timeout_marks_docker_unreadable(
+def test_docker_timeout_is_a_partial_push_not_a_dead_run(
     fixture_env: dict[str, str], tmp_path: Path
 ) -> None:
-    # `docker ps` and the health inspect work; the inspect for host_container_expected hangs.
-    # The PUT would drop host_container_expected, so the readability gauge must say so.
+    # `docker ps` works but the shared inspect hangs: the docker stage hits its budget, is
+    # flagged, and everything the other stages collected is still emitted.
     docker = _write(
-        tmp_path / "bin" / "docker-slow-expected",
+        tmp_path / "bin" / "docker-slow-inspect",
         "#!/usr/bin/env bash\n"
         'case "$1" in\n'
         "  ps) echo aaaaaaaaaaaa ;;\n"
-        '  inspect) if [[ "$*" == *RestartPolicy* ]]; then sleep 20; fi; echo "/web healthy" ;;\n'
+        "  inspect) sleep 20 ;;\n"
         "esac\n",
         0o755,
     )
     fixture_env.update(HOST_HEALTH_DOCKER=str(docker), HOST_HEALTH_STEP_TIMEOUT="1")
+    started = time.monotonic()
     result = _run_collector(fixture_env, "--print")
+    assert time.monotonic() - started < 10
     s = _samples(result.stdout)
     assert s["host_health_docker_readable"] == 0
-    assert 'host_container_health{name="web",status="healthy"}' in s
-    assert not any(k.startswith("host_container_expected") for k in s)
+    assert not any(k.startswith(("host_container_health{", "host_container_expected")) for k in s)
+    assert s['host_health_step_timed_out{step="docker_snapshot"}'] == 1
+    assert s['host_health_step_timed_out{step="listeners"}'] == 0
+    assert s["host_health_listeners_readable"] == 1
+    assert s['systemd_unit_active{unit="orca-server.service"}'] == 1
+    assert "host_load1" in s
+
+
+def test_stages_run_concurrently_and_stage_budget_isolates_a_slow_one(
+    fixture_env: dict[str, str], tmp_path: Path
+) -> None:
+    # Every external call takes 3 s. Sequentially that is >= 3 s per call (units alone makes
+    # 4 + 1); concurrently the run is bounded by the slowest stage.
+    def slow(name: str, body: str) -> Path:
+        return _write(tmp_path / "bin" / name, f"#!/usr/bin/env bash\nsleep 3\n{body}\n", 0o755)
+
+    fixture_env.update(
+        HOST_HEALTH_SYSTEMCTL=str(slow("sc", 'echo active')),
+        HOST_HEALTH_SS=str(slow("ss-slow", "echo 'LISTEN 0 1 0.0.0.0:22 0.0.0.0:*'")),
+        HOST_HEALTH_STAGE_BUDGET="5",
+        HOST_HEALTH_BUDGET="20",
+    )
+    started = time.monotonic()
+    result = _run_collector(fixture_env, "--print")
+    elapsed = time.monotonic() - started
+    assert result.returncode == 0, result.stderr
+    assert elapsed < 12, f"stages did not overlap: {elapsed:.1f}s"
+    s = _samples(result.stdout)
+    # units makes 4 sequential 3 s calls: it hits its 5 s stage budget and is flagged, while the
+    # listeners stage (one 3 s call) finishes normally.
+    assert s['host_health_step_timed_out{step="units"}'] == 1
+    assert s['host_health_step_timed_out{step="listeners"}'] == 0
+    assert 'host_public_listener{port="22",proto="tcp",addr_scope="all",process="unknown"}' in s
+    assert 'systemd_unit_active{unit="hardshell-watch.timer"}' in s
+    assert s["host_health_run_duration_seconds"] < 10
+
+
+def test_max_parallel_one_still_collects_everything(fixture_env: dict[str, str]) -> None:
+    fixture_env["HOST_HEALTH_MAX_PARALLEL"] = "1"
+    s = _samples(_run_collector(fixture_env, "--print").stdout)
+    assert s["host_health_docker_readable"] == 1
+    assert s["host_health_listeners_readable"] == 1
+    assert s['systemd_unit_active{unit="orca-server.service"}'] == 1

@@ -359,8 +359,9 @@ journalctl -u hardshell-host-health.service -n 20
 journal を読めないときは Prometheus で収集器の自己計測を見る（push した最後の run の値。PUT は group を置換する）:
 
 - `host_health_last_start_timestamp_seconds`: その run の開始時刻。`push_time_seconds` との差が `host_health_run_duration_seconds` より大きければ、run は遅かったのではなく **開始が遅れた**（timer / systemd 側、または前の run が unit に残っていた）。
-- `host_health_run_duration_seconds`: 収集にかかった秒数（push は含まない）。通常は十数秒。予算 22 秒（`HOST_HEALTH_BUDGET`）に近ければ遅い run。
-- `host_health_step_duration_seconds{step}`: `cgroup` / `rootfs` / `memory` / `load` / `units` / `auto_sync` / `paused_units` / `containers` / `expected_containers` / `listeners` ごとの秒数。どの呼び出しが遅いかが分かる。
+- `host_health_run_duration_seconds`: 収集にかかった秒数（push は含まない）。通常は数秒（`df` / `systemctl` / `docker` / `ss` は並行実行）。予算 22 秒（`HOST_HEALTH_BUDGET`）に近ければ遅い run。
+- `host_health_step_duration_seconds{step}`: `cgroup` / `rootfs` / `memory` / `load` / `units` / `auto_sync` / `paused_units` / `docker_snapshot` / `containers` / `expected_containers` / `listeners` ごとの秒数。どの呼び出しが遅いかが分かる。`docker_snapshot` は `docker ps -aq` + `docker inspect` の 1 回分（`containers` と `expected_containers` はそれを読み分けるだけ）。
+- `host_health_step_timed_out{step}`: 並行ステージ（`rootfs` / `units` / `auto_sync` / `docker_snapshot` / `listeners`）が自分の予算（`HOST_HEALTH_STAGE_BUDGET`、既定 12 秒）を使い切ったら 1。その系列は欠けるが、他のステージの結果はそのまま push される（run が `TimeoutStartSec` で殺されない）。並行数は `HOST_HEALTH_MAX_PARALLEL`（既定 4）。
 
 外部呼び出し（`df`・`systemctl`・`docker`・`ss`）はすべて `timeout -k 1` で 1 回 10 秒（`HOST_HEALTH_STEP_TIMEOUT`）かつ run 全体の予算内に制限される。予算を使い切ると残りの呼び出しは実行せず、その系列だけ欠ける。unit は `TimeoutStartSec=30` / `TimeoutStopSec=10`。
 
