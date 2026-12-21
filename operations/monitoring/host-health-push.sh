@@ -39,9 +39,16 @@
 #                                after it ends are skipped, so a run stays under the unit's
 #                                TimeoutStartSec=30 together with the 5 s push)
 #
+#   HOST_HEALTH_STAGE_BUDGET     default 12 (seconds; budget of one concurrent stage. A stage that
+#                                runs out of it is flagged in host_health_step_timed_out{step} and
+#                                the run still pushes everything the other stages collected)
+#   HOST_HEALTH_MAX_PARALLEL     default 4 (stages that wait on external programs - df, systemctl,
+#                                docker, ss - run concurrently, at most this many at once)
+#
 # Besides the health series it pushes how the run itself went, so a stall can be read afterwards:
 # host_health_last_start_timestamp_seconds, host_health_run_duration_seconds (collection only)
-# and host_health_step_duration_seconds{step}.
+# host_health_step_duration_seconds{step} and, for each concurrent stage,
+# host_health_step_timed_out{step} (1 = the stage hit its budget; its series may be missing).
 #
 # Exit status is always 0. Problems are logged to stderr (journal) with a reason.
 
@@ -64,15 +71,19 @@ MAX_LISTENERS="${HOST_HEALTH_MAX_LISTENERS:-200}"
 PAUSED_UNITS_FILE="${HOST_HEALTH_PAUSED_UNITS:-/etc/hardshell/paused-units}"
 STEP_TIMEOUT="${HOST_HEALTH_STEP_TIMEOUT:-10}"
 BUDGET="${HOST_HEALTH_BUDGET:-22}"
+STAGE_BUDGET="${HOST_HEALTH_STAGE_BUDGET:-12}"
+MAX_PARALLEL="${HOST_HEALTH_MAX_PARALLEL:-4}"
 is_uint "$STEP_TIMEOUT" && (( STEP_TIMEOUT > 0 )) || STEP_TIMEOUT=10
 is_uint "$BUDGET" && (( BUDGET > 0 )) || BUDGET=22
+is_uint "$STAGE_BUDGET" && (( STAGE_BUDGET > 0 )) || STAGE_BUDGET=12
+is_uint "$MAX_PARALLEL" && (( MAX_PARALLEL > 0 )) || MAX_PARALLEL=4
 
 MODE="push"
 case "${1:-}" in
   --print) MODE="print" ;;
   "") ;;
   -h|--help)
-    sed -n '2,46p' "$0"
+    sed -n '2,52p' "$0"
     exit 0
     ;;
   *)
@@ -94,16 +105,23 @@ DEADLINE_US=$(( START_US + BUDGET * 1000000 ))
 # bounded <cmd> [args]: run an external command under `timeout` (TERM, then KILL 1 s later),
 # capped at STEP_TIMEOUT and at what is left of the run budget. Without this a hung df /
 # systemctl / docker keeps the unit "activating" and the timer cannot start the next run.
-# Returns 124 (without running anything) once the budget is used up.
+# Returns 124 (without running anything) once the budget is used up. Inside a concurrent stage
+# DEADLINE_US is the stage's own deadline, and a timeout touches $STAGE_FLAG so the stage is
+# reported as host_health_step_timed_out{step} 1.
+STAGE_FLAG=""
 bounded() {
-  local t
+  local t rc
   now_us
   t=$(( (DEADLINE_US - NOW_US + 999999) / 1000000 ))
   (( t <= STEP_TIMEOUT )) || t="$STEP_TIMEOUT"
   if (( DEADLINE_US <= NOW_US || t < 1 )); then
-    return 124
+    rc=124
+  else
+    timeout -k 1 "$t" "$@"
+    rc=$?
   fi
-  timeout -k 1 "$t" "$@"
+  if (( rc == 124 || rc == 137 )) && [[ -n "$STAGE_FLAG" ]]; then : > "$STAGE_FLAG"; fi
+  return "$rc"
 }
 
 # step <name> <function>: run a collector in this shell and record how long it took.
@@ -118,6 +136,84 @@ step() {
   return "$rc"
 }
 fmt_us() { printf '%d.%06d' $(( $1 / 1000000 )) $(( $1 % 1000000 )); }
+
+# --- concurrent stages ----------------------------------------------------------------------
+# df, systemctl, docker and ss each wait on something outside this process, and under load each
+# can take seconds. They run as background stages (at most MAX_PARALLEL at once), each with its
+# own budget (STAGE_BUDGET, never beyond the run deadline), writing its exposition text to a file
+# in WORK_DIR. A stage that runs out of budget is flagged and the others still count, so the run
+# pushes a partial result instead of being killed by the unit's TimeoutStartSec.
+WORK_DIR="$(mktemp -d 2>/dev/null)" || WORK_DIR=""
+if [[ -z "$WORK_DIR" || ! -d "$WORK_DIR" ]]; then
+  log "cannot create a temporary directory; not collecting"
+  exit 0
+fi
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+declare -A STAGE_START_US=()
+TIMEOUT_METRICS=""
+
+spawn_stage() {
+  # spawn_stage <name> <function>
+  local name="$1" fn="$2"
+  while [[ "$(jobs -rp | wc -l)" -ge "$MAX_PARALLEL" ]]; do sleep 0.05; done
+  now_us
+  STAGE_START_US[$name]="$NOW_US"
+  (
+    now_us; t0="$NOW_US"
+    stage_deadline=$(( t0 + STAGE_BUDGET * 1000000 ))
+    (( stage_deadline >= DEADLINE_US )) || DEADLINE_US="$stage_deadline"
+    STAGE_FLAG="$WORK_DIR/$name.timeout"
+    OUT=""
+    "$fn"
+    rc=$?
+    now_us
+    printf '%s' "$OUT" > "$WORK_DIR/$name.out"
+    (( NOW_US < DEADLINE_US )) || : > "$STAGE_FLAG"
+    printf '%s %s\n' "$rc" "$(( NOW_US - t0 ))" > "$WORK_DIR/$name.rc"
+  ) &
+}
+
+wait_stages() {
+  # Wait for all stages; anything still running 2 s after the run deadline is killed.
+  while [[ -n "$(jobs -rp)" ]]; do
+    now_us
+    if (( NOW_US > DEADLINE_US + 2000000 )); then
+      local pid
+      for pid in $(jobs -rp); do
+        pkill -KILL -P "$pid" 2>/dev/null
+        kill -KILL "$pid" 2>/dev/null
+      done
+      break
+    fi
+    sleep 0.05
+  done
+  wait 2>/dev/null
+}
+
+# adopt_stage <name>: merge a finished stage's series and timings; returns its exit status
+# (1 when it never finished).
+adopt_stage() {
+  local name="$1" rc=1 dur timed_out=0 text
+  if [[ -r "$WORK_DIR/$name.rc" ]]; then
+    read -r rc dur < "$WORK_DIR/$name.rc"
+    is_uint "$rc" || rc=1
+    is_uint "$dur" || dur=0
+  else
+    now_us
+    dur=$(( NOW_US - ${STAGE_START_US[$name]:-$START_US} ))
+    timed_out=1
+    log "stage $name did not finish; its series are missing from this push"
+  fi
+  [[ ! -e "$WORK_DIR/$name.timeout" ]] || timed_out=1
+  if [[ -r "$WORK_DIR/$name.out" ]]; then
+    text="$(<"$WORK_DIR/$name.out")"
+    [[ -z "$text" ]] || OUT+="$text"$'\n'
+  fi
+  (( timed_out == 0 )) || log "stage $name hit its budget; pushing what the other stages collected"
+  STEP_METRICS+="host_health_step_duration_seconds{step=\"$name\"} $(fmt_us "$dur")"$'\n'
+  TIMEOUT_METRICS+="host_health_step_timed_out{step=\"$name\"} $timed_out"$'\n'
+  return "$rc"
+}
 
 OUT=""
 emit() { OUT+="$1"$'\n'; }
@@ -340,12 +436,13 @@ collect_paused_units() {
   done < "$PAUSED_UNITS_FILE"
 }
 
-# --- container health (Docker healthcheck) ------------------------------------------------
-# One series per running container: host_container_health{name,status} 1, where status is
-# healthy | unhealthy | starting | none (no healthcheck). Read-only: `docker ps -q` and
-# `docker inspect --format`, each under `timeout`, with the id list and output capped.
-collect_containers() {
-  local ids line name status count=0 header=0
+# --- docker: one snapshot, two views -----------------------------------------------------
+# One `docker ps -aq` and one `docker inspect` (read-only, under `timeout`, id list and output
+# capped) feed both host_container_health and host_container_expected. Each line of the
+# snapshot: <name> <running> <health> <restart-policy> <compose-project> <coolify-managed>.
+# The snapshot runs as a concurrent stage; the two parsers below run afterwards in this shell.
+collect_docker_snapshot() {
+  local ids line raw rc
   local -a id_list=()
   if [[ -z "$DOCKER" || "$DOCKER" == "none" ]]; then
     log "container health disabled (HOST_HEALTH_DOCKER empty); skipping host_container_health"
@@ -355,8 +452,8 @@ collect_containers() {
     log "invalid HOST_HEALTH_MAX_CONTAINERS=$MAX_CONTAINERS; using 200"
     MAX_CONTAINERS=200
   fi
-  if ! ids="$(bounded "$DOCKER" ps -q --no-trunc 2>/dev/null | head -c 65536)"; then
-    log "docker ps failed (daemon down or no access to the socket); skipping host_container_health"
+  if ! ids="$(bounded "$DOCKER" ps -aq --no-trunc 2>/dev/null | head -c 65536)"; then
+    log "docker ps failed (daemon down or no access to the socket); skipping host_container_health and host_container_expected"
     return 1
   fi
   while IFS= read -r line; do
@@ -367,28 +464,44 @@ collect_containers() {
   if (( ${#id_list[@]} >= MAX_CONTAINERS )); then
     log "more than $MAX_CONTAINERS containers; reporting the first $MAX_CONTAINERS"
   fi
+  : > "$WORK_DIR/docker.snap"
   (( ${#id_list[@]} > 0 )) || return 0
-  # A container removed between ps and inspect makes inspect exit 1 but still print the
-  # others, so the exit status is ignored and each line is validated instead.
-  while IFS=' ' read -r name status; do
+  # inspect exits 1 when a container vanished since ps but still prints the others, so only a
+  # timeout / exhausted budget (124, 137) means the list is incomplete.
+  raw="$(bounded "$DOCKER" inspect \
+           --format '{{.Name}} {{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{or .HostConfig.RestartPolicy.Name "no"}} {{or (index .Config.Labels "com.docker.compose.project") "-"}} {{or (index .Config.Labels "coolify.managed") "-"}}' \
+           -- "${id_list[@]}" 2>/dev/null | head -n "$MAX_CONTAINERS" | head -c 65536; exit "${PIPESTATUS[0]}")"
+  rc=$?
+  if (( rc == 124 || rc == 137 )); then
+    log "docker inspect timed out or ran out of budget; skipping host_container_health and host_container_expected"
+    return 1
+  fi
+  printf '%s\n' "$raw" > "$WORK_DIR/docker.snap"
+  return 0
+}
+
+# One series per running container: host_container_health{name,status} 1, where status is
+# healthy | unhealthy | starting | none (no healthcheck).
+collect_containers() {
+  local name running status rest count=0 header=0 total=0
+  [[ "${DOCKER_SNAPSHOT_RC:-1}" == 0 ]] || return 1
+  while IFS=' ' read -r name running status rest; do
     name="${name#/}"
-    if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]]; then
-      continue
-    fi
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
     case "$status" in
       healthy|unhealthy|starting|none) ;;
       *) continue ;;
     esac
+    total=$(( total + 1 ))
+    [[ "$running" == true ]] || continue
     if (( header == 0 )); then
       meta host_container_health gauge "1 per running container; status is the Docker healthcheck state (none = no healthcheck)"
       header=1
     fi
     emit "host_container_health{name=\"$name\",status=\"$status\"} 1"
     count=$(( count + 1 ))
-  done < <(bounded "$DOCKER" inspect \
-             --format '{{.Name}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
-             -- "${id_list[@]}" 2>/dev/null | head -n "$MAX_CONTAINERS" | head -c 65536)
-  if (( count == 0 )); then
+  done < "$WORK_DIR/docker.snap"
+  if (( total == 0 )) && [[ -s "$WORK_DIR/docker.snap" ]]; then
     log "docker inspect returned no usable lines; skipping host_container_health"
     return 1
   fi
@@ -402,35 +515,12 @@ collect_containers() {
 # are never expected. A random-looking name is also skipped when only the restart policy marks
 # it, because compose/Coolify labels are the signal that someone deployed it.
 collect_expected_containers() {
-  local ids line name policy compose coolify raw rc count=0 header=0
-  local -a id_list=()
-  if [[ -z "$DOCKER" || "$DOCKER" == "none" ]]; then
-    return 1
-  fi
-  if ! ids="$(bounded "$DOCKER" ps -aq --no-trunc 2>/dev/null | head -c 65536)"; then
-    log "docker ps -a failed; skipping host_container_expected"
-    return 1
-  fi
-  while IFS= read -r line; do
-    [[ "$line" =~ ^[0-9a-f]{12,64}$ ]] || continue
-    id_list+=("$line")
-    (( ${#id_list[@]} < MAX_CONTAINERS )) || break
-  done <<< "$ids"
-  (( ${#id_list[@]} > 0 )) || return 0
-  # inspect exits 1 when a container vanished since ps; only a timeout / exhausted budget
-  # (124, 137) means the list is incomplete.
-  raw="$(bounded "$DOCKER" inspect \
-           --format '{{.Name}} {{or .HostConfig.RestartPolicy.Name "no"}} {{or (index .Config.Labels "com.docker.compose.project") "-"}} {{or (index .Config.Labels "coolify.managed") "-"}}' \
-           -- "${id_list[@]}" 2>/dev/null | head -n "$MAX_CONTAINERS" | head -c 65536; exit "${PIPESTATUS[0]}")"
-  rc=$?
-  if (( rc == 124 || rc == 137 )); then
-    log "docker inspect timed out or ran out of budget; skipping host_container_expected"
-    return 1
-  fi
-  while IFS=' ' read -r name policy compose coolify; do
+  local name running health policy compose coolify header=0
+  [[ "${DOCKER_SNAPSHOT_RC:-1}" == 0 ]] || return 1
+  while IFS=' ' read -r name running health policy compose coolify; do
     name="${name#/}"
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
-    if [[ "$compose" != "-" || "$coolify" != "-" ]]; then
+    if [[ "$compose" != "-" && -n "$compose" || "$coolify" != "-" && -n "$coolify" ]]; then
       :
     elif [[ "$policy" != "no" && -n "$policy" && ! "$name" =~ ^[a-z]+_[a-z]+$ ]]; then
       :
@@ -442,8 +532,7 @@ collect_expected_containers() {
       header=1
     fi
     emit "host_container_expected{name=\"$name\"} 1"
-    count=$(( count + 1 ))
-  done <<< "$raw"
+  done < "$WORK_DIR/docker.snap"
   return 0
 }
 
@@ -517,23 +606,35 @@ collect_listeners() {
   return 0
 }
 
+# Stages that wait on external programs start first and run concurrently; the cheap local reads
+# (cgroup, /proc, the paused-units file) are done in this shell while they run.
+spawn_stage docker_snapshot collect_docker_snapshot
+spawn_stage listeners collect_listeners
+spawn_stage rootfs collect_rootfs
+spawn_stage units collect_units
+spawn_stage auto_sync collect_auto_sync
+
 step cgroup collect_cgroup
 cgroup_ok=$?
 meta host_health_orca_server_cgroup_readable gauge "1 if orca-server.service cgroup files were readable"
 emit "host_health_orca_server_cgroup_readable $(( cgroup_ok == 0 ? 1 : 0 ))"
-step rootfs collect_rootfs
 step memory collect_memory
 step load collect_load
-step units collect_units
-step auto_sync collect_auto_sync
 step paused_units collect_paused_units
+
+wait_stages
+adopt_stage rootfs
+adopt_stage units
+adopt_stage auto_sync
+adopt_stage docker_snapshot
+DOCKER_SNAPSHOT_RC=$?
 step containers collect_containers
 docker_ok=$?
 step expected_containers collect_expected_containers
 (( $? == 0 )) || docker_ok=1
 meta host_health_docker_readable gauge "1 if container health was read from the Docker API"
 emit "host_health_docker_readable $(( docker_ok == 0 ? 1 : 0 ))"
-step listeners collect_listeners
+adopt_stage listeners
 listeners_ok=$?
 meta host_health_listeners_readable gauge "1 if listening sockets were read with ss"
 emit "host_health_listeners_readable $(( listeners_ok == 0 ? 1 : 0 ))"
@@ -552,6 +653,8 @@ meta host_health_run_duration_seconds gauge "Seconds this run spent collecting (
 emit "host_health_run_duration_seconds $(fmt_us $(( NOW_US - START_US )))"
 meta host_health_step_duration_seconds gauge "Seconds one collection step took"
 OUT+="$STEP_METRICS"
+meta host_health_step_timed_out gauge "1 if a concurrent stage hit its budget and its series may be missing"
+OUT+="$TIMEOUT_METRICS"
 
 if [[ "$MODE" == "print" ]]; then
   printf '%s' "$OUT"
