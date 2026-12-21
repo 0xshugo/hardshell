@@ -802,7 +802,7 @@ def test_ai_readiness_share_per_provider_and_window(tmp_path):
     http = with_watch_runs(
         RangeOnly(),
         [200000, 7200, 5400, 3600, 1800],
-        {"jev": [0, 0, 0, 0], "llm": [1, 0, 1, 1]},
+        {"llm": [1, 0, 1, 1]},
     )
     share = build(make_shared(tmp_path), http)["scores"]["ai_readiness_share"]
     assert share["last_24h"]["llm"] == {
@@ -811,7 +811,7 @@ def test_ai_readiness_share_per_provider_and_window(tmp_path):
         "share": 0.75,
         "runs_without_value": 0,
     }
-    assert share["last_24h"]["jev"]["share"] == 0.0  # a real zero: four runs, none ready
+    assert "jev" not in share["last_24h"] and "jev" not in share["last_7d"]  # retired provider
     assert share["last_7d"]["llm"]["runs"] == 4
     assert share["last_7d"]["llm"]["runs_without_value"] == 1
 
@@ -823,7 +823,7 @@ def test_ai_readiness_missing_metrics_are_gaps(tmp_path):
 
     http = with_watch_runs(RangeOnly(), [3600, 1800], {"llm": [1, 1]})
     one = build(shared, http)["scores"]["ai_readiness_share"]
-    assert one["last_24h"]["jev"]["value"] == "unknown"
+    assert "jev" not in one["last_24h"]
     assert one["last_24h"]["llm"]["share"] == 1.0
 
     down = build(shared, FakeHttp(prometheus=False))["scores"]["ai_readiness_share"]
@@ -1123,3 +1123,9 @@ def test_script_finds_the_report_reader_in_isolated_mode(tmp_path):
         timeout=30,
     )
     assert res.returncode == 0, res.stderr
+
+
+def test_retired_jev_is_not_an_unscored_gap(tmp_path):
+    http = with_watch_runs(RangeOnly(), [3600, 1800], {"llm": [1, 1]})
+    record = build(make_shared(tmp_path), http)
+    assert not [p for p in gap_paths(record) if ".jev" in p]

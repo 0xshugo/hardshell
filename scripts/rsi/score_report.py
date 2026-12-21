@@ -68,7 +68,9 @@ SCAN_SCHEDULE = {"daily": {"hour": 6, "weekday": None}, "weekly": {"hour": 7, "w
 WATCH_SCHEDULE_SECONDS = 1800
 # Runs can be a few minutes apart (manual runs), so a coarser step would miss some.
 RUN_STEP_SECONDS = 60
-AI_PROVIDERS = ("jev", "llm")
+# Jev was removed on 2026-12-15 (PR #148): it no longer exports a readiness series, so it is
+# not scored and not an unscored gap.
+AI_PROVIDERS = ("llm",)
 FINDING_DROP_SHARE = 0.9
 SHORT_EPISODE_SECONDS = 15 * 60
 FLAGGED_STATUSES = ("actionable", "potentially_affected")
