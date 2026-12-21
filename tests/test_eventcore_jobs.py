@@ -218,6 +218,9 @@ def test_jobs_only_queue_and_the_event_core_sends_on_one_ledger(tmp_path: Path) 
     poster.status = 200
     _, sent = jobs.flush_outbox(r.state_dir, sink, later + timedelta(minutes=2), ledger=ledger)
     assert len(sent) == 1 and len(ledger["sent_times"]) == 1
+    # The id in the notice is a real event row on the event core's ledger.
+    event_id = poster.bodies[-1]["event_id"]
+    assert event_id != "0" * 16 and ledger["events"][event_id]["source"] == "job"
     assert "sent_times" not in json.loads((r.state_dir / "outbox.json").read_text())
     # Nothing queued: nothing sent.
     assert jobs.flush_outbox(r.state_dir, sink, later, ledger=ledger) == ([], [])

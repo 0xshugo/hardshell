@@ -423,3 +423,37 @@ def test_a_failing_receiver_costs_a_bounded_number_of_attempts(tmp_path: Path, s
     # One outage must not hold the state lock for every queued notice.
     assert len(poster.calls) == notify.FAILURES_PER_FLUSH
     assert counters["notify_failed"] == notify.FAILURES_PER_FLUSH
+
+
+def test_job_notice_gets_a_real_event_row_and_never_the_zero_id() -> None:
+    poster = Poster()
+    st = review_state(1)  # review_due queued by a job timer: event_id is None
+    ledger: dict = {"events": {}}
+    sink(poster).flush(st, T0 + timedelta(minutes=1), {}, ledger=ledger)
+    (body,) = poster.bodies()
+    assert re.fullmatch(r"[0-9a-f]{16}", body["event_id"]) and body["event_id"] != "0" * 16
+    event = ledger["events"][body["event_id"]]  # what `hardshell events show` reads
+    assert event["source"] == "job" and event["subject"] == "daily_selfeval"
+    assert st["outbox"][0]["event_id"] == body["event_id"]
+
+
+def test_notice_without_an_event_is_rejected_not_sent_with_a_placeholder() -> None:
+    poster = Poster()
+    st = review_state(1, kind="resolved")  # not a job kind: no row can be made for it
+    counters: dict[str, int] = {}
+    sink(poster).flush(st, T0 + timedelta(minutes=1), counters)
+    assert poster.calls == [] and st["outbox"][0]["status"] == "rejected"
+
+
+def test_job_event_row_lost_before_the_ledger_was_saved_is_made_again() -> None:
+    poster = Poster(status=503)
+    st = review_state(1)
+    ledger: dict = {"events": {}}
+    s = sink(poster)
+    s.flush(st, T0 + timedelta(minutes=1), {}, ledger=ledger)
+    event_id = st["outbox"][0]["event_id"]
+    ledger["events"].clear()  # the tick died before state.json was written
+    poster.status = 200
+    s.flush(st, T0 + timedelta(minutes=5), {}, ledger=ledger)
+    assert poster.bodies()[-1]["event_id"] == event_id and event_id in ledger["events"]
+    assert st["outbox"][0]["status"] == "sent"
