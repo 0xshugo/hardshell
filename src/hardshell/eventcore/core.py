@@ -898,7 +898,8 @@ class EventCore:
         cutoff = now - timedelta(seconds=KEEP_CLOSED)
         keep_events = {}
         for event_id, event in state["events"].items():
-            closed = event["state"] in CLOSED_STATES and event["id"] not in state["open"].values()
+            ended = event["state"] in CLOSED_STATES or event.get("source") == "job"
+            closed = ended and event["id"] not in state["open"].values()
             stamp = event.get("resolved_at") or event["last_seen"]
             if closed and parse_time(stamp) < cutoff:
                 continue

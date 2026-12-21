@@ -188,11 +188,43 @@ SPEC = r.obj(
 )
 
 
+JOB_KINDS = frozenset({"review_due", "job_failed"})
+
+
+def materialize_event(entry: dict[str, Any], book: dict[str, Any], now: datetime) -> str:
+    """Give a job notice a real event row (source ``job``) and return its 16-hex id.
+
+    The job timers queue with ``event_id: None`` because the event state belongs to the
+    event core. The row is made here, on the ledger the receiver reads with
+    ``hardshell events show``, before anything is sent: no row, no notice.
+    """
+    events = book.setdefault("events", {})
+    event_id = hashlib.sha256(
+        "\x1f".join(("job", entry["kind"], entry["dedupe_key"])).encode("utf-8")
+    ).hexdigest()[:16]
+    stamp = iso(now)
+    events.setdefault(
+        event_id,
+        {
+            "id": event_id, "key": entry["dedupe_key"], "source": "job",
+            "alertname": "unlisted", "severity": "none", "labels": {},
+            "route": "job", "state": "observing", "attempts": 0, "max_attempts": 0,
+            "outcome": entry.get("outcome"), "task": entry.get("task", ""),
+            "subject": entry.get("subject", ""), "kind": entry["kind"],
+            "first_seen": entry["created_at"], "last_seen": stamp, "resolved_at": None,
+            "history": [{"at": stamp, "what": f"{entry['kind']} queued by job"}],
+        },
+    )  # fmt: skip
+    return event_id
+
+
 def build_notice(entry: dict[str, Any], state: dict[str, Any], now: datetime) -> dict[str, Any]:
     """The payload for one outbox entry; raises ``RedactionError`` if anything is off."""
     kind = entry["kind"]
-    event = state["events"].get(entry.get("event_id", ""), {}) if entry.get("event_id") else {}
-    if entry.get("event_id") and not event:
+    if not entry.get("event_id"):
+        raise r.RedactionError("untrusted_export:event:missing")  # never a placeholder id
+    event = state["events"].get(entry["event_id"], {})
+    if not event:
         raise r.RedactionError("untrusted_export:event:missing")
     first_seen = event.get("first_seen") or entry["created_at"]
     last = (event.get("history") or [{"at": entry["created_at"]}])[-1]["at"]
@@ -207,7 +239,7 @@ def build_notice(entry: dict[str, Any], state: dict[str, Any], now: datetime) ->
         "max_attempts": int(event.get("max_attempts", 0)),
         "outcome": _outcome(entry.get("outcome") or event.get("outcome")),
         "firing_minutes": int(firing // 60),
-        "event_id": entry.get("event_id") or "0" * 16,
+        "event_id": entry["event_id"],
         "task": entry.get("task", "none-task"),
         "subject": entry.get("subject", "none"),
         "route": event.get("route", "job"),
@@ -359,7 +391,9 @@ class Sink:
                 _bump(counters, "notify_rate_limited")
                 break  # the rest waits for the next window, highest priority first
             try:
-                notice = build_notice(entry, state, now)
+                if not entry.get("event_id") and entry["kind"] in JOB_KINDS:
+                    entry["event_id"] = materialize_event(entry, book, now)
+                notice = build_notice(entry, book, now)
             except (r.RedactionError, KeyError, ValueError):
                 entry["status"] = "rejected"
                 _bump(counters, "notify_rejected")

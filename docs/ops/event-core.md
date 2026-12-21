@@ -320,5 +320,7 @@ def verified(body: bytes, header: str, key: bytes, max_age: int = 300) -> bool:
 
 - 同じ `dedupe_key` は 1 回だけ処理する（再送は `X-Hardshell-Delivery` が変わる）。
 - ペイロードにはラベル値もホスト名も無い。詳細は受け手がホスト上で `hardshell events show <event_id>` で読む。
+- ジョブ由来の `review_due` / `job_failed` は、ジョブ側では `event_id` 無しで outbox に積まれ、**送る直前にイベントコアが実イベント行（`source: job`、16 hex）を作って**から送る。
+  行が作れない通知は送らない（`0000000000000000` のような仮 id は出さない）。行は他のイベントと同じく 30 日で消える。
 - `resolved` が来たら、同じ `event_id` で開いた Item を閉じる。
 

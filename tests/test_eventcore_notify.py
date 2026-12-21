@@ -423,3 +423,23 @@ def test_a_failing_receiver_costs_a_bounded_number_of_attempts(tmp_path: Path, s
     # One outage must not hold the state lock for every queued notice.
     assert len(poster.calls) == notify.FAILURES_PER_FLUSH
     assert counters["notify_failed"] == notify.FAILURES_PER_FLUSH
+
+
+def test_job_notice_gets_a_real_event_row_and_never_the_zero_id() -> None:
+    poster = Poster()
+    st = review_state(1)  # review_due queued by a job timer: event_id is None
+    ledger: dict = {"events": {}}
+    sink(poster).flush(st, T0 + timedelta(minutes=1), {}, ledger=ledger)
+    (body,) = poster.bodies()
+    assert re.fullmatch(r"[0-9a-f]{16}", body["event_id"]) and body["event_id"] != "0" * 16
+    event = ledger["events"][body["event_id"]]  # what `hardshell events show` reads
+    assert event["source"] == "job" and event["subject"] == "daily_selfeval"
+    assert st["outbox"][0]["event_id"] == body["event_id"]
+
+
+def test_notice_without_an_event_is_rejected_not_sent_with_a_placeholder() -> None:
+    poster = Poster()
+    st = review_state(1, kind="resolved")  # not a job kind: no row can be made for it
+    counters: dict[str, int] = {}
+    sink(poster).flush(st, T0 + timedelta(minutes=1), counters)
+    assert poster.calls == [] and st["outbox"][0]["status"] == "rejected"
