@@ -22,6 +22,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **rsi score report no longer scores retired provider `jev`** (2026-12-22): `ai_readiness_share` kept listing `jev` after PR #148 removed it, so `last_24h.jev` / `last_7d.jev` showed up as unscored gaps every day. Only `llm` is scored now.
+
 - **host-health collector: bounded calls and run self-metrics** (2026-12-19): on 2026-12-18
   `HostHealthPushStale` fired twice (no push for 12 and 9 minutes) and the cause could not be read.
   `df`, `systemctl`, `docker` and `ss` now run under `timeout -k 1` (10 s each, 22 s for the whole

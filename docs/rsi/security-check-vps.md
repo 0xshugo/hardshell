@@ -260,7 +260,7 @@ What a record holds (§8 steps):
 4. `scores.cases` (§1.1): case counts by status and reason, plus each `case_id` with its status. This is the per-run snapshot that case reversal and confirmation need (§8 step 4); only counts and hashes are kept, not the file.
 5. `scores.scan_delay` (§1.3): latest daily and weekly report timestamp minus the scheduled start (daily 06:00, Sunday 07:00 JST; the value includes the scan run time), and watch run intervals against the 30-minute schedule for 24 h and 7 d.
 6. `scores.scan_coverage` (§1.3): scanners `ok` over scanners named in the latest daily and weekly report, `trivy-image` image counts, and `coverage_gaps` / `feed_gaps` by reason.
-7. `scores.ai_readiness_share` (§1.3): share of watch runs in 24 h and 7 d with `hardshell_watch_ai_ready` 1, per provider (`jev`, `llm`).
+7. `scores.ai_readiness_share` (§1.3): share of watch runs in 24 h and 7 d with `hardshell_watch_ai_ready` 1, per provider (`llm`; `jev` was removed on 2026-12-15).
 8. `scores.scanner_findings` and `scores.scanner_silent_failure_cross_check` (§1.3): per-scanner finding counts, and scanners reported `ok` whose count fell to 0 or by more than 90% against the newest older report where they ran `ok`.
 9. `scores.case_reversal_rate` (§1.1): from `case_status` in the records of the last 7 days: the share of cases that changed status with each from/to count, and the §1.1 reversal rate (flagged cases now `not_affected`). Changes between two records are not seen.
 10. `scores.alert_false_alarm_rate` (§1.1): **a proxy only** — the share of resolved firing episodes of the last 7 days that lasted 15 minutes or less, by alert name. It is not the §1.1 score, which needs owner or bot action and runbook labels.
