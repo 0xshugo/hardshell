@@ -304,10 +304,17 @@ stage_deploy() {
     return 1
   fi
 
-  # 5. Keep the installed wheel for a manual rollback (the newest $KEEP_WHEELS).
-  install -m 0600 -- "$pkg" "$STATE/wheels/$sha-$name" || true
-  find "$STATE/wheels" -maxdepth 1 -type f -name '*.whl' -printf '%T@ %p\n' \
-    | sort -rn | tail -n +$((KEEP_WHEELS + 1)) | cut -d' ' -f2- | xargs -r rm -f --
+  # 5. Keep the installed wheel for a manual rollback (the newest $KEEP_WHEELS), under its own
+  #    sha256 directory: pip refuses a wheel whose file name was changed.
+  if install -d -m 0700 "$STATE/wheels/$sha" \
+    && install -m 0600 -- "$pkg" "$STATE/wheels/$sha/$name"; then
+    touch "$STATE/wheels/$sha"
+  else
+    say "warning: could not keep $name for rollback"
+  fi
+  find "$STATE/wheels" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
+    -regex '.*/[0-9a-f]{64}' -printf '%T@ %p\n' \
+    | sort -rn | tail -n +$((KEEP_WHEELS + 1)) | cut -d' ' -f2- | xargs -r rm -rf --
 
   # 6. hardshell-events is a oneshot driven by its timer: let a running tick finish (never
   #    cut it), then run one tick on the new code. Only when the owner enabled the timer.

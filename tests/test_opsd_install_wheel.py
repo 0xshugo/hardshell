@@ -297,9 +297,9 @@ def test_clean_tree_is_built_dry_run_first_then_installed(host: Host) -> None:
     assert "systemctl start hardshell-events.service" in host.calls("systemctl ")
     # Receipt and the kept wheel; the work dir is gone.
     assert json.loads((host.state / "last.json").read_text())["wheel_sha256"] == WHEEL_SHA
-    assert [p.name for p in (host.state / "wheels").iterdir()] == [
-        f"{WHEEL_SHA}-hardshell-0.1.0-py3-none-any.whl"
-    ]
+    kept = [p.relative_to(host.state / "wheels") for p in (host.state / "wheels").rglob("*.whl")]
+    # The original file name is kept: pip refuses a renamed wheel on rollback.
+    assert kept == [Path(WHEEL_SHA) / "hardshell-0.1.0-py3-none-any.whl"]
     assert not list(host.state.glob("work.*"))
 
 
@@ -605,3 +605,18 @@ def test_executor_installer_refuses_a_bad_source_commit(tmp_path: Path) -> None:
         capture_output=True, text=True, timeout=30,
     )  # fmt: skip
     assert res.returncode == 64
+
+
+@needs_jq
+@needs_root_free
+def test_only_the_newest_three_wheels_are_kept(host: Host) -> None:
+    wheels = host.state / "wheels"
+    for i in range(4):
+        old = wheels / (f"{i}" * 64)
+        old.mkdir(parents=True)
+        (old / "hardshell-0.1.0-py3-none-any.whl").write_bytes(b"old")
+        os.utime(old, (1_000_000 + i, 1_000_000 + i))
+    (wheels / "notes").mkdir()  # not a sha256 directory: never touched
+    assert host.run().returncode == 0
+    kept = sorted(p.name for p in wheels.iterdir())
+    assert kept == sorted([WHEEL_SHA, "2" * 64, "3" * 64, "notes"])

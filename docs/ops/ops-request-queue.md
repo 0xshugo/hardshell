@@ -230,7 +230,7 @@ security-check-vps bot が reports/ から行う。`runner-prune` が「消す�
    成功したら同じ引数で本番。依存は `pip install --no-index --find-links <dir> --require-hashes --only-binary=:all: --no-deps`
    （pip が全ファイルのハッシュを照合）で wheel より先に入れる。失敗はその段階名（`dry_run_failed` / `install_failed`）で止まる。
 7. スモーク（`import hardshell.cli, hardshell.opsq.runner, hardshell.eventcore.core` と `hardshell --help`）。入れた wheel を
-   `/var/lib/hardshell-install-wheel/wheels/<sha256>-<name>`（root 0600、新しい 3 つ）に残す。受領書は `…/last.json`。
+   `/var/lib/hardshell-install-wheel/wheels/<sha256>/<元のファイル名>`（root 0600、新しい 3 つ。pip はファイル名を変えた wheel を拒否するので名前はそのまま）に残す。受領書は `…/last.json`。
 8. `hardshell-events.timer` が有効なら、走っている tick の終了を待って（切らない、最大 120 s）新しいコードで 1 tick
    `systemctl start hardshell-events.service`（`events_tick`: `ok` / `failed` / `busy` / `skipped_timer_disabled`）。
 9. opsd 自身: 依頼したのは今走っているこの run なので、ここで再起動すると結果ファイルを失う。そこで成功時だけ
@@ -271,8 +271,8 @@ root 所有 venv（opsd・executor・broker・イベントコアが root/専用�
 **ロールバック**（オーナー、root）:
 
 ```bash
-ls -t /var/lib/hardshell-install-wheel/wheels/
-W=/var/lib/hardshell-install-wheel/wheels/<sha256>-hardshell-0.1.0-py3-none-any.whl
+sudo ls -t /var/lib/hardshell-install-wheel/wheels/
+W=/var/lib/hardshell-install-wheel/wheels/<sha256>/hardshell-0.1.0-py3-none-any.whl
 sudo operations/install-hardshell-executor.sh --dry-run --wheel "$W" --wheel-sha256 <sha256>
 sudo operations/install-hardshell-executor.sh --wheel "$W" --wheel-sha256 <sha256>
 ```
