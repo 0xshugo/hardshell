@@ -28,6 +28,7 @@ RULE_ALERTS = frozenset(
         "HardshellDeltaBaselineMissing",
         "HardshellDiscordNotifyFailing",
         "HardshellEventNotifyFailing",
+        "HardshellExecutorWheelDrift",
         "HardshellFeedGaps",
         "HardshellNewCriticalFindings",
         "HardshellNewHighEPSS",

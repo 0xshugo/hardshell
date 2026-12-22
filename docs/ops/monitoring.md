@@ -127,6 +127,7 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | HardshellAIMonthlyBudgetExhausted | `hardshell_watch_ai_unavailable{reason="monthly_budget_exhausted"} == 1` 2h | warning |
 | HardshellAIDailyBudgetShort | 同じ指標の `daily_budget_exhausted` が 3 日連続 | warning |
 | HardshellSharedStale | `hardshell_shared_file_timestamp` が `early-warning.json` で 2h 超、`daily-latest.json` で 30h 超（file ごと） | warning |
+| HardshellExecutorWheelDrift | `hardshell_executor_wheel_code_drift == 1` 24h（venv のコードが本番ツリーより古い、または不明） | warning |
 | HardshellFeedGaps | `hardshell_watch_feed_gaps_total > 0` 1h | warning |
 | HardshellCoverageGapsGrowing | coverage gaps が 24h 前より多い 30m | warning |
 | HardshellScanStale | daily > 26h / weekly > 8d（mode ごとに判定） | warning |
@@ -241,6 +242,23 @@ jq '{watch, ai, shared_files, share_results}' /var/lib/hardshell-shared/version.
 `publish` なのに古いなら、元の `build/early-warning.json` / `reports/daily-*.json` 自体が古い
 （daily は `HardshellScanStale` も見る）。Tier とコマンドは
 [`runbook-alerts.md`](runbook-alerts.md#hardshellsharedstale)。
+
+### HardshellExecutorWheelDrift
+
+ジョブ・イベントコア・opsd が動かす `/opt/hardshell-executor/venv` のコードが、本番ツリー `/home/shugo/hardshell` より
+24 時間以上古い。`hardshell-auto-sync` はツリーしか進めないので、merge 済みの修正が実際には動いていない。share-report が
+各 watch の後に `/opt/hardshell-executor/installed-wheel.json`（`install-hardshell-executor.sh` が書く）を読み、入っている
+commit とツリーの HEAD の間で `src/` か `pyproject.toml` に差があれば `hardshell_executor_wheel_code_drift` を 1 にする
+（docs・tests だけの変更は 0）。commit が記録されていない（手で `--source-commit` 無しに入れた、受領書が無い・読めない、
+commit がツリーに無い）ときも 1。理由は `drift_reason`。
+
+```bash
+jq .executor_wheel /var/lib/hardshell-shared/version.json
+hardshell ops request install-wheel --reason "venv lags the tree" --ref "HardshellExecutorWheelDrift"
+```
+
+`install-wheel` はツリーが `main`・変更なし・`origin/main` に含まれるときだけ動く（[`ops-request-queue.md`](ops-request-queue.md) 4.8）。
+拒否されたら `reason` を見てツリーを直す（Tier 1、オーナー）。
 
 ### HardshellFeedGaps
 

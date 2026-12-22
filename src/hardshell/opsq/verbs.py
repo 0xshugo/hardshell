@@ -14,6 +14,14 @@ approved them on 2026-12-13 (SOC design §3-1, SOC-A: run automatically, then re
 ``runner-prune`` (stale GitHub Actions runner directories, as the runner user, only when
 the runner is idle) and ``restart-container`` (one allow-listed container, only
 ``docker restart``). Both carry a 24 h cooldown per target and defer under host load.
+
+``install-wheel`` (helper, no arguments; Tier 0 PR, owner review required) rebuilds the
+root-owned venv ``/opt/hardshell-executor/venv`` from the production tree at its current
+HEAD: refused unless that tree is clean, on ``main`` and HEAD is on ``origin/main``. The
+helper leaves the opsd sandbox through ``systemd-run`` transient units (build as the tree
+owner, install as root through ``install-hardshell-executor.sh --dry-run`` then for real)
+and restarts the oneshot units only after this run has written its result
+(docs/ops/ops-request-queue.md, install-wheel).
 """
 
 from __future__ import annotations
@@ -41,10 +49,13 @@ RESTART_CONTAINERS = ("postiz-nklfpjy8ssp6du6itxinr4jd",)
 HELPERS = {
     "runner-prune": "opsd-runner-prune",
     "restart-container": "opsd-restart-container",
+    "install-wheel": "opsd-install-wheel",
 }
 DEFAULT_HELPER_DIR = "/usr/local/libexec/hardshell"
 # "Once per 24 h per cluster" (SOC design §3-1 guard): a verb + its arguments is one cluster.
 DAY_SECONDS = 86_400
+# install-wheel: once per 30 minutes (a failed build can be retried the same day).
+INSTALL_WHEEL_COOLDOWN = 1_800
 
 DEFAULT_WRAPPER = "/usr/local/sbin/hardshell-ops"
 DEFAULT_SYSTEMCTL = "/usr/bin/systemctl"
@@ -185,6 +196,18 @@ VERBS: dict[str, VerbSpec] = {
             (ArgSpec("container", RESTART_CONTAINERS),),
             timeout_seconds=420,
             cooldown_seconds=DAY_SECONDS,
+            resource_guard=True,
+        ),
+        VerbSpec(
+            "install-wheel",
+            "rebuild the executor venv from the clean production tree on main at HEAD"
+            " (sha256-pinned wheel, dry-run first), then restart hardshell-events/opsd",
+            "helper",
+            (),
+            # Build (300 s) + install (dry-run, real, smoke: 360 s) + events tick (150 s);
+            # the transient units carry their own RuntimeMaxSec below this.
+            timeout_seconds=900,
+            cooldown_seconds=INSTALL_WHEEL_COOLDOWN,
             resource_guard=True,
         ),
     )
@@ -377,6 +400,9 @@ def self_check() -> list[str]:
                 problems.append(f"{name}: forbidden word {word!r}")
             if "/" in word or word.startswith("-") and word not in {"--apply", "--merge"}:
                 problems.append(f"{name}: unexpected argv word {word!r}")
+    install = VERBS.get("install-wheel")
+    if install is not None and (install.args or install.fixed):
+        problems.append("install-wheel: must take no arguments (production tree, HEAD only)")
     restart = VERBS.get("restart-container")
     if restart is not None and [a.choices for a in restart.args] != [RESTART_CONTAINERS]:
         problems.append("restart-container: argument must be exactly RESTART_CONTAINERS")

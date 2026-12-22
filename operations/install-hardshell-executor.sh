@@ -5,12 +5,17 @@
 #   sudo operations/install-hardshell-executor.sh --dry-run --wheel dist/hardshell-X.whl --wheel-sha256 <hex>
 #   sudo operations/install-hardshell-executor.sh --wheel dist/hardshell-X.whl --wheel-sha256 <hex>
 #   sudo operations/install-hardshell-executor.sh --verify
+# The opsd verb install-wheel runs the same two install commands (with --source-commit)
+# from the exported commit of a clean production tree (operations/opsd/opsd-install-wheel.sh).
 #
 # What it does (idempotent):
 #   1. sysusers: non-login users hardshell-exec and hardshell-broker, group
 #      hardshell-exec-clients with hardshell-broker as its only member
 #   2. tmpfiles: /etc/hardshell-executor (root), /var/lib + /var/log dirs (hardshell-exec)
-#   3. root-owned venv /opt/hardshell-executor/venv from a sha256-pinned wheel
+#   3. root-owned venv /opt/hardshell-executor/venv from a sha256-pinned wheel, and
+#      /opt/hardshell-executor/installed-wheel.json (wheel name, sha256, the git commit given
+#      with --source-commit or null, time). share-report copies it into version.json so drift
+#      between the production tree and the venv is visible (HardshellExecutorWheelDrift).
 #   4. example config -> /etc/hardshell-executor/executor.json ONLY if absent (dry-run, apply off)
 #   5. audit log file with the append-only inode flag (chattr +a)
 #   6. unit files (.socket + .service) + systemctl daemon-reload
@@ -46,6 +51,7 @@ ETC_DIR=/etc/hardshell-executor
 CONFIG=$ETC_DIR/executor.json
 VENV_ROOT=/opt/hardshell-executor
 VENV=$VENV_ROOT/venv
+WHEEL_INFO=$VENV_ROOT/installed-wheel.json
 AUDIT_LOG=/var/log/hardshell-executor/audit.jsonl
 EXEC_USER=hardshell-exec
 RECEIPT=/var/lib/hardshell-executor/hardening-receipt.json
@@ -55,6 +61,9 @@ DRY_RUN=0
 VERIFY=0
 WHEEL=""
 WHEEL_SHA256=""
+SOURCE_COMMIT=""
+DEPS_REQ=""
+DEPS_DIR=""
 
 usage() {
   cat <<EOF
@@ -64,6 +73,12 @@ Usage: sudo $0 [--dry-run] [--wheel PATH --wheel-sha256 HEX]
   --dry-run            print every step without changing anything (root not required)
   --wheel PATH         hardshell wheel to install into $VENV (omit to skip the venv step)
   --wheel-sha256 HEX   required with --wheel; the install aborts on mismatch
+  --source-commit HEX  optional with --wheel: the 40-hex git commit the wheel was built from,
+                       recorded in $WHEEL_INFO (null when omitted)
+  --deps-requirements FILE  with --wheel and --deps-dir: hash-pinned requirements (every line
+                       name==version --hash=sha256:...), installed before the wheel with
+                       --no-index --require-hashes --only-binary=:all: --no-deps
+  --deps-dir DIR       the local directory holding exactly those dependency wheels
   --verify             read-only post-install checks; writes a JSON receipt, exit 6 on failure
   --receipt PATH       receipt path for --verify (default $RECEIPT)
   --threshold SCORE    max systemd-analyze security exposure for --verify (default $THRESHOLD)
@@ -76,6 +91,9 @@ while [[ $# -gt 0 ]]; do
     --verify) VERIFY=1 ;;
     --wheel) WHEEL="${2:?--wheel needs a path}"; shift ;;
     --wheel-sha256) WHEEL_SHA256="${2:?--wheel-sha256 needs a digest}"; shift ;;
+    --source-commit) SOURCE_COMMIT="${2:?--source-commit needs a commit}"; shift ;;
+    --deps-requirements) DEPS_REQ="${2:?--deps-requirements needs a file}"; shift ;;
+    --deps-dir) DEPS_DIR="${2:?--deps-dir needs a directory}"; shift ;;
     --receipt) RECEIPT="${2:?--receipt needs a path}"; shift ;;
     --threshold) THRESHOLD="${2:?--threshold needs a score}"; shift ;;
     -h | --help) usage; exit 0 ;;
@@ -133,6 +151,27 @@ step "0. preflight: source files present"
 for f in "$SRC_UNIT" "$SRC_SOCKET" "$SRC_SYSUSERS" "$SRC_TMPFILES" "$SRC_CONFIG"; do
   [[ -f "$f" ]] || { echo "missing source file: $f" >&2; exit 1; }
 done
+if [[ -n "$SOURCE_COMMIT" ]]; then
+  if [[ -z "$WHEEL" || ! "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "--source-commit needs --wheel and 40 lowercase hex characters" >&2
+    exit 64
+  fi
+fi
+if [[ -n "$DEPS_REQ" || -n "$DEPS_DIR" ]]; then
+  if [[ -z "$WHEEL" || -z "$DEPS_REQ" || -z "$DEPS_DIR" ]]; then
+    echo "--deps-requirements and --deps-dir go together, with --wheel" >&2
+    exit 64
+  fi
+  if [[ "$DRY_RUN" -eq 0 || -f "$DEPS_REQ" ]]; then
+    # Every requirement pinned to one version with at least one sha256: never resolution.
+    unpinned="$(grep -vE '^[[:space:]]*(#|$)' "$DEPS_REQ" \
+      | grep -vE '^[A-Za-z0-9._-]+==[A-Za-z0-9.+!_-]+( --hash=sha256:[0-9a-f]{64})+$' || true)"
+    if [[ -n "$unpinned" ]]; then
+      echo "--deps-requirements: every line must be name==version --hash=sha256:<hex>" >&2
+      exit 64
+    fi
+  fi
+fi
 if [[ -n "$WHEEL" ]]; then
   step "0. preflight: wheel $WHEEL must match sha256 $WHEEL_SHA256"
   if [[ ! "$WHEEL_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
@@ -167,10 +206,29 @@ if [[ -n "$WHEEL" ]]; then
   step "3. root-owned venv $VENV from the pinned wheel"
   run install -d -m 0755 -o root -g root "$VENV_ROOT"
   run python3 -m venv "$VENV"
+  if [[ -n "$DEPS_REQ" ]]; then
+    step "3. pinned dependencies from $DEPS_REQ (local wheels only, hashes required)"
+    run "$VENV/bin/pip" install --no-cache-dir --disable-pip-version-check --no-index \
+      --find-links "$DEPS_DIR" --require-hashes --only-binary=:all: --no-deps -r "$DEPS_REQ"
+  fi
   # --force-reinstall: a rebuilt wheel with an unchanged version (e.g. 0.1.0) is
   # otherwise skipped by pip. --no-deps: only the pinned wheel is installed; the
   # sha256 check above is the integrity guard.
   run "$VENV/bin/pip" install --no-cache-dir --no-deps --force-reinstall "$WHEEL"
+  step "3. record $WHEEL_INFO (commit ${SOURCE_COMMIT:-unknown})"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] write $WHEEL_INFO"
+  else
+    info_tmp="$(mktemp "$VENV_ROOT/.installed-wheel.XXXXXX")"
+    deps_sha=null
+    if [[ -n "$DEPS_REQ" ]]; then deps_sha="\"$(sha256sum "$DEPS_REQ" | cut -d' ' -f1)\""; fi
+    printf '{"schema": "hardshell-installed-wheel/v1", "wheel": "%s", "wheel_sha256": "%s", "git_commit": %s, "deps_sha256": %s, "installed_at": "%s"}\n' \
+      "$(basename -- "$WHEEL" | tr -cd 'A-Za-z0-9._+-')" "$WHEEL_SHA256" \
+      "$([[ -n "$SOURCE_COMMIT" ]] && printf '"%s"' "$SOURCE_COMMIT" || printf null)" \
+      "$deps_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$info_tmp"
+    chmod 0644 "$info_tmp"
+    mv -f -- "$info_tmp" "$WHEEL_INFO"
+  fi
   run chown -R root:root "$VENV_ROOT"
   run chmod -R go-w "$VENV_ROOT"
 else

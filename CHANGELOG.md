@@ -6,6 +6,22 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **opsd verb `install-wheel`** (2026-12-23, Tier 0 PR, owner review: it widens what opsd can
+  do as root): rebuilds `/opt/hardshell-executor/venv` from the production tree at HEAD, only
+  when the tree is on `main`, has no tracked change and HEAD is in `origin/main`. The helper
+  leaves the opsd sandbox through `systemd-run` transient units: `git archive` of that commit
+  into a root-owned dir, an offline build as the tree owner (hatchling pinned by sha256),
+  runtime dependencies exported from the commit's `uv.lock` and installed with
+  `--no-index --require-hashes`, `install-hardshell-executor.sh --dry-run` then the real
+  install, a smoke test, one `hardshell-events` tick, and an opsd start only after the asking
+  run has written its result. The result's `REPORT` line carries the commit and the wheel
+  sha256. `install-hardshell-executor.sh` gains `--source-commit`, `--deps-requirements` and
+  `--deps-dir` and writes `/opt/hardshell-executor/installed-wheel.json`; `version.json` gains
+  `executor_wheel` and the metric `hardshell_executor_wheel_code_drift` feeds the new alert
+  `HardshellExecutorWheelDrift` (venv code behind the tree for 24h).
+
 ### Removed
 
 - **Jev funding check and the Jev triage provider** (2026-12-19): the owner dropped Jev on

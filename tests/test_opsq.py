@@ -65,6 +65,7 @@ EXPECTED_VERBS = {
     "service-restart",
     "runner-prune",
     "restart-container",
+    "install-wheel",
 }
 
 
@@ -138,6 +139,7 @@ def env():
         "apply-monitoring.sh",
         "opsd-runner-prune",
         "opsd-restart-container",
+        "opsd-install-wheel",
     ):
         exe = root / "bin" / name
         exe.write_text("#!/bin/true\n")
@@ -259,7 +261,14 @@ def test_every_expressible_command_is_one_of_the_fixed_programs():
     paths = verbs.CommandPaths(
         wrapper="/W", systemctl="/S", monitoring_script="/M", helper_dir="/H"
     )
-    programs = {"/W", "/S", "/M", "/H/opsd-runner-prune", "/H/opsd-restart-container"}
+    programs = {
+        "/W",
+        "/S",
+        "/M",
+        "/H/opsd-runner-prune",
+        "/H/opsd-restart-container",
+        "/H/opsd-install-wheel",
+    }
     seen = 0
     for spec in verbs.VERBS.values():
         for combo in itertools.product(*(a.choices for a in spec.args)):
@@ -272,7 +281,7 @@ def test_every_expressible_command_is_one_of_the_fixed_programs():
             for word in argv[1:]:
                 assert word not in verbs.FORBIDDEN_TOKENS
                 assert not set(word) & set(" ;|&$`<>\\\"'*?\n/")
-    assert seen == 1 + 1 + 4 + 1 + 2 + 2 + 2 + 2 + 1 + 1
+    assert seen == 1 + 1 + 4 + 1 + 2 + 2 + 2 + 2 + 1 + 1 + 1
 
 
 @pytest.mark.parametrize(

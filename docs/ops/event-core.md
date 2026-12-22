@@ -263,6 +263,7 @@ RSI 台帳: `rsi-20261216-001`（proposed、risk_class `high`、reduces_detectio
 ```bash
 cd /home/shugo/hardshell && git pull --ff-only
 # 1. venv を更新（hardshell events / jobs が入る）。wheel はレビュー済みのツリーから作り、digest を固定して渡す
+#    キュー稼働後の更新は `hardshell ops request install-wheel`（ops-request-queue.md 4.8: 依存も uv.lock からハッシュ固定）
 uv build --wheel --out-dir dist/          # uv が無ければ: python3 -m pip wheel --no-deps -w dist/ .
 WHEEL=$(ls -t dist/hardshell-*.whl | head -1); sha256sum "$WHEEL"
 sudo operations/install-hardshell-executor.sh --dry-run --wheel "$WHEEL" --wheel-sha256 <上の hex>
