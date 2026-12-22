@@ -354,6 +354,30 @@ tests:
           > 30h, weekly-latest.json > 8d), so the bot and the RSI score report read old detection output.
           A report over the size cap is not copied and shows as `too_large`. Check `jq ''{watch, ai,
           shared_files, share_results}'' /var/lib/hardshell-shared/version.json`. Runbook: docs/ops/monitoring.md#hardshellsharedstale'
+# The venv lags the tree for 24h (drift 1 throughout); a drift that clears never fires.
+- interval: 5m
+  input_series:
+  - series: hardshell_executor_wheel_code_drift{job="hardshell_share"}
+    values: 1x360
+  - series: hardshell_executor_wheel_code_drift{job="hardshell_share_ok"}
+    values: 1x144 0x216
+  alert_rule_test:
+  - eval_time: 23h
+    alertname: HardshellExecutorWheelDrift
+    exp_alerts: []
+  - eval_time: 25h
+    alertname: HardshellExecutorWheelDrift
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: hardshell_share
+      exp_annotations:
+        summary: the executor venv runs older code than the production tree
+        description: 'For 24h the code under src/ or pyproject.toml in /home/shugo/hardshell has
+          differed from the commit installed in /opt/hardshell-executor/venv (or that commit is
+          unknown), so jobs, the event core and opsd still run the old code. Check `jq .executor_wheel
+          /var/lib/hardshell-shared/version.json`, then queue `hardshell ops request install-wheel`.
+          Runbook: docs/ops/monitoring.md#hardshellexecutorwheeldrift'
 # weekly-latest.json stays on the previous report when a new one is not copied (over the cap).
 - interval: 1h
   input_series:

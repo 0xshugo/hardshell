@@ -35,8 +35,8 @@
 #   5. unit files (.service + .path + .timer) + systemctl daemon-reload. Removes the legacy
 #      drop-in 60-home-mode.conf first: with this unit (no BindPaths) its
 #      TemporaryFileSystem=/home hides /home from the runner.
-#   5b. root-owned helpers for the helper verbs (runner-prune, restart-container) in
-#      /usr/local/libexec/hardshell/opsd-*, and the orca-control trigger units
+#   5b. root-owned helpers for the helper verbs (runner-prune, restart-container,
+#      install-wheel) in /usr/local/libexec/hardshell/opsd-*, and the orca-control trigger units
 #      hardshell-autoremediate.service/.timer (installed, NOT enabled)
 #   6. adds orca-control (and only orca-control) to hardshell-ops-req. Running
 #      processes keep their old groups. Restart orca-server.service afterwards
@@ -82,7 +82,8 @@ SRC_TIMER="$SCRIPT_DIR/systemd/hardshell-opsd.timer"
 SRC_SYSUSERS="$SCRIPT_DIR/systemd/hardshell-opsd.sysusers"
 SRC_TMPFILES="$SCRIPT_DIR/systemd/hardshell-opsd.tmpfiles"
 SRC_CONFIG="$SCRIPT_DIR/systemd/hardshell-opsd.example.json"
-SRC_HELPERS=("$SCRIPT_DIR/opsd/opsd-runner-prune.sh" "$SCRIPT_DIR/opsd/opsd-restart-container.sh")
+SRC_HELPERS=("$SCRIPT_DIR/opsd/opsd-runner-prune.sh" "$SCRIPT_DIR/opsd/opsd-restart-container.sh"
+  "$SCRIPT_DIR/opsd/opsd-install-wheel.sh")
 SRC_TRIGGER_UNIT="$SCRIPT_DIR/systemd/hardshell-autoremediate.service"
 SRC_TRIGGER_TIMER="$SCRIPT_DIR/systemd/hardshell-autoremediate.timer"
 HELPER_DIR=/usr/local/libexec/hardshell
@@ -433,7 +434,7 @@ fi
 run systemctl daemon-reload
 
 # 5b. Helpers (root-owned, the runner refuses anything else) and the trigger units.
-step "5b. helpers $HELPER_DIR/opsd-{runner-prune,restart-container} + $TRIGGER_UNIT + $TRIGGER_TIMER (not enabled)"
+step "5b. helpers $HELPER_DIR/opsd-{runner-prune,restart-container,install-wheel} + $TRIGGER_UNIT + $TRIGGER_TIMER (not enabled)"
 run install -d -m 0755 -o root -g root "$HELPER_DIR"
 for helper in "${SRC_HELPERS[@]}"; do
   name="$(basename "$helper" .sh)"
@@ -522,7 +523,7 @@ Rollback:
   sudo systemctl reset-failed 'hardshell-opsd.*'
   sudo gpasswd -d $REQUESTER_USER $REQUESTER_GROUP
   sudo rm -f $UNIT $PATH_UNIT $TIMER_UNIT $TRIGGER_UNIT $TRIGGER_TIMER && sudo systemctl daemon-reload
-  sudo rm -f $HELPER_DIR/opsd-runner-prune $HELPER_DIR/opsd-restart-container
+  sudo rm -f $HELPER_DIR/opsd-runner-prune $HELPER_DIR/opsd-restart-container $HELPER_DIR/opsd-install-wheel
   sudo rm -f $SYSUSERS $TMPFILES
 $REQUESTER_ROLLBACK
   # keep /var/spool/hardshell-ops (done/rejected/quarantine/results) and $OPSD_LOG as evidence

@@ -680,3 +680,111 @@ def test_grant_without_journal_flag_never_touches_groups():
     assert res.returncode == 0, res.stderr
     assert "usermod" not in res.stdout
     assert "systemd-journal" not in res.stdout
+
+
+# --------------------------------------------------- executor venv drift (install-wheel)
+def _wheel_tree(prod_tree, tmp_path):
+    home, shared = prod_tree
+    (home / "src").mkdir()
+    (home / "src" / "mod.py").write_text("x = 1\n")
+    _git(home, "init", "-q")
+    _git(home, "add", "src", "reports")
+    _git(home, "commit", "-q", "-m", "init")
+    installed = subprocess.run(
+        ["git", "-C", str(home), "rev-parse", "HEAD"], capture_output=True, text=True
+    ).stdout.strip()
+    return home, shared, installed, tmp_path / "installed-wheel.json"
+
+
+def _write_info(path: Path, commit, **extra) -> None:
+    body = {
+        "schema": "hardshell-installed-wheel/v1",
+        "wheel": "hardshell-0.1.0-py3-none-any.whl",
+        "wheel_sha256": "e" * 64,
+        "git_commit": commit,
+        "installed_at": "2026-12-23T00:00:00Z",
+        **extra,
+    }
+    path.write_text(json.dumps(body))
+    path.chmod(0o644)
+
+
+def test_version_json_reports_the_installed_wheel_and_no_drift(prod_tree, tmp_path):
+    home, shared, installed, info = _wheel_tree(prod_tree, tmp_path)
+    _write_info(info, installed)
+    # A later commit that does not touch src/ or pyproject.toml is not drift.
+    (home / "reports" / "notes.md").write_text("docs\n")
+    _git(home, "add", "reports")
+    _git(home, "commit", "-q", "-m", "docs only")
+    wheel = _version(home, shared, HARDSHELL_EXECUTOR_WHEEL_INFO=str(info))["executor_wheel"]
+    assert wheel == {
+        "wheel": "hardshell-0.1.0-py3-none-any.whl",
+        "wheel_sha256": "e" * 64,
+        "git_commit": installed,
+        "installed_at": "2026-12-23T00:00:00Z",
+        "code_drift": False,
+        "drift_reason": None,
+    }
+
+
+def test_version_json_flags_code_drift_and_pushes_the_metric(prod_tree, tmp_path):
+    home, shared, installed, info = _wheel_tree(prod_tree, tmp_path)
+    _write_info(info, installed)
+    (home / "src" / "mod.py").write_text("x = 2\n")
+    _git(home, "commit", "-q", "-am", "fix")
+    curl, log = _fake_curl(tmp_path)
+    version = _version(
+        home,
+        shared,
+        HARDSHELL_EXECUTOR_WHEEL_INFO=str(info),
+        HARDSHELL_PUSHGATEWAY_URL="http://127.0.0.1:9091",
+        HARDSHELL_SHARE_CURL=str(curl),
+    )
+    assert version["executor_wheel"]["code_drift"] is True
+    assert version["executor_wheel"]["drift_reason"] == "code_changed"
+    text = log.read_text()
+    assert "# TYPE hardshell_executor_wheel_code_drift gauge" in text
+    assert "hardshell_executor_wheel_code_drift 1" in text
+
+
+@pytest.mark.parametrize(
+    ("setup", "reason"),
+    [
+        ("missing", "not_recorded"),
+        ("no_commit", "commit_unknown"),
+        ("unknown_commit", "commit_not_in_tree"),
+        ("garbage", "unreadable"),
+        ("symlink", "unreadable"),
+    ],
+)
+def test_unknown_venv_commit_counts_as_drift(prod_tree, tmp_path, setup, reason):
+    home, shared, installed, info = _wheel_tree(prod_tree, tmp_path)
+    if setup == "no_commit":
+        _write_info(info, None)
+    elif setup == "unknown_commit":
+        _write_info(info, "f" * 40)
+    elif setup == "garbage":
+        info.write_text("{not json")
+    elif setup == "symlink":
+        real = tmp_path / "real.json"
+        _write_info(real, installed)
+        info.symlink_to(real)
+    curl, log = _fake_curl(tmp_path)
+    version = _version(
+        home,
+        shared,
+        HARDSHELL_EXECUTOR_WHEEL_INFO=str(info),
+        HARDSHELL_PUSHGATEWAY_URL="http://127.0.0.1:9091",
+        HARDSHELL_SHARE_CURL=str(curl),
+    )
+    assert version["executor_wheel"]["code_drift"] is None
+    assert version["executor_wheel"]["drift_reason"] == reason
+    assert "hardshell_executor_wheel_code_drift 1" in log.read_text()
+
+
+def test_wheel_receipt_fields_are_sanitized(prod_tree, tmp_path):
+    home, shared, installed, info = _wheel_tree(prod_tree, tmp_path)
+    _write_info(info, installed, wheel="../../etc/passwd", wheel_sha256="TOKEN=abc")
+    wheel = _version(home, shared, HARDSHELL_EXECUTOR_WHEEL_INFO=str(info))["executor_wheel"]
+    assert wheel["wheel"] is None and wheel["wheel_sha256"] is None
+    assert "passwd" not in (shared / "version.json").read_text()

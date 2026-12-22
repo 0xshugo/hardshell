@@ -12,8 +12,9 @@
 #            plus reports/delta/<that daily>.delta.json as daily-delta-latest.json and
 #            reports/clusters/<that daily>.clusters.json as daily-clusters-latest.json
 #   status   write version.json (git commit, dirty flag and file names, last watch result,
-#            AI readiness)
-#            and push hardshell_shared_file_timestamp{file} to the Pushgateway
+#            AI readiness, the executor venv's installed wheel and whether its code lags the
+#            tree) and push hardshell_shared_file_timestamp{file} and
+#            hardshell_executor_wheel_code_drift to the Pushgateway
 #
 # Share decision (share_decision): the watch report is complete and valid on exit 0
 # (clean), 2 (feed/coverage gaps) and 3 (AI unavailable or an AI call failed; AI is advice
@@ -41,6 +42,9 @@
 #                              A file over it is not copied at all, never truncated.
 #   HARDSHELL_PUSHGATEWAY_URL  the watch unit's own setting (30-metrics.conf); unset = no push
 #   HARDSHELL_SHARE_CURL       curl binary used for the push (default curl; tests replace it)
+#   HARDSHELL_EXECUTOR_WHEEL_INFO  receipt of the venv install (default
+#                              /opt/hardshell-executor/installed-wheel.json, written by
+#                              install-hardshell-executor.sh; root-owned, read as root)
 #
 # publish records each file's outcome in $SHARED_DIR/.result-<name> and status
 # copies them into version.json "share_results", so a skipped file is visible to
@@ -58,6 +62,11 @@ OWNER="${HARDSHELL_OWNER:-$(stat -c %U "$HARDSHELL_HOME" 2>/dev/null || echo shu
 SHARED_GROUP="${HARDSHELL_SHARED_GROUP:-orca-control}"
 MAX_BYTES="${HARDSHELL_SHARE_MAX_BYTES:-268435456}"
 [[ "$MAX_BYTES" =~ ^[0-9]+$ ]] || MAX_BYTES=268435456
+WHEEL_INFO="${HARDSHELL_EXECUTOR_WHEEL_INFO:-/opt/hardshell-executor/installed-wheel.json}"
+# What the venv runs: a commit that only changed docs or tests is not drift.
+WHEEL_CODE_PATHS=(src pyproject.toml)
+# Set by executor_wheel_json for the push: 1 drift or unknown, 0 none, "" tree unknown.
+EXECUTOR_DRIFT=""
 SHARED_NAMES=(early-warning.json daily-latest.json weekly-latest.json daily-delta-latest.json daily-clusters-latest.json)
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -317,6 +326,79 @@ dirty_files_json() {
   fi
 }
 
+# The venv receipt, validated field by field (fixed vocabulary only), as one JSON line, and
+# on a second line the installed commit (or nothing). Refuses a file not owned by the
+# reader's uid 0 (root in production) or a symlink.
+WHEEL_INFO_PY='
+import json, os, re, stat, sys
+HEX40 = re.compile(r"[0-9a-f]{40}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+NAME = re.compile(r"hardshell-[A-Za-z0-9_.+-]{1,120}[.]whl")
+STAMP = re.compile(r"[0-9T:.+Z-]{10,40}")
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
+        raise ValueError("untrusted")
+    if os.geteuid() == 0 and info.st_uid != 0:
+        raise ValueError("untrusted")
+    with os.fdopen(fd, "rb") as fh:
+        data = json.loads(fh.read(4097)[:4096])
+    def pick(key, rx):
+        v = data.get(key)
+        return v if isinstance(v, str) and rx.fullmatch(v) else None
+    out = {
+        "wheel": pick("wheel", NAME),
+        "wheel_sha256": pick("wheel_sha256", HEX64),
+        "git_commit": pick("git_commit", HEX40),
+        "installed_at": pick("installed_at", STAMP),
+    }
+    print(json.dumps(out))
+    print(out["git_commit"] or "")
+except Exception:
+    print("null")
+'
+
+# executor_wheel_json <tree commit>: {wheel, wheel_sha256, git_commit, installed_at,
+# code_drift, drift_reason}. code_drift is false only when the tree has no change under
+# src/ or pyproject.toml since the installed commit; unknown (null) counts as drift for the
+# metric, so a venv installed by hand without --source-commit is visible too.
+executor_wheel_json() {
+  local tree_commit="$1" out base installed="" drift=null reason=null rc
+  EXECUTOR_DRIFT=""
+  if [[ -e "$WHEEL_INFO" || -L "$WHEEL_INFO" ]]; then
+    out="$(python3 -I -c "$WHEEL_INFO_PY" "$WHEEL_INFO" 2>/dev/null)" || out="null"
+  else
+    out="missing"
+  fi
+  base="$(printf '%s\n' "$out" | sed -n 1p)"
+  installed="$(printf '%s\n' "$out" | sed -n 2p)"
+  case "$base" in
+    missing) base='{}'; reason='"not_recorded"' ;;
+    null | "") base='{}'; reason='"unreadable"' ;;
+  esac
+  if [[ "$reason" == null && -z "$installed" ]]; then
+    reason='"commit_unknown"'
+  elif [[ "$reason" == null && -n "$tree_commit" ]]; then
+    as_owner env GIT_OPTIONAL_LOCKS=0 git -C "$HARDSHELL_HOME" diff --quiet \
+      "$installed" "$tree_commit" -- "${WHEEL_CODE_PATHS[@]}" >/dev/null 2>&1
+    rc=$?
+    case "$rc" in
+      0) drift=false ;;
+      1) drift=true; reason='"code_changed"' ;;
+      *) reason='"commit_not_in_tree"' ;;
+    esac
+  fi
+  if [[ -n "$tree_commit" ]]; then
+    if [[ "$drift" == false ]]; then EXECUTOR_DRIFT=0; else EXECUTOR_DRIFT=1; fi
+  fi
+  python3 -I -c '
+import json, sys
+base = json.loads(sys.argv[1]) if sys.argv[1].startswith("{") else {}
+base.update(code_drift=json.loads(sys.argv[2]), drift_reason=json.loads(sys.argv[3]))
+print(json.dumps(base, sort_keys=True))' "$base" "$drift" "$reason" 2>/dev/null || printf 'null'
+}
+
 # push_shared_metrics: PUT hardshell_shared_file_timestamp{file} (the shared copy's mtime,
 # which is the source report's mtime) to the Pushgateway job hardshell_share. Runs after every
 # watch run, publish or skip, so a copy that stops advancing becomes visible as growing age
@@ -336,8 +418,16 @@ push_shared_metrics() {
     body+="hardshell_shared_file_timestamp{file=\"$name\"} $ts"$'\n'
     count=$((count + 1))
   done
+  if ((count > 0)); then
+    body=$'# HELP hardshell_shared_file_timestamp Unix mtime of a file shared with orca-control\n'$'# TYPE hardshell_shared_file_timestamp gauge\n'"$body"
+  fi
+  if [[ "$EXECUTOR_DRIFT" == 0 || "$EXECUTOR_DRIFT" == 1 ]]; then
+    body+=$'# HELP hardshell_executor_wheel_code_drift 1 when the executor venv code lags the production tree (or is unknown)\n'
+    body+=$'# TYPE hardshell_executor_wheel_code_drift gauge\n'
+    body+="hardshell_executor_wheel_code_drift $EXECUTOR_DRIFT"$'\n'
+    count=$((count + 1))
+  fi
   ((count > 0)) || return 0
-  body=$'# HELP hardshell_shared_file_timestamp Unix mtime of a file shared with orca-control\n'$'# TYPE hardshell_shared_file_timestamp gauge\n'"$body"
   if ! printf '%s' "$body" | "$curl_bin" -fsS -m 5 -X PUT \
     -H 'Content-Type: text/plain; version=0.0.4; charset=utf-8' \
     --data-binary @- "${url%/}/metrics/job/hardshell_share" >/dev/null 2>&1; then
@@ -358,7 +448,7 @@ cmd_finish() {
 }
 
 cmd_status() {
-  local commit="" branch="" dirty="null" dirty_files="null" porcelain now tmp
+  local commit="" branch="" dirty="null" dirty_files="null" porcelain now tmp wheel_json
   commit="$(as_owner git -C "$HARDSHELL_HOME" rev-parse HEAD 2>/dev/null)" || commit=""
   [[ "$commit" =~ ^[0-9a-f]{40,64}$ ]] || commit=""
   branch="$(as_owner git -C "$HARDSHELL_HOME" rev-parse --abbrev-ref HEAD 2>/dev/null)" || branch=""
@@ -368,6 +458,10 @@ cmd_status() {
       dirty_files="$(dirty_files_json)"
     fi
   fi
+  executor_wheel_json "$commit" >"$SHARED_DIR/.executor-wheel.json" 2>/dev/null || true
+  wheel_json="$(cat "$SHARED_DIR/.executor-wheel.json" 2>/dev/null)"
+  rm -f -- "$SHARED_DIR/.executor-wheel.json"
+  [[ "$wheel_json" == \{* ]] || wheel_json=null
   now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   tmp="$(mktemp "$SHARED_DIR/.version.json.XXXXXX")" || return 1
   {
@@ -389,6 +483,8 @@ cmd_status() {
     # AI readiness from the watch report; exit_status 3 plus providers[].reason tells a
     # reader why AI was down without journal access. null when the report is unreadable.
     printf '  "ai": %s,\n' "$(ai_state_json)"
+    # The wheel the jobs, the event core and opsd actually run (not the tree above).
+    printf '  "executor_wheel": %s,\n' "$wheel_json"
     printf '  "shared_files": {\n'
     printf '    "early-warning.json": %s,\n' "$(json_str_or_null "$(file_mtime "$SHARED_DIR/early-warning.json")")"
     printf '    "daily-latest.json": %s,\n' "$(json_str_or_null "$(file_mtime "$SHARED_DIR/daily-latest.json")")"

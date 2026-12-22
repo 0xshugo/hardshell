@@ -59,9 +59,10 @@ bidi 制御文字は不可。`requested_by` は自己申告で、監査上の主
 | `service-start` / `service-restart` | `hardshell-watch.service` \| `hardshell-host-health.service` | `/usr/bin/systemctl start\|restart <service>` | oneshot は完了まで待つ（最大 10 分） |
 | `runner-prune` | なし | `/usr/local/libexec/hardshell/opsd-runner-prune` | **SOC-A（2026-12-13 オーナー承認）**。GitHub Actions runner（`/home/runner-user/actions-runner`）の古いディレクトリだけを削除: 現行 `externals` symlink の参照先以外の `externals.*`、`_work/_update`、`_work/__externals__/node16`、現行 externals に node20 が無いときの `_work/__externals__/node20`。runner がアイドル（`Runner.Worker` と自己更新なし、最大 10 分待つ）のときだけ。削除は一時 systemd unit（`systemd-run --wait --collect -p User=runner-user`、最小サンドボックス、書込みは runner ディレクトリのみ）で **runner-user として**行い（`setpriv` は NoNewPrivileges+RestrictSUIDSGID 下で CAP_SETUID を失い EPERM になるため使わない）、root はバックアップ（`/var/backups/hardshell/runner-prune-*.tar.gz`、0600、7 日保持）だけを作る。事後に runner サービスが active のままか検証。24 時間に 1 回・負荷時は延期 |
 | `restart-container` | `postiz-nklfpjy8ssp6du6itxinr4jd` のみ | `/usr/local/libexec/hardshell/opsd-restart-container <container>` | **SOC-A（2026-12-13 オーナー承認、§1-1 P3）**。`docker restart --time 30` のみ（recreate・pull・イメージ変更なし）。60 秒後と 120 秒後に health と pm2 の `restart_time` を見て、healthy かつ増えていなければ成功。24 時間に 1 回・負荷時は延期 |
+| `install-wheel` | なし | `/usr/local/libexec/hardshell/opsd-install-wheel` | **Tier 0 PR（オーナーレビュー必須、root 権限を広げる）**。本番ツリー（固定）が `main` 上・追跡ファイルの変更なし・HEAD が `origin/main` に含まれるときだけ、その HEAD から wheel を作り sha256 を固定して `install-hardshell-executor.sh --dry-run` → 本番で venv を更新。依存は同じコミットの `uv.lock` からハッシュ固定（4.8）。30 分に 1 回・負荷時は延期。詳細 4.8 |
 
 - `hardshell ops verbs` で現在の allowlist と enum を JSON で確認できる。
-- helper verb（`runner-prune` / `restart-container`）の実行ファイルは `install-hardshell-opsd.sh` が置く root 所有のコピーで、
+- helper verb（`runner-prune` / `restart-container` / `install-wheel`）の実行ファイルは `install-hardshell-opsd.sh` が置く root 所有のコピーで、
   runner は root 所有・通常ファイル・symlink なし・group/other 書込不可でなければ実行しない（`executable_untrusted`）。
   コンテナ名の allowlist（`RESTART_CONTAINERS`）はコードとヘルパーの両方に固定され、テストが一致を確認する。
 - キュー自身（`hardshell-opsd.*`）、broker、executor のユニットは **enum に含めない**（自分の門番を再起動できない）。
@@ -80,13 +81,14 @@ Tier 1 として事前承認された操作に一致し、それ以上ではな�
 
 | できること | 上限 |
 |---|---|
-| 上表 10 verb のいずれかを依頼する | **1 時間あたり 10 件**（永続スライディングウィンドウ。設定上限 60）。1 度に 1 件ずつ・1 run 最大 10 件 |
+| 上表 11 verb のいずれかを依頼する | **1 時間あたり 10 件**（永続スライディングウィンドウ。設定上限 60）。1 度に 1 件ずつ・1 run 最大 10 件 |
 | `apply-compose` で 4 つの allowlist サービスを再作成する | すでに Tier 1。イメージ・compose 定義は PR レビュー/マージ済みの内容（bot はそれを変えられない: `/home/shugo` は読めない） |
 | `sync-hardshell` で本番ツリーを `origin/main` の fast-forward に進める | main のみ・ff のみ・自動ロールバック。**信頼の根は main への merge（ブランチ保護とレビュー）** であり、bot が merge できないことが前提 |
 | `apply-monitoring` で、merge 済みのスクリプトを root で再実行する | 上と同じ。merge 済みコードしか動かない。スクリプトと `/` までの全親ディレクトリが root/shugo 所有・非 symlink・非 group/other 書込でなければ実行しない（下の **shugo ツリー依存**） |
 | hardshell-* タイマー/サービスの start/restart | 2 つのタイマーと 2 つのサービスのみ。多数回の restart による負荷は 10 件/時間で頭打ち |
 | `restart-container` で postiz を再起動する | allowlist の 1 コンテナ・**24 時間に 1 回**（`cooldowns.json`、失敗しても消費）。最悪でも 1 日 1 回、投稿処理が 1〜2 分止まる（Temporal が再試行） |
 | `runner-prune` で runner の古いディレクトリを消す | 固定の 4 種類のパスだけ・24 時間に 1 回・runner アイドル時のみ・削除は runner-user 権限（root では消さない）・7 日分のバックアップあり。現行 externals・`bin.*`・`_work/<repo>` は対象外 |
+| `install-wheel` で venv を作り直す | 引数なし。**merge 済みの `main` の HEAD しか入らない**（ツリーが汚れている・別ブランチ・`origin/main` に無いコミットなら拒否）。最悪でも「main の最新コードを今すぐ入れる」だけで、30 分に 1 回。信頼の根は `sync-hardshell` と同じく main への merge |
 | 結果ファイル（redact 済み・末尾）の読み取り | wrapper 出力の末尾のみ（`sync-hardshell`/`apply-monitoring` は 500 文字、他は 2000 文字）。全文は root 専用の監査ログ。結果には `log_ref` だけ返す。秘密は best-effort で伏字化（4.4） |
 
 **shugo ツリー依存（信頼の前提）**: `apply-monitoring.sh` は `shugo` 所有のツリー（`/home/shugo/hardshell`）にあり、root が実行する。
@@ -200,6 +202,83 @@ security-check-vps bot が reports/ から行う。`runner-prune` が「消す�
 **ユニット側の追加権限**（`hardshell-opsd.service`）: `ReadWritePaths` に `/home/runner-user/actions-runner` と
 `/var/backups/hardshell`（tmpfiles で root 0700、7 日で掃除）。capability は増やしていない（runner-user への切り替えは
 既存の `CAP_SETUID/SETGID`、docker.sock は既存の AF_UNIX）。
+
+### 4.8 `install-wheel`: venv の更新（Tier 0 PR、オーナーレビュー対象）
+
+**なぜ**: `hardshell-auto-sync` は本番ツリー `/home/shugo/hardshell` を fast-forward するが、ジョブ・イベントコア・opsd が
+実際に動かすのは `/opt/hardshell-executor/venv` の sha256 固定 wheel。更新する verb が無く、merge 済みの修正（#152、#157）が
+数日入らなかった。
+
+**流れ**（`operations/opsd/opsd-install-wheel.sh`）:
+
+1. opsd（サンドボックス内）はツリーに触らず、`systemd-run --wait --pipe` で一時ユニット `hardshell-install-wheel-<stamp>`
+   （root、**IP ネットワークなし**、`RuntimeMaxSec=840` < verb の 900 s、`ProtectHome=read-only`）を起動する。opsd 内では
+   `setpriv` が EPERM になる（`runner-prune` と同じ理由）ので、ツリー所有者としての処理はすべてこのユニットで行う。
+2. ツリー所有者として検査: ブランチ `main`、追跡ファイルの変更なし（`git status --porcelain --untracked-files=no`）、
+   HEAD が `refs/remotes/origin/main` に含まれる。どれかが外れれば `refused`（`tree_dirty` / `not_on_main` /
+   `head_not_on_origin_main` / `tree_missing` / `no_head`）で何もしない（exit 2）。
+3. HEAD の sha を `git archive` して **root 所有のディレクトリに展開**（未追跡ファイルは入らない。以降 root が実行するもの
+   ＝インストーラと uv.lock 変換はこのコピーから。ツリーのファイルは root で実行しない）。
+4. 依存: root がそのコピーの `uv.lock` を `operations/opsd/uv-lock-export.py` でハッシュ固定の requirements に変換
+   （runtime のみ・dev 除外・marker 評価・wheel のハッシュだけ。解決はしない。候補が無い/複数/レジストリ外/wheel 無しなら中止）。
+5. ビルド: 別の一時ユニットで**ツリー所有者として**（root ではない。`ProtectSystem=strict`、書込みは作業ディレクトリの `out/` だけ、
+   ネットワークは PyPI 用に可）。`install-wheel-build-requirements.txt`（hatchling と依存をバージョン + sha256 で固定）と
+   手順 4 の依存 wheel を `pip download --require-hashes --only-binary=:all: --no-deps` で取り、`pip wheel --no-index --no-deps`
+   でオフラインに wheel を作る。
+6. root が wheel を root 所有ファイルにコピーしてその sha256 を取り、依存 wheel も root 所有ディレクトリへ。
+   `install-hardshell-executor.sh --dry-run --wheel … --wheel-sha256 … --source-commit … --deps-requirements … --deps-dir …`、
+   成功したら同じ引数で本番。依存は `pip install --no-index --find-links <dir> --require-hashes --only-binary=:all: --no-deps`
+   （pip が全ファイルのハッシュを照合）で wheel より先に入れる。失敗はその段階名（`dry_run_failed` / `install_failed`）で止まる。
+7. スモーク（`import hardshell.cli, hardshell.opsq.runner, hardshell.eventcore.core` と `hardshell --help`）。入れた wheel を
+   `/var/lib/hardshell-install-wheel/wheels/<sha256>/<元のファイル名>`（root 0600、新しい 3 つ。pip はファイル名を変えた wheel を拒否するので名前はそのまま）に残す。受領書は `…/last.json`。
+8. `hardshell-events.timer` が有効なら、走っている tick の終了を待って（切らない、最大 120 s）新しいコードで 1 tick
+   `systemctl start hardshell-events.service`（`events_tick`: `ok` / `failed` / `busy` / `skipped_timer_disabled`）。
+9. opsd 自身: 依頼したのは今走っているこの run なので、ここで再起動すると結果ファイルを失う。そこで成功時だけ
+   `systemd-run --no-block` で別ユニット `hardshell-install-wheel-restart-<stamp>` を予約し、**この run が終わって結果を書いた後**
+   （`hardshell-opsd.service` が inactive になるまで最大 2700 s 待つ）、キューが有効なら `systemctl start --no-block hardshell-opsd.service`
+   を 1 回（新しいコードで起動することの確認。oneshot なので次の起動から常に新しい venv を使う）。結果は
+   `/var/lib/hardshell-install-wheel/last-opsd-restart.json` と journal。
+
+**結果**: `output_tail` の最後の `REPORT {json}` 行に `git_commit`、`wheel`、`wheel_sha256`、`deps_sha256`、`deps_pinned`、
+`installed_at`、`events_tick`、`opsd_restart`（`scheduled` / `schedule_failed` / `not_scheduled`）、失敗時は `stage` と `reason`。
+venv 側にも `/opt/hardshell-executor/installed-wheel.json`（wheel、sha256、commit、deps_sha256、時刻）が残り、share-report が
+`version.json` の `executor_wheel` と `hardshell_executor_wheel_code_drift` に出す（アラート `HardshellExecutorWheelDrift`）。
+
+```bash
+hardshell ops request install-wheel --reason "deploy #157" --ref "PR #157"
+hardshell ops result <id> | jq -r .output_tail | grep '^REPORT ' | sed 's/^REPORT //' | jq .
+jq .executor_wheel /var/lib/hardshell-shared/version.json
+```
+
+**広がる権限（オーナー判断）**: これまで opsd が root で起こせたのは固定の wrapper・systemctl・helper だけだった。この verb で
+opsd は **サンドボックス外の root 一時ユニット**を起動し、そこで (a) 本番ツリーの merge 済みコミットからビルドしたコードを
+root 所有 venv（opsd・executor・broker・イベントコアが root/専用ユーザーで動かすコード）に入れ、(b) そのコミットの
+`install-hardshell-executor.sh` を root で実行する（ユニット・sysusers・tmpfiles の再適用を含む）。信頼の根は
+`apply-monitoring` / `sync-hardshell` と同じく **main への merge**（＋本番ツリー所有者）。bot が選べるのは「今の main を入れるか」だけ。
+
+**残るリスクと割り切り**:
+
+- ビルドは PyPI からのダウンロードを含む（ツリー所有者、サンドボックス内）。取るファイルはすべて sha256 固定なので、改ざんは
+  pip が拒否する。PyPI が落ちていれば `build_failed` で何も変わらない。
+- `pip install --force-reinstall` は opsd の run が動いている venv を置き換える。runner は必要なモジュールを起動時に読み込み済みで、
+  この run の残り（結果の書込み）は影響を受けないが、同じ run の後続リクエストは新旧混在になりうる（次の run からは新しいコード）。
+- uv.lock に無いパッケージが venv に残っていても消さない（`pip install` は追加・更新だけ）。
+- `hardshell-executor.service`（常駐）は再起動しない。新しいコードは次回の起動から。必要ならオーナーが
+  `sudo systemctl restart hardshell-executor.service`。
+- `/usr/local/libexec/hardshell` の `share-report` や opsd helper 自身はこの verb では更新しない（それぞれ
+  `grant-orca-readonly.sh` / `install-hardshell-opsd.sh`、collector は既存の `apply-monitoring` verb）。
+
+**ロールバック**（オーナー、root）:
+
+```bash
+sudo ls -t /var/lib/hardshell-install-wheel/wheels/
+W=/var/lib/hardshell-install-wheel/wheels/<sha256>/hardshell-0.1.0-py3-none-any.whl
+sudo operations/install-hardshell-executor.sh --dry-run --wheel "$W" --wheel-sha256 <sha256>
+sudo operations/install-hardshell-executor.sh --wheel "$W" --wheel-sha256 <sha256>
+```
+
+verb を止めるだけなら Stop Switch（5 章）。verb 自体を外すのはコード変更（`VERBS` から削除）と
+`sudo rm -f /usr/local/libexec/hardshell/opsd-install-wheel`（helper が無ければ runner は `executable_untrusted` で拒否する）。
 
 ## 5. Stop Switch（Shugo が止める方法）
 

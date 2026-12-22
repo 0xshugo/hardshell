@@ -87,6 +87,7 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [HardshellAIMonthlyBudgetExhausted](#hardshellaimonthlybudgetexhausted) | warning | hardshell_alerts | Shugo（上限の判断）/ 待つ | 0 / 0–2 |
 | [HardshellAIDailyBudgetShort](#hardshellaidailybudgetshort) | warning | hardshell_alerts | bot（調査）→ Shugo | 0 / 0–2 |
 | [HardshellSharedStale](#hardshellsharedstale) | warning | hardshell_alerts | Shugo sudo | 0 / 2 |
+| [HardshellExecutorWheelDrift](#hardshellexecutorwheeldrift) | warning | hardshell_alerts | bot（`install-wheel` を依頼）/ Shugo（ツリーの修復） | 0 / 1 |
 | [HardshellFeedGaps](#hardshellfeedgaps) | warning | hardshell_alerts | bot（PR）→ あらもと | 0 / 0–1 |
 | [HardshellCoverageGapsGrowing](#hardshellcoveragegapsgrowing) | warning | hardshell_alerts | Shugo sudo（プレイブック） | 0 / 2 |
 | [HardshellScanStale](#hardshellscanstale) | warning | hardshell_alerts | Shugo sudo | 0 / 2 |
@@ -254,6 +255,21 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **修正**: ヘルパ・drop-in の再導入（`sudo operations/grant-orca-readonly.sh`、`daemon-reload`）と `journalctl -u hardshell-watch.service -n 50` は Shugo。watch の失敗原因が実装なら bot が PR。
 - **Tier**: 0 / 2
 - **誤検知**: Pushgateway を再作成して永続化が無いと系列が消えるだけで発火はしない（古い値が残る場合のみ発火）。daily は元レポートの mtime で判定するため、cron の daily が 30 時間止まると `HardshellScanStale` と同時に出る。
+
+### HardshellExecutorWheelDrift
+
+- **意味**: ジョブ・イベントコア・opsd が動かす `/opt/hardshell-executor/venv` のコードが、本番ツリーの HEAD より 24 時間以上古い（`src/` か `pyproject.toml` に差がある）か、入っている commit が分からない。merge 済みの修正が実際には動いていない。
+- **診断**:
+  ```bash
+  jq '.executor_wheel, .git_commit, .git_branch, .git_dirty' /var/lib/hardshell-shared/version.json
+  pq 'hardshell_executor_wheel_code_drift'
+  hardshell ops verbs | jq '.["install-wheel"]'
+  ```
+  `drift_reason` が `code_changed` なら更新漏れ。`not_recorded` / `commit_unknown` は手で `--source-commit` 無しに入れた（または受領書が無い）venv、`commit_not_in_tree` はツリーに無い commit から入れた venv。
+- **原因**: venv を更新する経路が `install-wheel` か手作業しかない（`hardshell-auto-sync` はツリーだけ進める）。`install-wheel` が拒否・失敗している（ツリーが dirty / main 以外 / `origin/main` に無い、PyPI 障害で `build_failed`）。
+- **修正**: bot が `hardshell ops request install-wheel --reason … --ref …` を依頼し、結果の `REPORT` 行（`git_commit`・`wheel_sha256`・`stage`）を確認する。`refused` ならツリーの状態を直すのは Shugo（Tier 2 のまま）。手で入れる場合は `docs/ops/ops-request-queue.md` 4.8 のロールバック手順と同じコマンドに `--source-commit` を付ける。
+- **Tier**: 0 / 1
+- **誤検知**: docs・tests だけの commit では発火しない。受領書の導入前（この PR の適用前）の venv は `not_recorded` で 24 時間後に発火する。初回の `install-wheel` で消える。
 
 ### HardshellFeedGaps
 
