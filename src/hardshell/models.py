@@ -180,28 +180,36 @@ class ScanSummary(BaseModel):
         )
 
 
-# Scanners that look for known vulnerabilities. Without one of them, "0 vulnerabilities" and
-# "0 exploited" say nothing: the default scan (``system``) checks settings only.
+# Scanners that look for known vulnerabilities.
 VULNERABILITY_SCANNERS = frozenset({"trivy", "trivy-image", "grype"})
+
+# The ones that look at the packages of the host itself. Without one of them, "0 vulnerabilities"
+# and "0 exploited" say nothing: ``system`` checks settings and ``trivy-image`` containers only.
+HOST_VULNERABILITY_SCANNERS = frozenset({"trivy", "grype"})
+
+# ``Finding.metadata`` key of a vulnerability whose severity the scanner did not know. It is shown
+# as info, but it may be critical, so it leaves "0 critical" unverified.
+SEVERITY_UNKNOWN = "severity_unknown"
 
 
 def scanner_outcomes(status: object, evidence: object = None) -> tuple[set[str], set[str]]:
     """``(completed, incomplete)`` scanner names of a scan report.
 
-    A scanner that ran without an error may still have covered only part of its target. It says
-    so in ``scanner_evidence[name]["coverage"]``: ``partial`` counts as incomplete, ``none``
-    (there was nothing to check) as neither, and ``complete`` or no word as completed.
+    Ending without an error is not evidence that a scanner looked at its whole target. Only
+    ``scanner_evidence[name]["coverage"] == "complete"`` is, and the scanner writes that word
+    after it saw proof in its own output. ``none`` (there was nothing to check) counts as neither;
+    ``partial``, any other value and no word at all count as incomplete.
     """
     completed: set[str] = set()
     incomplete: set[str] = set()
     evidence = evidence if isinstance(evidence, dict) else {}
     for name, state in status.items() if isinstance(status, dict) else ():
         own = evidence.get(name)
-        coverage = own.get("coverage", "complete") if isinstance(own, dict) else "complete"
-        if state != "ok" or coverage not in ("complete", "none"):
-            incomplete.add(name)
-        elif coverage == "complete":
+        coverage = own.get("coverage") if isinstance(own, dict) else None
+        if state == "ok" and coverage == "complete":
             completed.add(name)
+        elif state != "ok" or coverage != "none":
+            incomplete.add(name)
     return completed, incomplete
 
 
@@ -221,8 +229,8 @@ class ScanResult(BaseModel):
     kev_checked: bool = Field(
         default=False,
         description=(
-            "A vulnerability scanner completed, and every vulnerability it found has a CVE id "
-            "that was matched against a valid CISA KEV catalog (--enrich)"
+            "trivy or grype checked all OS packages of the host, and every vulnerability found "
+            "has a CVE id that was matched against a valid CISA KEV catalog (--enrich)"
         ),
     )
 

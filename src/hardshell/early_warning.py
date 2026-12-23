@@ -675,6 +675,42 @@ def _exposure_context(
     return context
 
 
+HOST_PROC = Path("/proc")
+CONTAINER_MARKERS = (Path("/.dockerenv"), Path("/run/.containerenv"))
+CONTAINER_CGROUP = re.compile(r"docker|containerd|kubepods|libpod|crio|lxc|machine\.slice")
+
+
+def _host_runtime_gaps() -> list[dict]:
+    """nginx and php-fpm that run directly on the host. Their versions are not read here.
+
+    A product is left out only when the process list was readable in full and it is not in it.
+    ``blocks_status: false`` keeps these gaps listed without changing the watch exit code.
+    """
+    seen = {"nginx": False, "php": False}
+    try:
+        complete = (HOST_PROC / "1" / "comm").exists() and not any(
+            marker.exists() for marker in CONTAINER_MARKERS
+        )
+        pids = [path for path in HOST_PROC.iterdir() if path.name.isdigit()]
+    except OSError:
+        complete, pids = False, []
+    for pid in pids:
+        try:
+            command = (pid / "comm").read_text(errors="replace").strip()
+            product = "php" if command.startswith("php") else command
+            if product in seen and not CONTAINER_CGROUP.search((pid / "cgroup").read_text()):
+                seen[product] = True
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # the process ended meanwhile
+        except OSError:
+            complete = False
+    return [
+        {"asset_id": "host", "reason": f"{product}_runtime_unverified", "blocks_status": False}
+        for product, running in seen.items()
+        if running or not complete
+    ]
+
+
 def collect_inventory(
     budget_seconds: float = 180.0,
     max_workers: int = 4,
@@ -727,6 +763,7 @@ def collect_inventory(
             assets.extend(found_assets)
             gaps.extend(found_gaps)
             php_excluded.extend(found_excluded)
+    gaps.extend(_host_runtime_gaps())
     nginx_assets = [a for a in assets if a.get("product") == "nginx"]
     proxies = _running_proxies(rows) if any(a.get("coolify") for a in nginx_assets) else []
     for asset in nginx_assets:
@@ -742,7 +779,8 @@ def collect_inventory(
             "php from image PHP_VERSION env or php on PATH, only where image metadata "
             "signals PHP (env, entrypoint/cmd, labels, apache hint, config include); "
             "Coolify recreate image via labels; "
-            "host and embedded unverified runtimes remain coverage gaps"
+            "nginx and php-fpm processes of the host (version not read) and embedded "
+            "unverified runtimes remain coverage gaps"
         ),
     }
 
@@ -886,12 +924,17 @@ class _ImageScanEvidence:
             return None
         evidence = (report.get("scanner_evidence") or {}).get("trivy-image") or {}
         listed = {i for i in evidence.get("scanned_image_ids") or [] if isinstance(i, str)}
+        incomplete = {
+            row.get("image_id")
+            for row in evidence.get("incomplete") or []
+            if isinstance(row, dict) and isinstance(row.get("image_id"), str)
+        }
         for finding in report.get("findings") or []:
             self.add(finding)
         return {
             "source": source,
             "scanned_at": report.get("timestamp"),
-            "scanned_image_ids": listed | self.scanned,
+            "scanned_image_ids": (listed | self.scanned) - incomplete,
             "packages": self.packages,
             "findings": self.findings,
         }
@@ -901,7 +944,8 @@ def image_scan_evidence(report: dict | None, source: str | None = None) -> dict 
     """Distro nginx evidence from a weekly scan report's ``trivy-image`` findings.
 
     Returns ``None`` when the report has no successful trivy-image run. Otherwise:
-    ``scanned_image_ids`` (positive proof of a scan: evidence list or any finding),
+    ``scanned_image_ids`` (positive proof of a scan: evidence list or any finding,
+    without images whose OS packages were not proven to be checked),
     ``packages`` (image ID -> distro nginx package -> installed version) and ``findings``
     (image ID -> CVE -> package rows). Only Debian/Ubuntu OS-package findings count.
     """

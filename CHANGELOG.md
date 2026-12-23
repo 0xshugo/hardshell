@@ -15,10 +15,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   would be sent without using the network. The licence key is read from a private file or standard
   input, never from an argument; the destination is fixed and redirects are refused. Exit codes:
   1 temporary, 2 action needed, 3 report missing, broken or older than 24 hours. A zero is sent
-  only when it was verified: when no vulnerability scanner (`trivy`, `grype`, `trivy-image`)
-  finished, after an incomplete scan, or without matching against CISA KEV, it is sent as `null`
-  ("not verified"), and `completed_scanners` names what did finish. The default scan is `system`
-  only and therefore never "verified". One command at a time uses the state directory, so a
+  only when it was verified: unless `trivy` or `grype` finished checking the OS packages of the
+  host, after an incomplete scan, with a vulnerability of unknown severity, or without matching
+  against CISA KEV, it is sent as `null` ("not verified"), and `completed_scanners` names what
+  did finish. The default scan is `system` only and therefore never "verified". One command at a time uses the state directory, so a
   running `send` cannot write back what `deactivate` or `activate` replaced. `--remediation-dir`
   names the receipts folder. `deactivate` deletes the key and registration from the machine and
   lists what the server keeps. Example units `hardshell-guardian.*` (send every 15 minutes) and
@@ -26,10 +26,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   Trivy), not yet run on a real server, and `docs/guardian.md`. No new dependency.
 - **`kev_checked` in the scan report** (2026-12-23): `true` when `--enrich` really matched the
   findings against a valid CISA KEV catalog, so "none exploited" and "not checked" can be told
-  apart. An empty or malformed catalog, a scan without a finished vulnerability scanner and a
-  vulnerability without a CVE number (GHSA only) count as not checked. The default free scan is
-  unchanged.
-
+  apart. An empty or malformed catalog, a scan in which neither `trivy` nor `grype` finished the
+  host and a vulnerability without a CVE number (GHSA only) count as not checked. The default
+  free scan is unchanged.
+- **`coverage` in `scanner_evidence`** (2026-12-23): a scanner says `complete` only with evidence
+  that it looked. Everything else is `partial` with the reason: an OS that is unknown, out of
+  support or without checked packages (`trivy`, `trivy-image`, `grype`), a system setting that
+  could not be read (`system`), a report that is old or cut off (`lynis`). nginx or PHP running
+  on the host itself, which early warning does not inspect, is now listed in `coverage_gaps`.
+  Exit codes of `scan` and `watch` are unchanged by these.
 - **opsd verb `install-wheel`** (2026-12-23, Tier 0 PR, owner review: it widens what opsd can
   do as root): rebuilds `/opt/hardshell-executor/venv` from the production tree at HEAD, only
   when the tree is on `main`, has no tracked change and HEAD is in `origin/main`. The helper
@@ -52,6 +57,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   `coverage` (`complete`, `partial`, `none`) for `trivy`, `trivy-image`, `grype`, `nuclei`, `ssl`
   and `runtime-eol`, for example when Trivy does not recognise the operating system. The default
   scan (`system`) is unchanged.
+- README and roadmap: the paid version is in preparation and new purchases are paused, as on the
+  product page.
 
 ### Removed
 

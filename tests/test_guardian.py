@@ -29,6 +29,7 @@ KEY = "HS-SOLO-ABCD-EFGH-JKLM-NPQR"
 MARK = "ZZmarkerZZ"
 START = 1_900_000_000
 DAY = 86400
+COMPLETE = {"coverage": "complete"}
 
 
 class FakeTransport(httpx.BaseTransport):
@@ -122,6 +123,7 @@ def clean_scan(now=START):
         "findings": [],
         "status": "complete",
         "scanner_status": {"system": "ok", "trivy": "ok"},
+        "scanner_evidence": {"system": COMPLETE, "trivy": COMPLETE},
         "kev_checked": True,
     }
 
@@ -418,12 +420,15 @@ def test_a_clean_and_matched_scan_sends_real_zeros(registered):
     assert payload["early_warning"]["coverage_gaps_total"] == 0
 
 
-def scan_for_real(machine, *args, installed=("system",), findings=(), exit_code=0):
+def scan_for_real(
+    machine, *args, installed=("system",), findings=(), exit_code=0, evidence=COMPLETE
+):
     """Run `hardshell scan` with fake scanners and leave its report for `send`."""
 
     def scanner(name):
         found = [f for f in findings if f.scanner == name]
-        return type("Fake", (), {"name": name, "scan": AsyncMock(return_value=found)})()
+        fields = {"name": name, "scan": AsyncMock(return_value=found), "evidence": evidence}
+        return type("Fake", (), fields)()
 
     machine.server.now = int(time.time())
     machine.report()
@@ -510,17 +515,21 @@ def test_scan_all_names_the_scanners_that_are_not_installed(
 @pytest.mark.parametrize(
     "status, evidence, completed, failed, word",
     [
-        ({"trivy-image": "ok"}, {}, ["trivy-image"], [], "complete"),
+        ({"trivy": "ok"}, {"trivy": COMPLETE}, ["trivy"], [], "complete"),
+        ({"grype": "ok"}, {"grype": COMPLETE}, ["grype"], [], "complete"),
+        ({"trivy": "ok"}, {}, [], ["trivy"], "partial"),
+        # Containers only: finished, but it says nothing about the packages of the host.
+        ({"trivy-image": "ok"}, {"trivy-image": COMPLETE}, ["trivy-image"], [], "complete"),
         ({"trivy-image": "ok"}, {"trivy-image": {"coverage": "none"}}, [], [], "unverified"),
         (
             {"system": "ok", "trivy": "ok"},
-            {"trivy": {"coverage": "partial"}},
+            {"system": COMPLETE, "trivy": {"coverage": "partial"}},
             ["system"],
             ["trivy"],
             "partial",
         ),
-        ({"grype": "ok", "trivy": "failed"}, {}, ["grype"], ["trivy"], "partial"),
-        ({MARK: "ok"}, {}, ["other"], [], "complete"),
+        ({"grype": "ok", "trivy": "failed"}, {"grype": COMPLETE}, ["grype"], ["trivy"], "partial"),
+        ({MARK: "ok"}, {MARK: COMPLETE}, ["other"], [], "complete"),
         ({"trivy": "ok"}, {"trivy": {"coverage": MARK}}, [], ["trivy"], "partial"),
     ],
 )
@@ -529,7 +538,7 @@ def test_completed_scanners(registered, status, evidence, completed, failed, wor
     scan = payload["scan"]
     assert (scan["completed_scanners"], scan["failed_scanners"]) == (completed, failed)
     assert scan["status"] == word
-    sure = completed == ["trivy-image"]
+    sure = word == "complete" and completed[0] in ("trivy", "grype")
     assert scan["counts"]["critical"] == (0 if sure else None)
     assert payload["overall_status"] == ("verified" if sure else "partial_verified")
 
@@ -601,6 +610,7 @@ async def test_report_of_the_real_scan_says_whether_matching_was_done(
 
     class Scanner:
         name = "trivy"
+        evidence = COMPLETE
 
         async def scan(self, _cfg):
             common = {"scanner": "trivy", "title": "t", "affected": "a"}

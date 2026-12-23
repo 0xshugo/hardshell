@@ -8,14 +8,13 @@ import re
 import shutil
 
 from hardshell.config import ScanConfig
-from hardshell.models import Finding, Severity
+from hardshell.models import SEVERITY_UNKNOWN, Finding, Severity
 
 SEVERITY_MAP = {
     "CRITICAL": Severity.CRITICAL,
     "HIGH": Severity.HIGH,
     "MEDIUM": Severity.MEDIUM,
     "LOW": Severity.LOW,
-    "UNKNOWN": Severity.INFO,
 }
 
 
@@ -187,21 +186,39 @@ def parse_report(raw: str) -> list[dict]:
     return load_report(raw)["Results"]
 
 
-def host_coverage(report: dict, target: str) -> dict[str, object]:
-    """Whether the report covers the whole host, for ``scanner_evidence``.
+def _name(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
-    Trivy exits 0 also when it looked at one folder only, did not recognise the OS (its packages
-    are then not checked) or knows no current advisories for it (end of support).
+
+def os_packages_gap(report: dict) -> str | None:
+    """Why the report does not prove that the OS packages were checked; ``None`` when it does.
+
+    Trivy exits 0 also when it did not recognise the OS, has no advisories for it (Fedora: the OS
+    is named, but no result has the class ``os-pkgs``) or none that are current (end of support).
+    The proof is a supported OS plus an ``os-pkgs`` result that names at least one package.
     """
     metadata = report.get("Metadata")
     os_info = metadata.get("OS") if isinstance(metadata, dict) else None
-    gap = None
-    if target != "/":
-        gap = "target_is_not_the_host"
-    elif not isinstance(os_info, dict) or not os_info.get("Family"):
-        gap = "os_not_detected"
-    elif os_info.get("EOSL"):
-        gap = "os_out_of_support"
+    if (
+        not isinstance(os_info, dict)
+        or not _name(os_info.get("Family"))
+        or not _name(os_info.get("Name"))
+    ):
+        return "os_not_detected"
+    if os_info.get("EOSL", False) is not False:
+        return "os_out_of_support"
+    for result in report["Results"]:
+        if result.get("Class") == "os-pkgs" and any(
+            isinstance(result.get(key), list) and result[key]
+            for key in ("Packages", "Vulnerabilities")
+        ):
+            return None
+    return "os_packages_not_checked"
+
+
+def host_coverage(report: dict, target: str) -> dict[str, object]:
+    """Whether the report covers the whole host, for ``scanner_evidence``."""
+    gap = "target_is_not_the_host" if target != "/" else os_packages_gap(report)
     return {"coverage": "partial", "coverage_gap": gap} if gap else {"coverage": "complete"}
 
 
@@ -222,8 +239,11 @@ def result_findings(
         target = result.get("Target", "") or ""
         for vuln in result.get("Vulnerabilities") or []:
             cve_id = vuln.get("VulnerabilityID", "UNKNOWN")
-            sev = SEVERITY_MAP.get(vuln.get("Severity", "UNKNOWN"), Severity.INFO)
+            sev = SEVERITY_MAP.get(str(vuln.get("Severity", "UNKNOWN")))
             meta: dict[str, object] = dict(metadata or {})
+            if sev is None:
+                sev = Severity.INFO
+                meta[SEVERITY_UNKNOWN] = True
             meta["target"] = target
             if result.get("Type"):
                 meta["target_type"] = result["Type"]

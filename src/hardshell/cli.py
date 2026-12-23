@@ -16,7 +16,7 @@ from typer.core import TyperGroup
 
 from hardshell import PROCESS_STARTED, __version__
 from hardshell.config import ScanConfig, load_config
-from hardshell.models import VULNERABILITY_SCANNERS, ScanResult, ScanSummary, scanner_outcomes
+from hardshell.models import HOST_VULNERABILITY_SCANNERS, ScanResult, ScanSummary, scanner_outcomes
 
 app = typer.Typer(
     name="hardshell",
@@ -1982,7 +1982,7 @@ async def _run_scan(cfg: ScanConfig) -> None:
 
         matched = await enrich_kev(all_findings)
         completed, _ = scanner_outcomes(scanner_status, scanner_evidence)
-        kev_checked = matched and bool(completed & VULNERABILITY_SCANNERS)
+        kev_checked = matched and bool(completed & HOST_VULNERABILITY_SCANNERS)
         await enrich_epss(all_findings)
 
     from hardshell.analysis.scorer import score_findings

@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
 from hardshell.config import ScanConfig
-from hardshell.models import Finding, Severity
+from hardshell.models import SEVERITY_UNKNOWN, Finding, Severity
 from hardshell.scanners.trivy import failure_evidence
 
 SEVERITY_MAP = {
@@ -24,8 +25,11 @@ SEVERITY_MAP = {
     "Medium": Severity.MEDIUM,
     "Low": Severity.LOW,
     "Negligible": Severity.INFO,
-    "Unknown": Severity.INFO,
 }
+
+# First release that says in the report when the distribution is past its end of support.
+EOL_ALERTS_SINCE = (0, 106, 0)
+OS_PACKAGE_TYPES = frozenset({"deb", "rpm", "apk", "alpm", "portage"})
 
 
 def _parse_stamp(value: object) -> datetime | None:
@@ -52,6 +56,55 @@ def db_status(report: dict) -> dict[str, object]:
         "built": built.isoformat() if built else None,
         "schema_version": status.get("schemaVersion"),
     }
+
+
+def _reports_eol(report: dict) -> bool:
+    descriptor = report.get("descriptor")
+    version = descriptor.get("version") if isinstance(descriptor, dict) else None
+    found = re.match(r"v?(\d+)\.(\d+)\.(\d+)", version) if isinstance(version, str) else None
+    return found is not None and tuple(map(int, found.groups())) >= EOL_ALERTS_SINCE
+
+
+def _is_os_package_match(match: object) -> bool:
+    """A match of an OS package against the advisories of its distribution."""
+    if not isinstance(match, dict):
+        return False
+    artifact, vulnerability = match.get("artifact"), match.get("vulnerability")
+    return (
+        isinstance(artifact, dict)
+        and str(artifact.get("type")) in OS_PACKAGE_TYPES
+        and isinstance(vulnerability, dict)
+        and ":distro:" in str(vulnerability.get("namespace"))
+    )
+
+
+def os_packages_gap(report: dict) -> str | None:
+    """Why the report does not prove that the OS packages were checked; ``None`` when it does.
+
+    Grype lists no package that had no match, and it exits 0 also when it did not recognise the
+    distribution or has no advisories for it. The proof is a supported distribution plus at least
+    one match (ignored ones count) of an OS package against that distribution's advisories.
+    """
+    distro = report.get("distro")
+    if not isinstance(distro, dict) or not all(
+        isinstance(distro.get(key), str) and distro[key].strip() for key in ("name", "version")
+    ):
+        return "os_not_detected"
+    if not _reports_eol(report):
+        return "os_support_unknown"
+    if report.get("alertsByPackage") not in (None, [], {}):
+        return "os_out_of_support"
+    ignored = report.get("ignoredMatches")
+    matches = report["matches"] + (ignored if isinstance(ignored, list) else [])
+    if not any(_is_os_package_match(match) for match in matches):
+        return "os_packages_not_checked"
+    return None
+
+
+def _db_proven_valid(report: dict) -> bool:
+    db = report["descriptor"]["db"]
+    status = db.get("status") if isinstance(db.get("status"), dict) else db
+    return status.get("valid") is True
 
 
 class GrypeScanner:
@@ -93,10 +146,12 @@ class GrypeScanner:
                 self.evidence["db"] = db
             raise
         self.evidence = {"db": db, "matches": len(findings), "coverage": "complete"}
-        gap = "target_is_not_the_host" if config.trivy_target != "/" else None
+        gap = "target_is_not_the_host" if config.trivy_target != "/" else os_packages_gap(report)
         try:
             # With findings the report is kept, but an old DB cannot say what is missing.
             self._check_db(db, [], config.grype_db_max_age_hours)
+            if not _db_proven_valid(report):
+                gap = "scanner_db_unavailable"
         except RuntimeError as exc:
             gap = str(exc)
         if gap:
@@ -145,7 +200,7 @@ class GrypeScanner:
             vuln = match.get("vulnerability") or {}
             artifact = match.get("artifact") or {}
             cve_id = vuln.get("id", "UNKNOWN")
-            sev = SEVERITY_MAP.get(vuln.get("severity", "Unknown"), Severity.INFO)
+            sev = SEVERITY_MAP.get(str(vuln.get("severity", "Unknown")))
 
             fixed_versions = (vuln.get("fix") or {}).get("versions") or []
             locations = artifact.get("locations") or []
@@ -156,13 +211,14 @@ class GrypeScanner:
                 Finding(
                     id=cve_id,
                     scanner=self.name,
-                    severity=sev,
+                    severity=sev or Severity.INFO,
                     title=(vuln.get("description") or cve_id)[:200],
                     description=(vuln.get("description") or "")[:500],
                     affected=artifact.get("name", ""),
                     current_version=artifact.get("version"),
                     fixed_version=", ".join(fixed_versions) if fixed_versions else None,
                     location=location,
+                    metadata={} if sev else {SEVERITY_UNKNOWN: True},
                 )
             )
 

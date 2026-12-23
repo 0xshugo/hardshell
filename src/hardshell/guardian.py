@@ -30,7 +30,7 @@ from pathlib import Path
 
 import httpx
 
-from hardshell.models import VULNERABILITY_SCANNERS, scanner_outcomes
+from hardshell.models import HOST_VULNERABILITY_SCANNERS, SEVERITY_UNKNOWN, scanner_outcomes
 
 OFFICIAL_HOST = "hardshell.aoifuture.com"
 OFFICIAL_ORIGIN = f"https://{OFFICIAL_HOST}"
@@ -223,6 +223,9 @@ def _scan_section(data: dict, now: int) -> tuple[dict, bool]:
     kev_open = 0
     for finding in _dicts(data.get("findings"), option):
         severity = _known(finding.get("severity"), frozenset(SEVERITIES))
+        metadata = finding.get("metadata")
+        if isinstance(metadata, dict) and SEVERITY_UNKNOWN in metadata:
+            severity = OTHER
         counts[severity] = counts.get(severity, 0) + 1
         kev_open += finding.get("in_cisa_kev") is True
     scanners = data.get("scanner_status")
@@ -237,8 +240,8 @@ def _scan_section(data: dict, now: int) -> tuple[dict, bool]:
         status = "partial"
     else:
         status = "complete"
-    # A scan without a vulnerability scanner found no vulnerabilities because it did not look.
-    looked = not VULNERABILITY_SCANNERS.isdisjoint(completed)
+    # Without a check of the host's packages, no findings only means that nobody looked.
+    looked = not HOST_VULNERABILITY_SCANNERS.isdisjoint(completed)
     clean = status == "complete" and looked and OTHER not in counts
     kev_checked = data.get("kev_checked") is True and looked
     section = {

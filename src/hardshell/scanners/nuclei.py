@@ -8,7 +8,7 @@ import shutil
 from urllib.parse import urlparse
 
 from hardshell.config import ScanConfig
-from hardshell.models import Finding, Severity
+from hardshell.models import SEVERITY_UNKNOWN, Finding, Severity
 from hardshell.scanners.trivy import failure_evidence
 
 SEVERITY_MAP = {
@@ -17,7 +17,6 @@ SEVERITY_MAP = {
     "medium": Severity.MEDIUM,
     "low": Severity.LOW,
     "info": Severity.INFO,
-    "unknown": Severity.INFO,
 }
 
 
@@ -93,7 +92,7 @@ class NucleiScanner:
 
             info = data.get("info", {})
             template_id = data.get("template-id", "unknown")
-            sev = SEVERITY_MAP.get(info.get("severity", "unknown"), Severity.INFO)
+            sev = SEVERITY_MAP.get(info.get("severity", "unknown"))
 
             # Extract CVE references if available
             refs = info.get("reference", [])
@@ -104,11 +103,12 @@ class NucleiScanner:
                 Finding(
                     id=finding_id,
                     scanner=self.name,
-                    severity=sev,
+                    severity=sev or Severity.INFO,
                     title=info.get("name", template_id),
                     description=info.get("description", "")[:500],
                     affected=data.get("matched-at", data.get("host", "")),
                     remediation=info.get("remediation"),
+                    metadata={} if sev else {SEVERITY_UNKNOWN: True},
                 )
             )
 

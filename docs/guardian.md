@@ -1,5 +1,9 @@
 # Hardshell Guardian（有料版）の使い方
 
+> 有料版は**準備中**で、新しい購入は止めています。先行利用の申し込みは
+> <https://aoifuture.com/contact?topic=hardshell-early-access> で受け付けています。
+> 以下は、ライセンスキーを受け取った人のための手順です。
+
 有料版でできることは次の3つです。
 
 1. **登録**: 受け取ったライセンスキーで、このマシンを登録する
@@ -15,10 +19,15 @@
 - ライセンスキー（`HS-` で始まる文字列）
 - 脆弱性を調べるツール（標準は [Trivy](https://github.com/aquasecurity/trivy)）
 - 24時間以内の点検結果2つ
+- 総合判定を `verified` にしたいときは Docker（理由は次の「`verified` になる条件」）
+
+点検結果には、見つかった弱点の一覧が入ります。同じサーバーのほかの利用者に読まれないように、
+**root だけが読めるフォルダ**を先に作り、その中に書きます。
 
 ```bash
-sudo /opt/hardshell/venv/bin/hardshell scan --scanner system,trivy --enrich --format json --output scan.json
-sudo /opt/hardshell/venv/bin/hardshell watch --output early-warning.json
+sudo install -d -m 0700 -o root -g root /var/lib/hardshell
+sudo /opt/hardshell/venv/bin/hardshell scan --scanner system,trivy --enrich --format json --output /var/lib/hardshell/scan.json
+sudo /opt/hardshell/venv/bin/hardshell watch --output /var/lib/hardshell/early-warning.json
 ```
 
 **`hardshell scan` の既定は `system` だけで、脆弱性は調べません。** `system` が見るのは SSH や
@@ -27,16 +36,38 @@ sudo /opt/hardshell/venv/bin/hardshell watch --output early-warning.json
 
 | 名前 | 調べるもの | 入れるもの |
 |---|---|---|
-| `trivy`（標準） | サーバー本体のパッケージとライブラリ | Trivy。[公式の手順](https://github.com/aquasecurity/trivy#get-trivy)で入れる |
-| `grype` | 同上 | Grype。[公式の手順](https://github.com/anchore/grype#installation)で入れる |
+| `trivy`（標準） | サーバー本体のパッケージとライブラリ | Trivy 0.67 以降。[公式の手順](https://github.com/aquasecurity/trivy#get-trivy)で入れる |
+| `grype` | 同上 | Grype 0.106 以降。[公式の手順](https://github.com/anchore/grype#installation)で入れる |
 | `trivy-image` | Docker で動いているコンテナ（サーバー本体は見ません） | Trivy と Docker |
 
 入ったかどうかは `trivy --version` で分かります。root で点検するので、root から見える場所
-（`/usr/bin` や `/usr/local/bin`）に入れてください。コンテナも使っているなら
-`--scanner system,trivy,trivy-image` とします。
+（`/usr/bin` や `/usr/local/bin`）に入れてください。**`system,trivy` はコンテナの中を見ません。**
+コンテナも使っているなら `--scanner system,trivy,trivy-image` とします。
 
-このうち1つも正常に終わっていないときは、脆弱性を調べていないので、重大度別の件数と、悪用が
-確認された件数の0は「未確認」として送り、総合判定は `verified` になりません。
+`trivy` か `grype` が、サーバー本体の OS のパッケージまで調べ終えていないときは、重大度別の件数と、
+悪用が確認された件数の0は「未確認」として送り、総合判定は `verified` になりません。
+`trivy-image` だけでは、サーバー本体を調べたことになりません。
+
+### `verified` になる条件
+
+調べた証拠が結果に残っているものだけを「終わった」と数えます。次のときは「一部だけ」の扱いです。
+
+- **Docker がない**: `hardshell watch` が動いているコンテナを確かめられないので、`verified` には
+  なりません。
+- **OS に対応していない**: Trivy が OS の名前だけを読み、パッケージを照合していないとき
+  （Fedora など）。
+- **サポートが切れた OS、またはイメージ**: 新しい脆弱性の情報が出ないので、0件とは言えません。
+- **OS のパッケージがないイメージ**（1つのプログラムだけを入れたものなど）: `trivy-image` は
+  一部だけの扱いになります。
+- **ツールが古い**: Trivy 0.67 より前と Grype 0.106 より前は、必要な証拠を出さないことがあります。
+- **Grype が OS のパッケージで1件も照合しなかった**: 調べて0件だったのか、調べていないのかを
+  結果から区別できません。0件を確かめるには Trivy を使ってください。
+- **重大度が分からない脆弱性がある**: 1件でもあれば、ほかの重大度の0は「未確認」になります。
+- **`system` が設定の一部を読めなかった**: `ss` がない、`apt` も `dnf` もない、設定ファイルを
+  読めないときなど。Docker や fail2ban を入れていないことは、これに当たりません。
+- **nginx や PHP がコンテナではなくサーバー本体で動いている**: `hardshell watch` はその版を
+  確かめないので、点検できなかった件数に数えます。
+- **`lynis` の結果が今回のものでない、または途中で終わっている**。
 
 **点検は12時間ごとに、`--enrich` を付けて行うのが標準です。**
 
@@ -51,7 +82,7 @@ sudo /opt/hardshell/venv/bin/hardshell watch --output early-warning.json
   - コマンドの書き方が違う: 点検は始まらず、結果も保存されません。ファイルの時刻を見て、
     新しい結果ができたか確かめてください。
 
-## 1. 保存場所を作る
+## 1. 登録の保存場所を作る
 
 専用の利用者と、その利用者だけが読めるフォルダを作ります。
 
@@ -66,7 +97,8 @@ sudo install -d -m 0700 -o hardshell-guardian -g hardshell-guardian /etc/hardshe
 `--dry-run` は通信をしません。送る内容を全部表示します。登録の前でも使えます。
 
 ```bash
-hardshell guardian send --scan scan.json --early-warning early-warning.json --dry-run
+sudo /opt/hardshell/venv/bin/hardshell guardian send \
+  --scan /var/lib/hardshell/scan.json --early-warning /var/lib/hardshell/early-warning.json --dry-run
 ```
 
 キーと認証用の文字列は `(not shown)` と表示します。登録前や、別の利用者で実行したときは、
@@ -89,17 +121,24 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian activate \
 
 ## 4. 送信して、証明ページを公開する
 
+送信は `hardshell-guardian` で動くので、元のファイルの権限は変えずに、この利用者だけが読める複製を
+渡します。
+
 ```bash
+sudo install -d -m 0700 -o hardshell-guardian -g hardshell-guardian /var/lib/hardshell-guardian
+sudo install -m 0600 -o hardshell-guardian -g hardshell-guardian \
+  /var/lib/hardshell/scan.json /var/lib/hardshell/early-warning.json /var/lib/hardshell-guardian/
 sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian send \
-  --scan <scan.json> --early-warning <early-warning.json> --slug my-server
+  --scan /var/lib/hardshell-guardian/scan.json \
+  --early-warning /var/lib/hardshell-guardian/early-warning.json --slug my-server
+sudo rm /var/lib/hardshell-guardian/scan.json /var/lib/hardshell-guardian/early-warning.json
 ```
 
 `--slug` は公開名です（英小文字・数字・`-`、3〜63文字）。**`--slug` を一度付けると、
 `https://hardshell.aoifuture.com/trust/<公開名>` で誰でも見られるようになります。**
 付けるまで証明ページはできません。公開名は保存され、次からは付けなくても同じ名前で送ります。
 
-2つのファイルは `hardshell-guardian` が読める必要があります。次の systemd の例では、root が
-複製を渡すので、元のファイルの権限を変えずに済みます。
+次の systemd の例は、この複製を毎回自動で作って消します。
 
 ## 5. 定期送信
 
@@ -155,11 +194,11 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian status
 
 - 送るのは、数、真偽、時刻、SHA-256、決まった語だけです（自分で決めた名前と認証用のものを除く）。
   理由・ツール名・製品名・重大度の知らない語は `other` に置き換えます。
-- **確かめていない0は送りません。** 脆弱性を調べるツール（`trivy`、`grype`、`trivy-image`）が
-  1つも正常に終わっていないとき、点検が途中までのとき、照合していないときの0は、
-  「未確認」（`null`）として送ります。1件以上見つかっていれば、その件数を送ります。このときの
-  意味は「少なくともこの件数」です。
-- 「悪用情報と照合した」とするのは、脆弱性を調べるツールが正常に終わり、見つかった脆弱性の全部を
+- **確かめていない0は送りません。** `trivy` か `grype` がサーバー本体の OS の
+  パッケージまで調べ終えていないとき、点検が途中までのとき、重大度が分からない脆弱性があるとき、
+  照合していないときの0は、「未確認」（`null`）として送ります。
+  1件以上見つかっていれば、その件数を送ります。このときの意味は「少なくともこの件数」です。
+- 「悪用情報と照合した」とするのは、`trivy` か `grype` がサーバー本体を調べ終え、見つかった脆弱性の全部を
   照合できたときだけです。GHSA 番号しかないものは、一覧が CVE 番号だけなので照合できません。
 - 点検の状態は、`complete`（指定したツールが全部終わった）、`partial`（一部が失敗したか、
   使えなかったか、範囲の一部しか調べられなかった）、`unverified`（何かを調べた記録がない）の
@@ -180,7 +219,7 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian status
 | 値 | 意味 |
 |---|---|
 | `attention_required` | 重大（critical）、悪用が確認されたもの、対応が必要な警戒のどれかがある |
-| `partial_verified` | 上はないが、点検できなかった部分や、判断できていない警戒がある。脆弱性を調べるツールが動いていないときや、悪用情報と照合していないときも、これになる |
+| `partial_verified` | 上はないが、点検できなかった部分や、判断できていない警戒がある。サーバー本体の脆弱性を調べ終えていないときや、悪用情報と照合していないときも、これになる |
 | `verified` | 上のどれもなく、脆弱性を含む点検と、悪用情報との照合が全部終わっている |
 
 `verified` でも、high 以下の件数は0とは限りません。件数も一緒に見てください。

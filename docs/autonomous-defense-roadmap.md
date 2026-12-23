@@ -66,14 +66,14 @@ Critical separation:
 
 ## 4. Community vs Solo Guardian boundary
 
-[Hardshell Solo Guardian](https://aoifuture.com/apps/hardshell/) is the paid companion for **solo operators running up to 3 VPS nodes**. Community never depends on it: scans and monitored uptime stay fail-open if a subscription expires or the relay is unreachable.
+[Hardshell Solo Guardian](https://aoifuture.com/apps/hardshell/) is the planned paid companion for **solo operators running up to 3 VPS nodes**. It is **in preparation and new purchases are paused**; [early access is open](https://aoifuture.com/contact?topic=hardshell-early-access). Community never depends on it: scans and monitored uptime stay fail-open if a subscription expires or the relay is unreachable.
 
-| Community (this repo, MIT, self-hosted) | Solo Guardian (separate product, today) |
+| Community (this repo, MIT, self-hosted) | Solo Guardian (separate product, in preparation) |
 | --- | --- |
-| Scanners, early warning, CTI enrichment and single-host posture | **Off-host Out-of-Band (OOB) Witness**: independent observation from outside the protected VPS |
-| Event and evidence schemas (O0); signed posture export | **Public Verified Trust Page** built from that evidence |
-| Deterministic local guard (`hardshell guard`, O2) and kill switch | **Ed25519 offline-verifiable entitlements** for up to 3 VPS nodes |
-| HCAP models, adapters and the executor (#23) | **1-tap HCAP v0.2 approval and pre-change rollback broker** — depends on #23 (executor) and #26 (concurrency/TOCTOU); not available until both land |
+| Scanners, early warning, CTI enrichment and single-host posture | **Off-host reporting** (planned): the node sends its own posture summary to a server outside the VPS |
+| Event and evidence schemas (O0); signed posture export | **Public posture page** (planned) built from those summaries: self-reported, not a third-party certification |
+| Deterministic local guard (`hardshell guard`, O2) and kill switch | Registration of up to 3 VPS nodes from the CLI (planned) |
+| HCAP models, adapters and the executor (#23) | Remote approval is not available and not part of the first release (#23, #26) |
 | Local scenario runner, E0 fixtures and exportable receipts (#35) | — |
 
 Rules for the boundary:

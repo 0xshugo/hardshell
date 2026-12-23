@@ -491,4 +491,5 @@ class RuntimeEolScanner:
             # stay, so that one planted file cannot hide every other binary's.
             evidence["failure"] = "inventory_incomplete"
             raise ScanIncompleteError("inventory_incomplete", findings)
+        evidence.setdefault("coverage", "complete")
         return findings
