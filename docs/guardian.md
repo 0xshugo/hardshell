@@ -55,6 +55,10 @@ sudo /opt/hardshell/venv/bin/hardshell watch --output /var/lib/hardshell/early-w
 
 ### `verified` になる条件
 
+重大（critical）の脆弱性が1件でもあれば、修正版がまだ出ていなくても `attention_required` です。
+更新済みの Ubuntu や Debian でも、カーネルのパッケージなどでふつうに起こります。同じ脆弱性でも、
+該当するパッケージごとに1件と数えます。
+
 調べた証拠が結果に残っているものだけを「終わった」と数えます。次のときは「一部だけ」の扱いです。
 
 - **Docker がない**: `hardshell watch` が動いているコンテナを確かめられないので、`verified` には
@@ -188,7 +192,8 @@ sudo systemctl enable --now hardshell-guardian{,-scan,-watch}.timer
 systemctl list-timers 'hardshell-guardian*'
 ```
 
-> この systemd の例は、実際の Linux サーバーでの動作を**未確認**です。
+> この手順と systemd の例は、試験用の Ubuntu 24.04 の仮想マシンで、導入から定期送信、再起動、
+> `deactivate` まで動くことを確かめました。ほかの OS と、長い期間の運転は**未確認**です。
 
 最後の送信から61分を過ぎると、証明ページは途絶（stale）の表示になります。次の送信が成功すると
 戻ります。途絶をメールなどで知らせる機能はありません。

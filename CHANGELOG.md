@@ -24,7 +24,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   lists what the server keeps. Example units `hardshell-guardian.*` (send every 15 minutes),
   `hardshell-guardian-scan.*` (scan with `--scanner system,trivy --enrich` every 12 hours; needs
   Trivy) and `hardshell-guardian-watch.*` (early warning every hour, because one source allows
-  four requests an hour), not yet run on a real server, and `docs/guardian.md`. No new dependency.
+  four requests an hour), run so far only on an Ubuntu 24.04 test machine, and `docs/guardian.md`. No new dependency.
 - **`kev_checked` in the scan report** (2026-12-23): `true` when `--enrich` really matched the
   findings against a valid CISA KEV catalog, so "none exploited" and "not checked" can be told
   apart. An empty or malformed catalog, a scan in which neither `trivy` nor `grype` finished the
