@@ -195,6 +195,19 @@ SEVERITY_UNKNOWN = "severity_unknown"
 # one (GHSA, GO, ...). CISA KEV lists CVE ids only, so these are what can be matched against it.
 RELATED_CVES = "related_cves"
 
+# Keys of ``ScanResult.allowlisted``. ``unknown`` is a vulnerability without a known severity.
+ALLOWLISTED_COUNTS = (*(severity.value for severity in Severity), "unknown", "in_cisa_kev")
+
+
+def count_allowlisted(findings: list[Finding]) -> dict[str, int]:
+    """What the allowlist took out of a report, as numbers only."""
+    counts = dict.fromkeys(ALLOWLISTED_COUNTS, 0)
+    for finding in findings:
+        unknown = SEVERITY_UNKNOWN in finding.metadata
+        counts["unknown" if unknown else finding.severity.value] += 1
+        counts["in_cisa_kev"] += finding.in_cisa_kev
+    return counts
+
 
 def scanner_outcomes(status: object, evidence: object = None) -> tuple[set[str], set[str]]:
     """``(completed, incomplete)`` scanner names of a scan report.
@@ -235,6 +248,13 @@ class ScanResult(BaseModel):
         description=(
             "trivy or grype checked all OS packages of the host, and every vulnerability found "
             "has a CVE id that was matched against a valid CISA KEV catalog (--enrich)"
+        ),
+    )
+    allowlisted: dict[str, int] | None = Field(
+        default=None,
+        description=(
+            "how many findings the allowlist took out of this report, by severity, and how many "
+            "of them are in the CISA KEV catalog; null when it was not recorded"
         ),
     )
 

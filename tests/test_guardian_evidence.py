@@ -537,8 +537,15 @@ def start(proc, pid, name, cgroup="0::/system.slice/web.service"):
     (proc / str(pid) / "cgroup").write_text(cgroup + "\n")
 
 
+def seen(containers=None):
+    """What the process list alone gives: (where, reason) of each gap."""
+    sightings = early_warning._process_sightings(containers or {})
+    gaps = early_warning._unlinked_sightings([], sightings)
+    return [(gap["asset_id"], gap["reason"]) for gap in gaps]
+
+
 def reasons():
-    return [gap["reason"] for gap in early_warning._host_runtime_gaps([SHOWN, ""])]
+    return [reason for _where, reason in seen()]
 
 
 @pytest.mark.parametrize(
@@ -564,24 +571,31 @@ def test_no_process_list_is_a_gap(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("cgroup", "expected"),
+    ("cgroup", "where"),
     [
-        (f"0::/system.slice/docker-{FULL}.scope", []),
-        (f"0::/docker/{FULL}", []),
-        (f"12:pids:/docker/{FULL}\n0::/system.slice/containerd.service", []),
-        (f"0::/system.slice/docker-{'d' * 64}.scope", BOTH[:1]),
-        (f"0::/system.slice/docker-{FULL}.scope/docker/{'d' * 64}", BOTH[:1]),
-        (f"0::/machine.slice/libpod-{'d' * 64}.scope/container", BOTH[:1]),
-        (f"0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-{'d' * 64}.scope", BOTH[:1]),
-        ("0::/lxc.payload.web/system.slice/nginx.service", BOTH[:1]),
+        (f"0::/system.slice/docker-{FULL}.scope", "web"),
+        (f"0::/docker/{FULL}", "web"),
+        (f"12:pids:/docker/{FULL}\n0::/system.slice/containerd.service", "web"),
+        (f"0::/system.slice/docker-{'d' * 64}.scope", "host"),
+        (f"0::/system.slice/docker-{FULL}.scope/docker/{'d' * 64}", "host"),
+        (f"0::/machine.slice/libpod-{'d' * 64}.scope/container", "host"),
+        (f"0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-{'d' * 64}.scope", "host"),
+        ("0::/lxc.payload.web/system.slice/nginx.service", "host"),
     ],
     ids=["systemd", "cgroupfs", "v1", "hidden", "nested", "podman", "kubernetes", "lxc"],
 )
-def test_only_the_containers_that_docker_showed_are_left_out(
-    host_without_web_server, cgroup, expected
+def test_a_process_belongs_to_a_shown_container_or_to_the_host(
+    host_without_web_server, cgroup, where
 ):
+    start(host_without_web_server, 6, "sh", f"0::/system.slice/docker-{FULL}.scope")
     start(host_without_web_server, 7, "nginx", cgroup)
-    assert reasons() == expected
+    assert seen({SHOWN: "web"}) == [(where, "nginx_runtime_unverified")]
+
+
+def test_a_container_without_a_visible_process_is_a_gap(host_without_web_server):
+    assert seen({SHOWN: "web"}) == [("web", reason) for reason in BOTH]
+    start(host_without_web_server, 6, "sh", f"0::/system.slice/docker-{FULL}.scope")
+    assert seen({SHOWN: "web"}) == []
 
 
 @pytest.mark.parametrize("name", ["apache2", "httpd"])
@@ -598,11 +612,11 @@ def test_php_inside_apache(host_without_web_server, name):
 
 def test_containers_are_told_apart_by_their_id(host_without_web_server):
     start(host_without_web_server, 7, "nginx", f"0::/system.slice/docker-{FULL}.scope")
-    probed = patch.object(early_warning, "_probe_container", return_value=([], [], []))
-    for line, expected in ((f"web\tnginx:1\t\t{SHOWN}\n", []), ("web\tnginx:1\t\n", BOTH[:1])):
+    probed = patch.object(early_warning, "_probe_container", return_value=([], [], [], []))
+    for line, where in ((f"web\tnginx:1\t\t{SHOWN}\n", "web"), ("web\tnginx:1\t\n", "host")):
         with probed, patch("subprocess.check_output", return_value=line):
             gaps = early_warning.collect_inventory()["gaps"]
-        assert [gap["reason"] for gap in gaps] == expected
+        assert [(gap["asset_id"], gap["reason"]) for gap in gaps] == [(where, BOTH[0])]
 
 
 def test_an_unreadable_process_or_a_container_view_is_a_gap(host_without_web_server, monkeypatch):

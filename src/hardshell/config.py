@@ -42,7 +42,8 @@ class PhpProbeRule(BaseModel):
 class EarlyWarningConfig(BaseModel):
     php_probe_exclude: list[PhpProbeRule] = Field(
         default_factory=list,
-        description="Never exec php in these containers and never report a PHP gap for them",
+        description="Never exec php in these containers; each running one is reported as a PHP gap "
+        "marked excluded, which does not change the exit code of watch",
     )
     php_probe_include: list[PhpProbeRule] = Field(
         default_factory=list,
@@ -104,7 +105,10 @@ class ScanConfig(BaseModel):
     )
     runtime_eol_roots: list[str] = Field(
         default_factory=lambda: ["/"],
-        description="Where the runtime-eol scanner looks for node binaries (find -xdev)",
+        description=(
+            "Where the runtime-eol scanner looks for node binaries (find -xdev); "
+            "a disk left out makes its coverage partial"
+        ),
     )
     runtime_eol_cache_dir: str | None = Field(
         default=None,

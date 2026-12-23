@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ from typer.testing import CliRunner
 
 from hardshell import guardian
 from hardshell.cli import app
+from hardshell.models import ALLOWLISTED_COUNTS
 from hardshell.scanners import SCANNER_CLASSES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -125,6 +127,7 @@ def clean_scan(now=START):
         "scanner_status": {"system": "ok", "trivy": "ok"},
         "scanner_evidence": {"system": COMPLETE, "trivy": COMPLETE},
         "kev_checked": True,
+        "allowlisted": dict.fromkeys(ALLOWLISTED_COUNTS, 0),
     }
 
 
@@ -237,6 +240,7 @@ def full_reports():
         scanner_status={"trivy": "failed"},
         scanner_evidence={"trivy": {"detail": "x"}},
         kev_checked=True,
+        allowlisted=dict.fromkeys(ALLOWLISTED_COUNTS, 1),
     )
     warning = clean_warning() | {
         "scope": "s",
@@ -270,7 +274,7 @@ def test_marker_in_every_field_never_leaves_the_machine(registered, caplog):
     assert MARK.lower() not in repr(outside).lower()
     payload = json.loads(request.content)["posture_summary"]["payload"]
     assert payload["scan"]["status"] == "unverified"
-    assert payload["scan"]["counts"] == dict.fromkeys(guardian.SEVERITIES) | {"other": 1}
+    assert payload["scan"]["counts"] == dict.fromkeys(guardian.SEVERITIES, 1) | {"other": 2}
     assert payload["scan"]["failed_scanners"] == ["other", "trivy"]
     assert payload["early_warning"] == {
         "actionable": None,
@@ -322,9 +326,10 @@ def test_payload_has_only_the_documented_fields(registered):
         "scan": {
             "scanned_at": "2030-03-17T17:46:40Z",
             "status": "partial",
-            "counts": {"critical": None, "high": 1, "medium": None, "low": None, "info": None},
+            # One finding is in the report; the allowlist took out one more of each kind.
+            "counts": {"critical": 1, "high": 2, "medium": 1, "low": 1, "info": 1, "other": 1},
             "kev_checked": False,
-            "kev_open": 1,
+            "kev_open": 2,
             "completed_scanners": [],
             "failed_scanners": ["trivy"],
         },
@@ -722,16 +727,16 @@ def test_activate_sends_only_key_and_name_and_stores_private_files(machine):
     [request] = machine.server.requests
     assert str(request.url) == "https://hardshell.aoifuture.com/v1/licenses/activate"
     assert json.loads(request.content) == {"license_key": KEY, "node_id": "web-01"}
-    assert sorted(p.name for p in machine.state.iterdir()) == ["key", "state.json", "token"]
+    assert sorted(p.name for p in machine.state.iterdir()) == ["registration.json", "state.json"]
     assert {p.stat().st_mode & 0o777 for p in machine.state.iterdir()} == {0o600}
-    token = json.loads((machine.state / "token").read_text())["token"]
+    token = json.loads((machine.state / "registration.json").read_text())["token"]
     assert KEY not in result.output and token not in result.output
 
 
 def test_activate_reads_the_key_from_standard_input(machine):
     result = machine.run("activate", "--node-id", "web-01", "--key-file", "-", stdin=KEY + "\n")
     assert result.exit_code == 0
-    assert (machine.state / "key").read_text().strip() == KEY
+    assert json.loads((machine.state / "registration.json").read_text())["key"] == KEY
 
 
 @pytest.mark.parametrize(
@@ -759,7 +764,7 @@ def test_a_misplaced_key_is_not_repeated_by_any_command(registered, caplog, comm
     assert KEY not in result.output + caplog.text + repr(result.exception)
     assert "wrong arguments (not repeated here)" in result.stderr
     assert registered.server.requests == []
-    assert (registered.state / "key").exists()
+    assert (registered.state / "registration.json").exists()
 
 
 def test_guardian_help_still_works(machine):
@@ -778,7 +783,7 @@ def test_a_text_that_is_not_a_key_is_not_sent(machine, content):
 def test_key_and_token_never_appear_in_output_or_logs(machine, caplog):
     caplog.set_level(logging.DEBUG)
     output = machine.activate().output
-    token = json.loads((machine.state / "token").read_text())["token"]
+    token = json.loads((machine.state / "registration.json").read_text())["token"]
     machine.server.answers = [
         httpx.Response(403, json={"error": f"{KEY} {token}"}),
         httpx.Response(500, text=f"{KEY} {token}"),
@@ -868,7 +873,7 @@ def test_unsafe_state_directory_stops_before_the_network(machine, monkeypatch, p
     assert list(machine.state.iterdir()) == []
 
 
-@pytest.mark.parametrize("name", ["key", "token", "state.json"])
+@pytest.mark.parametrize("name", ["registration.json", "state.json"])
 @pytest.mark.parametrize("problem", ["mode", "symlink", "hardlink", "fifo"])
 def test_unsafe_state_file_stops_the_send(registered, tmp_path, name, problem):
     path = registered.state / name
@@ -900,10 +905,10 @@ def test_unsafe_key_file_is_refused(machine, tmp_path, problem):
 def test_writing_replaces_a_link_and_leaves_its_target(machine, tmp_path):
     target = tmp_path / "victim"
     target.write_text("keep")
-    (machine.state / "key").symlink_to(target)
+    (machine.state / "registration.json").symlink_to(target)
     assert machine.activate().exit_code == 0
     assert target.read_text() == "keep"
-    assert not (machine.state / "key").is_symlink()
+    assert not (machine.state / "registration.json").is_symlink()
 
 
 def test_failed_write_keeps_the_old_file_and_no_temporary(registered, monkeypatch):
@@ -916,7 +921,41 @@ def test_failed_write_keeps_the_old_file_and_no_temporary(registered, monkeypatc
     result = registered.send()
     assert result.exit_code == 1
     assert (registered.state / "state.json").read_text() == before
-    assert sorted(p.name for p in registered.state.iterdir()) == ["key", "state.json", "token"]
+    assert sorted(p.name for p in registered.state.iterdir()) == ["registration.json", "state.json"]
+
+
+@pytest.mark.parametrize("call", ["open", "fsync", "replace"])
+def test_a_failed_registration_never_mixes_two_keys(registered, monkeypatch, call):
+    """Whichever write fails, the stored key and token are both old or both new."""
+    path = registered.state / "registration.json"
+    before = json.loads(path.read_text())
+    server = registered.server
+    new_key = "HS-SOLO-WXYZ-WXYZ-WXYZ-WXYZ"
+    new_token = before["token"].replace(".web-01.", ".web-02.")
+    answer = {"token": new_token}
+    answer |= {name: before[name] for name in ("refresh_after", "expires_at")}
+    registered.key_file.write_text(new_key + "\n")
+    real = getattr(os, call)
+    seen = set()
+    for failing in range(1, 12):
+        calls = itertools.count(1)
+
+        def flaky(*args, _calls=calls, _failing=failing, **kwargs):
+            if next(_calls) == _failing:
+                raise OSError(28, "no space")
+            return real(*args, **kwargs)
+
+        server.answers = [httpx.Response(200, json=answer)]
+        with monkeypatch.context() as patched:
+            patched.setattr(guardian.os, call, flaky)
+            registered.activate("web-02")
+        stored = json.loads(path.read_text())
+        pair = (stored["key"], stored["token"])
+        assert pair in ((KEY, before["token"]), (new_key, new_token))
+        assert not [name for name in os.listdir(registered.state) if name.startswith(".")]
+        seen.add(pair)
+        path.write_text(json.dumps(before) + "\n")
+    assert len(seen) == 2
 
 
 def test_registering_again_keeps_the_public_name_only_for_the_same_machine(registered):
@@ -1072,8 +1111,9 @@ def test_activate_with_another_key_during_a_send_keeps_the_new_one(registered, m
     overlap.normal = normal
     registered.key_file.write_text(other_key + "\n")
     overlap.run(guardian.activate, "web-02", str(registered.key_file))
-    assert (registered.state / "key").read_text().strip() == other_key
-    assert ".web-02." in (registered.state / "token").read_text()
+    stored = json.loads((registered.state / "registration.json").read_text())
+    assert stored["key"] == other_key
+    assert ".web-02." in stored["token"]
     assert registered.saved()["node_id"] == "web-02"
 
 
@@ -1316,7 +1356,7 @@ def test_from_registration_to_cancellation(machine):
 def test_deactivate_deletes_everything_and_says_what_the_server_keeps(registered, caplog):
     caplog.set_level(logging.DEBUG)
     registered.send("--slug", "my-server")
-    token = (registered.state / "token").read_text()
+    token = json.loads((registered.state / "registration.json").read_text())["token"]
     registered.server.requests.clear()
     result = registered.run("deactivate")
     assert result.exit_code == 0
@@ -1335,7 +1375,7 @@ def test_deactivate_deletes_everything_and_says_what_the_server_keeps(registered
     assert registered.activate().exit_code == 0
 
 
-@pytest.mark.parametrize("name", ["key", "token", "state.json"])
+@pytest.mark.parametrize("name", ["registration.json", "state.json"])
 @pytest.mark.parametrize("problem", ["missing", "damaged", "open", "link"])
 def test_deactivate_works_on_damaged_storage(registered, tmp_path, name, problem):
     path = registered.state / name
@@ -1357,7 +1397,8 @@ def test_deactivate_works_on_damaged_storage(registered, tmp_path, name, problem
 
 
 def test_deactivate_removes_leftovers_and_only_its_own_files(registered):
-    for name in (".key." + "a" * 16, ".token." + "0" * 16, ".state.json." + "f" * 16):
+    old = ("key", "token", ".key." + "a" * 16, ".token." + "0" * 16)
+    for name in (*old, ".registration.json." + "1" * 16, ".state.json." + "f" * 16):
         (registered.state / name).write_text(KEY)
     others = {"notes.txt", ".key.short", "key.bak"}
     for name in others:
@@ -1367,13 +1408,13 @@ def test_deactivate_removes_leftovers_and_only_its_own_files(registered):
 
 
 def test_deactivate_reports_a_file_it_could_not_delete(registered):
-    (registered.state / "token").unlink()
-    (registered.state / "token").mkdir()
+    (registered.state / "state.json").unlink(missing_ok=True)
+    (registered.state / "state.json").mkdir()
     result = registered.run("deactivate")
     assert result.exit_code == 2
-    assert "token could not be deleted" in result.output
+    assert "state.json could not be deleted" in result.output
     assert "Deleted" not in result.output
-    assert not (registered.state / "key").exists()
+    assert not (registered.state / "registration.json").exists()
 
 
 # ── The rest of the repository ───────────────────────────────────────────────

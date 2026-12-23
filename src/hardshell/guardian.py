@@ -30,7 +30,12 @@ from pathlib import Path
 
 import httpx
 
-from hardshell.models import HOST_VULNERABILITY_SCANNERS, SEVERITY_UNKNOWN, scanner_outcomes
+from hardshell.models import (
+    ALLOWLISTED_COUNTS,
+    HOST_VULNERABILITY_SCANNERS,
+    SEVERITY_UNKNOWN,
+    scanner_outcomes,
+)
 
 OFFICIAL_HOST = "hardshell.aoifuture.com"
 OFFICIAL_ORIGIN = f"https://{OFFICIAL_HOST}"
@@ -106,7 +111,9 @@ _SLUG = re.compile(r"[a-z0-9][a-z0-9-]{2,62}")
 _LICENSE_KEY = re.compile(r"HS-[A-Z0-9]{2,8}(?:-[A-Z0-9]{4}){4}")
 _TOKEN = re.compile(r"[\x21-\x7e]{16,8192}")
 # The stored files and what an interrupted write leaves behind.
-_OWN_FILE = re.compile(r"key|token|state\.json|\.(?:key|token|state\.json)\.[0-9a-f]{16}")
+# ``key`` and ``token`` are the two files that versions before the first release wrote.
+_OWN_NAMES = r"(?:registration\.json|state\.json|key|token)"
+_OWN_FILE = re.compile(rf"{_OWN_NAMES}|\.{_OWN_NAMES}\.[0-9a-f]{{16}}")
 _NOT_SHOWN = "(not shown)"
 
 # Fixed texts only: nothing the server answers is ever printed.
@@ -236,6 +243,23 @@ def _scan_section(data: dict, now: int) -> tuple[dict, bool]:
             severity = OTHER
         counts[severity] = counts.get(severity, 0) + 1
         kev_open += finding.get("in_cisa_kev") is True
+    # Findings that the allowlist took out are only counted in the report. They are open all the
+    # same, so they are added here, and a check that left some out is a part of the check.
+    removed = data.get("allowlisted")
+    whole = (
+        isinstance(removed, dict)
+        and removed.keys() == set(ALLOWLISTED_COUNTS)
+        and all(_count(value) for value in removed.values())
+        and not any(removed.values())
+    )
+    for name, count in removed.items() if isinstance(removed, dict) else ():
+        if not (_count(count) and count):
+            continue
+        if name == "in_cisa_kev":
+            kev_open += count
+        else:
+            severity = _known(name, frozenset(SEVERITIES))
+            counts[severity] = counts.get(severity, 0) + count
     scanners = data.get("scanner_status")
     if not isinstance(scanners, dict):
         raise _broken(option)
@@ -244,7 +268,7 @@ def _scan_section(data: dict, now: int) -> tuple[dict, bool]:
     completed = sorted({_known(name, SCANNERS) for name in done} - set(failed))
     if not (completed or failed) or data.get("status") not in ("complete", "partial"):
         status = "unverified"
-    elif failed or data["status"] == "partial":
+    elif failed or data["status"] == "partial" or not whole:
         status = "partial"
     else:
         status = "complete"
@@ -410,21 +434,15 @@ class Store:
         return data if isinstance(data, dict) else {}
 
     def save_registration(self, registration: Registration) -> None:
-        self._write("key", registration.key + "\n")
-        fields = {
-            "token": registration.token,
-            "node_id": registration.node_id,
-            "refresh_after": registration.refresh_after,
-            "expires_at": registration.expires_at,
-        }
-        self._write("token", json.dumps(fields) + "\n")
+        """One file, replaced in one step: a key and a token of two registrations never mix."""
+        self._write("registration.json", json.dumps(vars(registration)) + "\n")
 
     def registration(self) -> Registration:
-        key = (self._read("key") or "").strip()
-        data = self._read_json("token")
-        token, node_id = data.get("token"), data.get("node_id")
+        data = self._read_json("registration.json")
+        key, token, node_id = data.get("key"), data.get("token"), data.get("node_id")
         if not (
-            _LICENSE_KEY.fullmatch(key)
+            isinstance(key, str)
+            and _LICENSE_KEY.fullmatch(key)
             and isinstance(token, str)
             and _TOKEN.fullmatch(token)
             and isinstance(node_id, str)

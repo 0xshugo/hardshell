@@ -16,7 +16,13 @@ from typer.core import TyperGroup
 
 from hardshell import PROCESS_STARTED, __version__
 from hardshell.config import ScanConfig, load_config
-from hardshell.models import HOST_VULNERABILITY_SCANNERS, ScanResult, ScanSummary, scanner_outcomes
+from hardshell.models import (
+    HOST_VULNERABILITY_SCANNERS,
+    ScanResult,
+    ScanSummary,
+    count_allowlisted,
+    scanner_outcomes,
+)
 
 app = typer.Typer(
     name="hardshell",
@@ -1985,7 +1991,7 @@ async def _run_scan(cfg: ScanConfig) -> None:
         console.print(f"  Found {len(findings)} finding(s)")
         all_findings.extend(findings)
 
-    all_findings = _apply_allowlist(all_findings, cfg)
+    all_findings, allowlisted = _apply_allowlist(all_findings, cfg)
 
     kev_checked = False
     if cfg.enrich:
@@ -1993,7 +1999,7 @@ async def _run_scan(cfg: ScanConfig) -> None:
         from hardshell.intel.epss import enrich_epss
         from hardshell.intel.kev import enrich_kev
 
-        matched = await enrich_kev(all_findings)
+        matched = await enrich_kev([*all_findings, *allowlisted])
         completed, _ = scanner_outcomes(scanner_status, scanner_evidence)
         kev_checked = matched and bool(completed & HOST_VULNERABILITY_SCANNERS)
         await enrich_epss(all_findings)
@@ -2012,6 +2018,7 @@ async def _run_scan(cfg: ScanConfig) -> None:
         scanner_status=scanner_status,
         scanner_evidence=scanner_evidence,
         kev_checked=kev_checked,
+        allowlisted=count_allowlisted(allowlisted),
     )
 
     if cfg.analyze:
@@ -2139,10 +2146,8 @@ def _output_report(result: ScanResult, cfg: ScanConfig) -> None:
 
 
 def _apply_allowlist(findings, cfg):
-    if not cfg.allowlist:
-        return findings
-    kept = []
-    suppressed = 0
+    """``(kept, suppressed)``. The report counts the suppressed ones without naming them."""
+    kept, suppressed = [], []
     for f in findings:
         match = False
         for entry in cfg.allowlist:
@@ -2152,9 +2157,9 @@ def _apply_allowlist(findings, cfg):
                 match = True
                 break
         if match:
-            suppressed += 1
+            suppressed.append(f)
         else:
             kept.append(f)
     if suppressed:
-        console.print(f"  [yellow]↳ Allowlist suppressed {suppressed} finding(s)[/yellow]")
-    return kept
+        console.print(f"  [yellow]↳ Allowlist suppressed {len(suppressed)} finding(s)[/yellow]")
+    return kept, suppressed

@@ -25,6 +25,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   `hardshell-guardian-scan.*` (scan with `--scanner system,trivy --enrich` every 12 hours; needs
   Trivy) and `hardshell-guardian-watch.*` (early warning every hour, because one source allows
   four requests an hour), run so far only on an Ubuntu 24.04 test machine, and `docs/guardian.md`. No new dependency.
+- **`allowlisted` in the scan report** (2026-12-23): how many findings the `allowlist` took out, by
+  severity and in CISA KEV. The findings shown, the score, the notification and the exit code are
+  as before. `hardshell guardian send` counts them as open and the check as partial, so a summary
+  is never "verified" because of the allowlist. No new item is sent.
 - **`kev_checked` in the scan report** (2026-12-23): `true` when `--enrich` really matched the
   findings against a valid CISA KEV catalog, so "none exploited" and "not checked" can be told
   apart. An empty or malformed catalog, a scan in which neither `trivy` nor `grype` finished the
@@ -39,8 +43,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   grype's own), a system setting that could not be read (`system`), a report that is old or cut
   off (`lynis`). nginx or PHP running outside the containers that `docker ps` lists, which early
   warning does not inspect, is now listed in `coverage_gaps`: on the host, in Podman, Kubernetes
-  or LXC, PHP inside Apache, FrankenPHP.
-  Exit codes of `scan` and `watch` are unchanged by these.
+  or LXC, PHP inside Apache, FrankenPHP. Their exit codes are unchanged.
 - **opsd verb `install-wheel`** (2026-12-23, Tier 0 PR, owner review: it widens what opsd can
   do as root): rebuilds `/opt/hardshell-executor/venv` from the production tree at HEAD, only
   when the tree is on `main`, has no tracked change and HEAD is in `origin/main`. The helper
@@ -87,6 +90,21 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **`runtime-eol` says when it did not search the whole host** (2026-12-23): a root that is not
+  there or could not be read in full, a `runtime_eol_roots` without `/`, and other disks (such as a
+  separate `/home`) were left out in silence, with the coverage `complete`. They are now listed in
+  `scanner_evidence.runtime-eol.not_searched` and the coverage is `partial`. The findings and the
+  exit code of `scan` are unchanged.
+- **Every nginx and PHP that `watch` sees now has a checked version or a coverage gap**
+  (2026-12-23): in a container started through a script, with the program off `PATH`, or with nginx
+  and PHP side by side, `watch` could report no gap and exit 0 without knowing a version. What the
+  process list, the image metadata and the probes show is now tied to a version one by one, per
+  product and container. `watch` can exit 2 for an nginx it did not report before. A container
+  left out with `php_probe_exclude` is listed as a gap marked `excluded` (exit code unchanged).
+- **End of support dates** (2026-12-23): `system.os` uses the last day of free public security
+  updates everywhere. Ubuntu 24.04 is 2029-05-31, not 2034-03-31, which needs a subscription; the
+  dates of Debian 11 and 12, Ubuntu 20.04, 22.04, 25.10 and 26.04 and AlmaLinux 8 move by days or
+  weeks.
 - **`posture-export` read two fields of the scan report under the wrong name** (2026-12-23):
   the number of exploited vulnerabilities (`kev_open`) was always 0 and failed scanners were never
   named, so a summary could say `verified` with either present. It now reads `in_cisa_kev` and the
