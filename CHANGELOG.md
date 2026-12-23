@@ -8,6 +8,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **`hardshell guardian unpublish / publish`, and `deactivate` now unregisters** (2026-12-24):
+  `unpublish` takes the trust page down and keeps the registration; sending goes on and never brings
+  the page back. `publish [--slug]` shows it again, also under another name. `deactivate` now asks the
+  server to take the page down and to remove the registration, and deletes the local key only after
+  the server confirmed it; before, it only deleted the local files, which is now
+  `deactivate --local-only`. `--node-id` with `--key-file` does it for a machine whose files are gone.
+  When the server cannot be reached or refuses, the key is kept and the output says that the page must
+  be taken as still public. Each command then opens the public address and reports what it saw.
 - **`hardshell guardian activate / send / status / deactivate`** (2026-12-23): the client of the paid version.
   It registers a machine, sends a posture summary and publishes a trust page. The scan report
   itself is never sent: the summary is built from counts, fixed-vocabulary words, normalised
@@ -20,8 +28,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   against CISA KEV, it is sent as `null` ("not verified"), and `completed_scanners` names what
   did finish. The default scan is `system` only and therefore never "verified". One command at a time uses the state directory, so a
   running `send` cannot write back what `deactivate` or `activate` replaced. `--remediation-dir`
-  names the receipts folder. `deactivate` deletes the key and registration from the machine and
-  lists what the server keeps. Example units `hardshell-guardian.*` (send every 15 minutes),
+  names the receipts folder. Example units `hardshell-guardian.*` (send every 15 minutes),
   `hardshell-guardian-scan.*` (scan with `--scanner system,trivy --enrich` every 12 hours; needs
   Trivy) and `hardshell-guardian-watch.*` (early warning every hour, because one source allows
   four requests an hour), run so far only on an Ubuntu 24.04 test machine, and `docs/guardian.md`. No new dependency.

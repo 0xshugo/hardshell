@@ -42,6 +42,9 @@ OFFICIAL_ORIGIN = f"https://{OFFICIAL_HOST}"
 ACTIVATE_PATH = "/v1/licenses/activate"
 REFRESH_PATH = "/v1/licenses/refresh"
 HEARTBEAT_PATH = "/v1/witness/heartbeat"
+UNPUBLISH_PATH = "/v1/witness/unpublish"
+PUBLISH_PATH = "/v1/witness/publish"
+DEACTIVATE_PATH = "/v1/licenses/deactivate"
 STATE_DIR = Path("/etc/hardshell/guardian")
 SERVICE_USER = "hardshell-guardian"
 
@@ -55,6 +58,7 @@ MAX_REPORT_BYTES = 128 * 1024 * 1024
 MAX_REPORT_AGE_SECONDS = 24 * 3600
 MAX_CLOCK_SKEW_SECONDS = 300
 TOKEN_MARGIN_SECONDS = 60
+PAGE_CACHE_SECONDS = 31.0  # a published page may be served from a cache for 30 seconds
 MAX_RECEIPT_DIGESTS = 25
 
 EXIT_RETRY = 1  # temporary: the next timer run tries again
@@ -132,6 +136,7 @@ _REFUSALS = {
     "entitlement_required": "the registration was not accepted; run activate again",
     "oob_witness_not_entitled": "this licence does not include regular sending; check your plan",
     "trust_page_not_entitled": "this licence does not include the trust page; check your plan",
+    "not_found": "the server does not offer this operation yet",
 }
 
 # Always None in the product. Tests put an in-process httpx transport here.
@@ -379,6 +384,7 @@ class State:
     node_id: str
     slug: str | None = None
     last_success: int | None = None
+    unpublished: bool = False  # the owner took the page down; send leaves the name out
 
 
 class Store:
@@ -468,6 +474,7 @@ class Store:
                 state.slug = slug
             if _count(last):
                 state.last_success = last
+            state.unpublished = data.get("unpublished") is True
         return state
 
     def purge(self) -> bool:
@@ -608,7 +615,7 @@ def _check_destination(url: httpx.URL) -> None:
         raise GuardianError("refused to send to an unofficial destination", EXIT_ACTION)
 
 
-def _exchange(path: str, body: dict) -> tuple[int, bytes]:
+def _exchange(method: str, path: str, body: dict | None) -> tuple[int, bytes]:
     raw = b""
     try:
         with httpx.Client(
@@ -618,7 +625,7 @@ def _exchange(path: str, body: dict) -> tuple[int, bytes]:
             transport=_transport,
             headers={"User-Agent": "hardshell-guardian", "Accept-Encoding": "identity"},
         ) as client:
-            request = client.build_request("POST", OFFICIAL_ORIGIN + path, json=body)
+            request = client.build_request(method, OFFICIAL_ORIGIN + path, json=body)
             _check_destination(request.url)
             response = client.send(request, stream=True)
             try:
@@ -630,17 +637,15 @@ def _exchange(path: str, body: dict) -> tuple[int, bytes]:
             finally:
                 response.close()
     except httpx.HTTPError:
-        raise GuardianError(
-            "cannot reach the server; the next run tries again", EXIT_RETRY
-        ) from None
+        raise GuardianError("cannot reach the server; try again later", EXIT_RETRY) from None
 
 
 def _bad_answer() -> GuardianError:
     return GuardianError("the server's answer was too long or too slow", EXIT_RETRY)
 
 
-def _post(path: str, body: dict) -> dict:
-    """POST once. Returns the JSON object of a 200 answer or raises GuardianError.
+def _request(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+    """One request. Returns the status and the JSON object ({} if it is not one).
 
     httpx restarts its timeout with every received byte, also inside the headers. So the
     request runs in a thread that is given up after TIMEOUT_SECONDS in total; the thread only
@@ -650,7 +655,7 @@ def _post(path: str, body: dict) -> dict:
 
     def work() -> None:
         try:
-            outcome.append(_exchange(path, body))
+            outcome.append(_exchange(method, path, body))
         except Exception as error:
             outcome.append(error)
 
@@ -666,8 +671,12 @@ def _post(path: str, body: dict) -> dict:
         answer = json.loads(raw)
     except (ValueError, RecursionError):
         answer = None
-    if not isinstance(answer, dict):
-        answer = {}
+    return status, answer if isinstance(answer, dict) else {}
+
+
+def _post(path: str, body: dict) -> dict:
+    """POST once. Returns the JSON object of a 200 answer or raises GuardianError."""
+    status, answer = _request("POST", path, body)
     if status == 200:
         return answer
     raise _refusal(status, answer.get("error"))
@@ -678,7 +687,7 @@ def _refusal(status: int, code: object) -> GuardianError:
         return GuardianError("the server answered with a redirect; not followed", EXIT_RETRY)
     if status in (408, 429) or status >= 500:
         return GuardianError(
-            f"the server is not available now (HTTP {status}); the next run tries again",
+            f"the server is not available now (HTTP {status}); try again later",
             EXIT_RETRY,
         )
     if isinstance(code, str):
@@ -747,6 +756,21 @@ def _fresh_registration(store: Store) -> tuple[Registration, str | None]:
     return registration, None
 
 
+_STILL_UNPUBLISHED = (
+    "the trust page is unpublished, so --slug was not used; "
+    "to show the page again run hardshell guardian publish"
+)
+
+
+def _slug_in(answer: dict, name: str) -> str | None:
+    slug = answer.get(name)
+    return slug if isinstance(slug, str) and _SLUG.fullmatch(slug) else None
+
+
+def _page_url(slug: str) -> str:
+    return f"{OFFICIAL_ORIGIN}/trust/{slug}"
+
+
 def _check_slug(slug: str | None) -> None:
     if slug is not None and not _SLUG.fullmatch(slug):
         raise GuardianError(
@@ -780,6 +804,15 @@ def _receipt_notes(payload: dict, wanted: bool) -> list[str]:
     return []
 
 
+def _slug_to_send(state: State, slug: str | None, notes: list[str]) -> str | None:
+    """While the page is unpublished no name is sent, so that a timer cannot publish it again."""
+    if not state.unpublished:
+        return slug or state.slug
+    if slug is not None:
+        notes.append(_STILL_UNPUBLISHED)
+    return None
+
+
 def dry_run(
     scan_path: Path,
     early_warning_path: Path,
@@ -794,7 +827,7 @@ def dry_run(
     try:
         with open_store() as store:
             node_id = store.registration().node_id
-            slug = slug or store.state(node_id).slug
+            slug = _slug_to_send(store.state(node_id), slug, notes)
     except GuardianError as error:
         notes.append(str(error))
     shown = {
@@ -825,24 +858,32 @@ def send(
     with open_store() as store:
         registration, note = _fresh_registration(store)
         state = store.state(registration.node_id)
-        answer = _post(HEARTBEAT_PATH, _heartbeat(registration.token, slug or state.slug, payload))
+        sent_slug = _slug_to_send(state, slug, notes)
+        answer = _post(HEARTBEAT_PATH, _heartbeat(registration.token, sent_slug, payload))
         if answer.get("status") != "alive":
             raise GuardianError("the server's answer was not understood", EXIT_RETRY)
-        published = answer.get("public_slug")
-        if isinstance(published, str) and _SLUG.fullmatch(published):
-            state.slug = published
+        page = answer.get("page")  # missing in the answer of an older server
+        if page == "unpublished":
+            if sent_slug is not None:
+                notes.append(_STILL_UNPUBLISHED)
+            state.unpublished = True
         else:
-            state.slug = slug or state.slug
+            state.slug = _slug_in(answer, "public_slug") or sent_slug or state.slug
+            if page in ("published", "none"):
+                state.unpublished = False
         state.last_success = _now()
         store.save_state(state)
-    lines = [f"Sent at {_format_time(state.last_success)}.", _page_line(state.slug)]
+    lines = [f"Sent at {_format_time(state.last_success)}.", _page_line(state)]
     return lines, [*notes, note] if note else notes
 
 
-def _page_line(slug: str | None) -> str:
-    if slug is None:
+def _page_line(state: State) -> str:
+    if state.unpublished:
+        name = f"the public name {state.slug} stays reserved; " if state.slug else ""
+        return f"Trust page: unpublished ({name}guardian publish shows it again)"
+    if state.slug is None:
         return "Trust page: none (set a public name with send --slug)"
-    return f"Trust page: {OFFICIAL_ORIGIN}/trust/{slug}"
+    return f"Trust page: {_page_url(state.slug)}"
 
 
 def status() -> list[str]:
@@ -861,12 +902,169 @@ def status() -> list[str]:
         late = now - state.last_success > STALE_AFTER_SECONDS
         lines.append(
             f"Last successful send: {_format_time(state.last_success)}"
-            + (" (more than 61 minutes ago; the trust page shows it as stale)" if late else "")
+            + (" (more than 61 minutes ago; a published page shows it as stale)" if late else "")
         )
-    return [*lines, _page_line(state.slug)]
+    return [*lines, _page_line(state)]
 
 
-def deactivate() -> list[str]:
+def _still_public(slug: str | None) -> str:
+    page = f"The trust page {_page_url(slug)}" if slug else "A trust page you published"
+    return f"{page} must be taken as STILL PUBLIC."
+
+
+def _stop(path: str, key: str, node_id: str, slug: str | None, command: str) -> dict:
+    """Ask the server to take the page down. Without a clear yes, say that it is still public:
+    a lost answer also means that nobody knows."""
+    try:
+        return _post(path, {"license_key": key, "node_id": node_id})
+    except GuardianError as error:
+        code, reason = error.exit_code, str(error)
+    if reason == _REFUSALS["node_not_activated"]:
+        reason = "the server has no registration with this licence key and machine name"
+    again = f" Run hardshell guardian {command} again." if code == EXIT_RETRY else ""
+    raise GuardianError(
+        f"NOT DONE: {reason}. {_still_public(slug)} "
+        f"The key and registration on this machine were kept.{again}",
+        code,
+    )
+
+
+def _save_after(store: Store, state: State, done: str) -> None:
+    """The server has already acted: a failure to note it here must not hide that."""
+    try:
+        store.save_state(state)
+    except GuardianError as error:
+        raise GuardianError(f"{done}, but {error}; then run this again", error.exit_code) from None
+
+
+def unpublish() -> tuple[list[str], str | None]:
+    """Take the trust page down and keep the registration. Returns (lines, public name)."""
+    with open_store() as store:
+        registration = store.registration()
+        state = store.state(registration.node_id)
+        answer = _stop(
+            UNPUBLISH_PATH, registration.key, registration.node_id, state.slug, "unpublish"
+        )
+        if answer.get("status") != "unpublished":
+            raise GuardianError(
+                f"the server's answer was not understood. {_still_public(state.slug)}", EXIT_RETRY
+            )
+        state.slug = _slug_in(answer, "reserved_slug") or state.slug
+        state.unpublished = True
+        _save_after(store, state, "the server unpublished the trust page")
+    name = f" The public name {state.slug} stays reserved for you." if state.slug else ""
+    return [
+        f"The server unpublished the trust page of {registration.node_id}.{name}",
+        "This machine stays registered, and sending goes on without a page.",
+        "To show the page again: hardshell guardian publish",
+    ], state.slug
+
+
+def publish(slug: str | None) -> tuple[list[str], str | None]:
+    """Show the trust page again, or under another name. Returns (lines, public name or None)."""
+    _check_slug(slug)
+    with open_store() as store:
+        registration = store.registration()
+        state = store.state(registration.node_id)
+        body = {"license_key": registration.key, "node_id": registration.node_id}
+        if slug is not None:
+            body["public_slug"] = slug
+        try:
+            answer = _post(PUBLISH_PATH, body)
+        except GuardianError as error:
+            if error.exit_code != EXIT_RETRY:
+                raise
+            raise GuardianError(
+                f"{error}. The page may or may not be public now; "
+                "run hardshell guardian publish again, or unpublish",
+                EXIT_RETRY,
+            ) from None
+        published = _slug_in(answer, "public_slug")
+        waiting = answer.get("status") == "waiting_for_heartbeat"
+        if not waiting and (answer.get("status") != "published" or published is None):
+            raise GuardianError(
+                "the server's answer was not understood; the page may be public now", EXIT_RETRY
+            )
+        state.slug = published or slug or state.slug
+        state.unpublished = False
+        _save_after(store, state, "the server allowed the page, so it may be PUBLIC now")
+    if waiting:
+        how = "send" if state.slug else "send --slug <public name>"
+        return [
+            f"The page is allowed again. It appears after the next hardshell guardian {how}."
+        ], None
+    return [
+        f"The server published the trust page: {_page_url(published)}",
+        "It shows the last summary the server received; the next send brings it up to date.",
+    ], published
+
+
+def deactivate(
+    node_id: str | None = None, key_source: str | None = None
+) -> tuple[list[str], str | None]:
+    """Unpublish the page and remove the registration on the server, then delete the local files.
+
+    With a name and a key it also works for a machine whose files are gone. Nothing local is
+    deleted before the server said yes: without the key nobody could take the page down.
+    Returns (lines, public name if known).
+    """
+    if (node_id is None) != (key_source is None):
+        raise GuardianError("--node-id and --key-file go together", EXIT_ACTION)
+    key = None
+    if node_id is not None:
+        if not _NODE_ID.fullmatch(node_id) or _LICENSE_KEY.fullmatch(node_id):
+            raise GuardianError("--node-id must be the name of a registered machine", EXIT_ACTION)
+        key = read_license_key(key_source)
+    with open_store() as store:
+        stored = slug = None
+        try:
+            stored = store.registration()
+            slug = store.state(node_id or stored.node_id).slug
+        except GuardianError:
+            pass  # damaged files do not stop a removal with a name and a key
+        if node_id is None:
+            if stored is None:
+                raise GuardianError(
+                    "NOT DONE: there is no usable registration on this machine, so the server was "
+                    f"not asked and nothing was deleted. {_still_public(None)} Run deactivate "
+                    "with --node-id and --key-file, or with --local-only to delete only what is "
+                    "stored here",
+                    EXIT_ACTION,
+                )
+            node_id, key = stored.node_id, stored.key
+        answer = _stop(DEACTIVATE_PATH, key, node_id, slug, "deactivate")
+        if answer.get("status") != "deactivated":
+            raise GuardianError(
+                f"the server's answer was not understood. {_still_public(slug)} "
+                "The key and registration on this machine were kept",
+                EXIT_RETRY,
+            )
+        if answer.get("page") != "unpublished":
+            raise GuardianError(
+                f"the server removed the registration of {node_id}, but did not say that the page "
+                f"is gone. {_still_public(slug)} The key on this machine was kept",
+                EXIT_ACTION,
+            )
+        lines = [
+            f"The server removed the registration of {node_id} and unpublished its trust page.",
+            "The place in the licence is free again.",
+        ]
+        if stored is not None and stored.node_id == node_id:
+            try:
+                store.purge()
+            except GuardianError as error:
+                raise GuardianError(f"{lines[0]} But {error}", error.exit_code) from None
+            lines.append(_DELETED)
+        else:
+            lines.append("Nothing was deleted from this machine: its files are not of that name.")
+    return [*lines, _NOT_CANCELLED], slug
+
+
+_DELETED = "Deleted from this machine: the licence key, the registration and the send record."
+_NOT_CANCELLED = "This does not cancel the licence or its payment."
+
+
+def deactivate_local() -> list[str]:
     """Delete what this machine stores. The server is not contacted, so say what it keeps."""
     registration = state = None
     with open_store() as store:
@@ -878,15 +1076,54 @@ def deactivate() -> list[str]:
             pass
         found = store.purge()
     if not found:
-        return [f"Nothing was stored in {STATE_DIR}."]
+        return [f"Nothing was stored in {STATE_DIR}. The server was not contacted."]
     until = f" until {_format_time(registration.expires_at)}" if registration else ""
-    page = f" ({OFFICIAL_ORIGIN}/trust/{state.slug})" if state and state.slug else ""
+    name = registration.node_id if registration else "<machine name>"
+    if state and state.unpublished:
+        page = "- the last summary; the trust page was already unpublished"
+    else:
+        page = f"- the last summary. {_still_public(state.slug if state else None)}"
     return [
-        "Deleted from this machine: the licence key, the registration and the send record.",
+        _DELETED,
         "This machine can no longer send. The server was not contacted and still has:",
         "- this machine's name, which counts towards the number of machines of the licence",
         f"- the registration it issued, which stays valid{until}",
-        f"- the last summary, and the trust page if you published one{page}: it is shown as "
-        "stale, not removed",
-        "This does not cancel the licence or its payment.",
+        page,
+        "To remove them later you need the licence key: hardshell guardian deactivate "
+        f"--node-id {name} --key-file <file>",
+        _NOT_CANCELLED,
     ]
+
+
+def _page_shown(slug: str) -> bool | None:
+    """Whether strangers can open the page now. None if the answers do not settle it."""
+    hidden = 0
+    for path in (f"/trust/{slug}", f"/trust/{slug}.json"):
+        try:
+            status, answer = _request("GET", path)
+        except GuardianError:
+            continue
+        if status == 200:
+            return True
+        hidden += status == 404 and answer.get("error") == "not_found"
+    return False if hidden == 2 else None
+
+
+def check_page(slug: str, public: bool) -> str:
+    """Open the page as a stranger would, twice if a cache may still hold the old answer.
+    Returns what was seen, or raises GuardianError if it is not what the server said."""
+    shown = _page_shown(slug)
+    if shown is not public:
+        time.sleep(PAGE_CACHE_SECONDS)
+        shown = _page_shown(slug)
+    url = _page_url(slug)
+    if shown is public:
+        return f"Checked: {url} " + ("can be opened." if public else "can no longer be opened.")
+    if shown is None:
+        seen = "could not be checked"
+    else:
+        seen = "can STILL be opened" if shown else "cannot be opened yet"
+    raise GuardianError(
+        f"the server accepted the change, but {url} {seen}; open it yourself in a few minutes",
+        EXIT_RETRY,
+    )

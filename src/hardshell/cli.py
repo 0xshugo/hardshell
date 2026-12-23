@@ -1927,12 +1927,67 @@ def guardian_status() -> None:
     typer.echo("\n".join(_run_guardian(guardian.status)))
 
 
-@guardian_app.command("deactivate")
-def guardian_deactivate() -> None:
-    """Delete the key and registration stored on this machine; the server is not contacted."""
+def _run_guardian_page(action, *, public: bool) -> None:
+    """Print what the server answered, then what a stranger sees at the page's address."""
     from hardshell import guardian
 
-    typer.echo("\n".join(_run_guardian(guardian.deactivate)))
+    lines, slug = _run_guardian(action)
+    typer.echo("\n".join(lines))
+    if slug is not None:
+        typer.echo("Checking the public address (up to 80 seconds) ...")
+        typer.echo(_run_guardian(lambda: guardian.check_page(slug, public)))
+    elif not public:
+        typer.echo("No public name is stored here. If you published a page, open its address.")
+
+
+@guardian_app.command("unpublish")
+def guardian_unpublish() -> None:
+    """Take the trust page down; the machine stays registered and sending goes on."""
+    from hardshell import guardian
+
+    _run_guardian_page(guardian.unpublish, public=False)
+
+
+@guardian_app.command("publish")
+def guardian_publish(
+    slug: Annotated[
+        str | None, typer.Option("--slug", help="Another public name (default: the one you had)")
+    ] = None,
+) -> None:
+    """Show the trust page again after unpublish: anyone can open it."""
+    from hardshell import guardian
+
+    _run_guardian_page(lambda: guardian.publish(slug), public=True)
+
+
+@guardian_app.command("deactivate")
+def guardian_deactivate(
+    local_only: Annotated[
+        bool,
+        typer.Option(
+            "--local-only",
+            help="Only delete the files here, without the server: the trust page STAYS PUBLIC",
+        ),
+    ] = False,
+    node_id: Annotated[
+        str | None,
+        typer.Option("--node-id", help="A machine whose files are gone (with --key-file)"),
+    ] = None,
+    key_file: Annotated[
+        str | None,
+        typer.Option("--key-file", help="File with the licence key (mode 0600), or - (stdin)"),
+    ] = None,
+) -> None:
+    """Take the trust page down, remove the registration on the server, then delete the key here."""
+    from hardshell import guardian
+
+    if not local_only:
+        _run_guardian_page(lambda: guardian.deactivate(node_id, key_file), public=False)
+        return
+    if node_id is not None or key_file is not None:
+        typer.echo("guardian: --local-only takes no other option", err=True)
+        raise typer.Exit(guardian.EXIT_ACTION)
+    typer.echo("\n".join(_run_guardian(guardian.deactivate_local)))
 
 
 # ── Internal async implementations ──────────────────────────────────────────
