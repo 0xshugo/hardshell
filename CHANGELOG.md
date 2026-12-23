@@ -18,7 +18,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   be taken as still public, also when the registration file is missing or damaged and when the
   command is interrupted. Local files are deleted only when both the name and the key match. Only
   `publish --slug` changes the public name; `send --slug` sets the first one and says so afterwards.
-  Each command then opens the public address and reports what it saw.
+  Each command then opens the public address and reports what it saw. Before a request that may
+  publish the page is sent, the state is saved as not known, and only a clear answer settles it: after
+  a lost answer, `Ctrl-C` or a kill, `status` says `NOT KNOWN` and never `unpublished`. While the page
+  is or may be public, `deactivate --local-only` keeps the key unless `--page-may-be-public` is given,
+  and `activate` does not replace the registration of another name or key unless `--replace` is given.
 - **`hardshell guardian activate / send / status / deactivate`** (2026-12-23): the client of the paid version.
   It registers a machine, sends a posture summary and publishes a trust page. The scan report
   itself is never sent: the summary is built from counts, fixed-vocabulary words, normalised
