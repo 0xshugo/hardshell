@@ -9,7 +9,7 @@ hardshell unifies multiple security scanners (Trivy, Grype, Lynis, Nuclei) with 
 - **Product overview & architecture**: https://aoifuture.com/apps/hardshell/
 - **Terms & legal notice (Tokushoho)**: https://aoifuture.com/apps/hardshell/terms
 
-**Hardshell Community** (this repository, MIT) is free, local-first, and requires no account or subscription. For solo operators who also want an off-host Out-of-Band Witness, a Public Verified Trust Page, Ed25519 offline-verifiable entitlements (up to 3 VPS nodes), and a 1-Tap HCAP v0.2 approval & pre-change rollback broker, see **Hardshell Solo Guardian** (14-day free trial) on [aoifuture.com/apps/hardshell](https://aoifuture.com/apps/hardshell/). Community scans and monitored VPS uptime remain fail-open even if a subscription expires or the relay is unreachable.
+**Hardshell Community** (this repository, MIT) is free, local-first, and requires no account or subscription. **Hardshell Solo Guardian**, the paid version, is **in preparation and cannot be bought right now** (new purchases are paused). It is planned to register up to 3 VPS nodes, send posture summaries off-host on a schedule and publish them as a page you can share. The page shows what your own node reported; it is not a third-party certification. Alerts when a node stops reporting and remote approval are not part of it. [Join early access (free)](https://aoifuture.com/contact?topic=hardshell-early-access). Community scans and monitored VPS uptime remain fail-open even if a subscription expires or the relay is unreachable.
 
 Roadmap: [Autonomous Defense (Community)](docs/autonomous-defense-roadmap.md).
 
@@ -41,8 +41,14 @@ Third-party Python packages can register adapters through the `hardshell.adapter
 
 ## Install
 
+Install from this repository. This project is not on PyPI: the package named `hardshell` there is a
+different product by another author, so `pip install hardshell` does not install this tool.
+
 ```bash
-# With pip
+git clone https://github.com/0xshugo/hardshell.git
+cd hardshell
+
+# With pip (Python 3.12 or later, in a virtual environment)
 pip install .
 
 # With uv (application only)
@@ -73,8 +79,9 @@ hardshell scan --scanner system
 # Multiple scanners
 hardshell scan --scanner system,trivy
 
-# With CTI enrichment (EPSS + CISA KEV)
-hardshell scan --enrich
+# With CTI enrichment (EPSS + CISA KEV). The default scanner is `system`, which checks settings
+# and finds no vulnerabilities; name a vulnerability scanner (trivy, grype, trivy-image) as well
+hardshell scan --scanner system,trivy --enrich
 
 # With LLM analysis (requires claude CLI)
 hardshell scan --analyze
@@ -96,7 +103,14 @@ hardshell status
 
 # Show config
 hardshell config
+
+# Guardian (paid): show what would be sent; uses no network
+hardshell guardian send --scan scan.json --early-warning early-warning.json --dry-run
 ```
+
+`hardshell guardian activate / send / status / deactivate` registers a machine, sends a posture summary every
+15 minutes and publishes a trust page. What is sent, and how to set it up:
+[docs/guardian.md](docs/guardian.md) (Japanese). All other commands work without it.
 
 ## Configuration
 
@@ -276,7 +290,10 @@ API異常、曖昧さ、非該当というモデル回答でも既存候補を�
 
 スキャン結果には `status` と `scanner_status` を追加しています。
 Trivyの異常終了・不正/空レポート、要求したscannerの欠落は `partial` と終了コード2で報告し、
-検出0件の成功として扱いません。古いレポートの既定状態は `legacy_unverified` です。
+検出0件の成功として扱いません。`--scanner all` は全scannerの要求なので、未導入のものを
+`unavailable` として記録し `partial` にします（既定の `system` だけのスキャンは変わりません）。
+対象のない `nuclei` は失敗です。scannerが対象の一部しか見られなかったとき、対象がなかったときは
+`scanner_evidence` の `coverage`（`partial` / `none`）に残します。古いレポートの既定状態は `legacy_unverified` です。
 
 ### 取得負荷と費用の制限
 

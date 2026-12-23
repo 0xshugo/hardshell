@@ -8,6 +8,45 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **`hardshell guardian activate / send / status / deactivate`** (2026-12-23): the client of the paid version.
+  It registers a machine, sends a posture summary and publishes a trust page. The scan report
+  itself is never sent: the summary is built from counts, fixed-vocabulary words, normalised
+  times and digests, and an unknown word becomes `other`. `send --dry-run` prints everything that
+  would be sent without using the network. The licence key is read from a private file or standard
+  input, never from an argument; the destination is fixed and redirects are refused. Exit codes:
+  1 temporary, 2 action needed, 3 report missing, broken, older than 24 hours or over 128 MB. A zero is sent
+  only when it was verified: unless `trivy` or `grype` finished checking the OS packages of the
+  host, after an incomplete scan, with a vulnerability of unknown severity, or without matching
+  against CISA KEV, it is sent as `null` ("not verified"), and `completed_scanners` names what
+  did finish. The default scan is `system` only and therefore never "verified". One command at a time uses the state directory, so a
+  running `send` cannot write back what `deactivate` or `activate` replaced. `--remediation-dir`
+  names the receipts folder. `deactivate` deletes the key and registration from the machine and
+  lists what the server keeps. Example units `hardshell-guardian.*` (send every 15 minutes),
+  `hardshell-guardian-scan.*` (scan with `--scanner system,trivy --enrich` every 12 hours; needs
+  Trivy) and `hardshell-guardian-watch.*` (early warning every hour, because one source allows
+  four requests an hour), run so far only on an Ubuntu 24.04 test machine, and `docs/guardian.md`. No new dependency.
+- **`allowlisted` in the scan report** (2026-12-23): how many findings the `allowlist` took out, by
+  severity and in CISA KEV. The findings shown, the score, the notification and the exit code are
+  as before. `hardshell guardian send` counts them as open and the check as partial, so a summary
+  is never "verified" because of the allowlist. No new item is sent. In the JSON of the free scan,
+  taking out a finding that has only a GHSA number with the `allowlist` now changes `kev_checked`
+  from `true` to `false`: what was taken out is also matched against CISA KEV, and a finding
+  without a CVE number cannot be.
+- **`kev_checked` in the scan report** (2026-12-23): `true` when `--enrich` really matched the
+  findings against a valid CISA KEV catalog, so "none exploited" and "not checked" can be told
+  apart. An empty or malformed catalog, a scan in which neither `trivy` nor `grype` finished the
+  host and a vulnerability without a CVE number count as not checked. A `grype` finding under
+  another id (GHSA, GO) is matched, and marked, by the CVE ids that grype relates to it; without
+  one it counts as not checked. The default free scan is unchanged.
+- **`coverage` in `scanner_evidence`** (2026-12-23): a scanner says `complete` only with evidence
+  that it looked. Everything else is `partial` with the reason: an OS release that is not on the
+  list of releases whose advisories were seen to match (Debian testing and Kali finish without an
+  error and match nothing), out of support or without checked packages (`trivy`, `trivy-image`,
+  `grype`), scanner settings that can hide findings (`trivy.yaml`, `.trivyignore`, `TRIVY_*`,
+  grype's own), a system setting that could not be read (`system`), a report that is old or cut
+  off (`lynis`). nginx or PHP running outside the containers that `docker ps` lists, which early
+  warning does not inspect, is now listed in `coverage_gaps`: on the host, in Podman, Kubernetes
+  or LXC, PHP inside Apache, FrankenPHP. Their exit codes are unchanged.
 - **opsd verb `install-wheel`** (2026-12-23, Tier 0 PR, owner review: it widens what opsd can
   do as root): rebuilds `/opt/hardshell-executor/venv` from the production tree at HEAD, only
   when the tree is on `main`, has no tracked change and HEAD is in `origin/main`. The helper
@@ -21,6 +60,30 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   `--deps-dir` and writes `/opt/hardshell-executor/installed-wheel.json`; `version.json` gains
   `executor_wheel` and the metric `hardshell_executor_wheel_code_drift` feeds the new alert
   `HardshellExecutorWheelDrift` (venv code behind the tree for 24h).
+
+### Changed
+
+- **`hardshell watch` does not wait for news of PHP on a server without PHP** (2026-12-23): when
+  the sources of PHP are incomplete, it reads the names of all files on the host (with the images
+  and stopped containers of Docker) and in every running container. Only when all of it was read
+  and no PHP was found are the gaps of the PHP sources left out, so that `watch` can exit 0; the
+  report then says `php_confirmed_absent`. Anything that could not be read leaves them as before.
+- **`hardshell watch` also looks for PHP that is not running** (2026-12-24): the same search now runs
+  every time, so that PHP started by cron is seen. PHP files that no checked version explains, and a
+  search that could not be finished, are listed as `php_runtime_unverified` in `coverage_gaps`.
+  The exit code is unchanged; a run takes some seconds longer. Running programs whose name contains
+  `nginx` or `php`, and `swoole-cli`, are now recognised as nginx and PHP.
+- **`runtime-eol` lists every other disk it did not search** (2026-12-24): file systems of any type
+  that is not known to hold no programs (CIFS, virtiofs, 9p, SSHFS, NTFS through FUSE, Ceph, exFAT,
+  ReiserFS and unknown ones) are in `not_searched`, and the scanner is then `partial`.
+- **A scanner that did not look no longer reads as "nothing found"** (2026-12-23):
+  `hardshell scan --scanner all` now lists scanners that are not installed as `unavailable`, and
+  `nuclei` without a target fails; both make the scan partial (exit 2). `scanner_evidence` gains
+  `coverage` (`complete`, `partial`, `none`) for `trivy`, `trivy-image`, `grype`, `nuclei`, `ssl`
+  and `runtime-eol`, for example when Trivy does not recognise the operating system. The default
+  scan (`system`) is unchanged.
+- README and roadmap: the paid version is in preparation and new purchases are paused, as on the
+  product page.
 
 ### Removed
 
@@ -37,6 +100,26 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   `funding-public.pem` from the host.
 
 ### Fixed
+
+- **`runtime-eol` says when it did not search the whole host** (2026-12-23): a root that is not
+  there or could not be read in full, a `runtime_eol_roots` without `/`, and other disks (such as a
+  separate `/home`) were left out in silence, with the coverage `complete`. They are now listed in
+  `scanner_evidence.runtime-eol.not_searched` and the coverage is `partial`. The findings and the
+  exit code of `scan` are unchanged.
+- **Every nginx and PHP that `watch` sees now has a checked version or a coverage gap**
+  (2026-12-23): in a container started through a script, with the program off `PATH`, or with nginx
+  and PHP side by side, `watch` could report no gap and exit 0 without knowing a version. What the
+  process list, the image metadata and the probes show is now tied to a version one by one, per
+  product and container. `watch` can exit 2 for an nginx it did not report before. A container
+  left out with `php_probe_exclude` is listed as a gap marked `excluded` (exit code unchanged).
+- **End of support dates** (2026-12-23): `system.os` uses the last day of free public security
+  updates everywhere. Ubuntu 24.04 is 2029-05-31, not 2034-03-31, which needs a subscription; the
+  dates of Debian 11 and 12, Ubuntu 20.04, 22.04, 25.10 and 26.04 and AlmaLinux 8 move by days or
+  weeks.
+- **`posture-export` read two fields of the scan report under the wrong name** (2026-12-23):
+  the number of exploited vulnerabilities (`kev_open`) was always 0 and failed scanners were never
+  named, so a summary could say `verified` with either present. It now reads `in_cisa_kev` and the
+  plain `scanner_status` words that `scan --format json` writes; the older form still works.
 
 - **rsi score report no longer scores retired provider `jev`** (2026-12-22): `ai_readiness_share` kept listing `jev` after PR #148 removed it, so `last_24h.jev` / `last_7d.jev` showed up as unscored gaps every day. Only `llm` is scored now.
 

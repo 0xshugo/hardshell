@@ -8,7 +8,8 @@ import shutil
 from urllib.parse import urlparse
 
 from hardshell.config import ScanConfig
-from hardshell.models import Finding, Severity
+from hardshell.models import SEVERITY_UNKNOWN, Finding, Severity
+from hardshell.scanners.trivy import failure_evidence
 
 SEVERITY_MAP = {
     "critical": Severity.CRITICAL,
@@ -16,33 +17,47 @@ SEVERITY_MAP = {
     "medium": Severity.MEDIUM,
     "low": Severity.LOW,
     "info": Severity.INFO,
-    "unknown": Severity.INFO,
 }
 
 
 class NucleiScanner:
     name = "nuclei"
 
+    def __init__(self) -> None:
+        self.evidence: dict[str, object] | None = None
+        self._bad_lines = 0
+
     @staticmethod
     def is_available() -> bool:
         return shutil.which("nuclei") is not None
 
     async def scan(self, config: ScanConfig) -> list[Finding]:
-        if not config.nuclei_targets:
-            return []
-
+        self.evidence = None
         args = self._build_cmd(config.nuclei_targets)
-        if "-u" not in args:
-            return []
+        requested, used = len(config.nuclei_targets), args.count("-u")
+        if not used:
+            # Nothing was sent anywhere: zero findings must not read as clean.
+            raise RuntimeError("scanner_no_targets")
 
         proc = await asyncio.create_subprocess_exec(
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _ = await proc.communicate()
+        stdout, stderr = await proc.communicate()
+        if proc.returncode != 0:
+            self.evidence = failure_evidence("scanner_nonzero", proc.returncode, stdout, stderr)
+            raise RuntimeError("scanner_nonzero")
 
-        return self._parse(stdout.decode(errors="replace"))
+        self._bad_lines = 0
+        findings = self._parse(stdout.decode(errors="replace"))
+        self.evidence = {
+            "targets_requested": requested,
+            "targets_used": used,
+            "invalid_lines": self._bad_lines,
+            "coverage": "complete" if used == requested and not self._bad_lines else "partial",
+        }
+        return findings
 
     def _build_cmd(self, targets: list[str]) -> list[str]:
         args = [
@@ -72,11 +87,12 @@ class NucleiScanner:
             try:
                 data = json.loads(line)
             except json.JSONDecodeError:
+                self._bad_lines += 1
                 continue
 
             info = data.get("info", {})
             template_id = data.get("template-id", "unknown")
-            sev = SEVERITY_MAP.get(info.get("severity", "unknown"), Severity.INFO)
+            sev = SEVERITY_MAP.get(info.get("severity", "unknown"))
 
             # Extract CVE references if available
             refs = info.get("reference", [])
@@ -87,11 +103,12 @@ class NucleiScanner:
                 Finding(
                     id=finding_id,
                     scanner=self.name,
-                    severity=sev,
+                    severity=sev or Severity.INFO,
                     title=info.get("name", template_id),
                     description=info.get("description", "")[:500],
                     affected=data.get("matched-at", data.get("host", "")),
                     remediation=info.get("remediation"),
+                    metadata={} if sev else {SEVERITY_UNKNOWN: True},
                 )
             )
 

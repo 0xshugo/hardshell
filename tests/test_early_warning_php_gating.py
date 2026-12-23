@@ -119,7 +119,10 @@ def test_php_version_env_gives_version_without_exec(docker):
     assert asset["version_source"] == "image_env"
     assert asset["image_digest"] == DIGEST["coolify"]
     assert asset["image_ref"] == REF["coolify"]
-    assert inv["gaps"] == []
+    # The label of the image names nginx, and `nginx -v` did not answer in this container.
+    assert [(g["asset_id"], g["reason"]) for g in inv["gaps"]] == [
+        ("coolify", "nginx_runtime_unverified")
+    ]
     assert php_execs(docker) == []
     assert "APP_KEY" not in json.dumps(inv)
 
@@ -155,7 +158,7 @@ def test_unreadable_image_metadata_falls_back_to_probe_with_gap(docker):
     ]
 
 
-def test_exclusion_skips_probe_and_gap_and_is_reported(docker):
+def test_exclusion_skips_the_probe_and_is_a_gap(docker):
     policy = EarlyWarningConfig(
         php_probe_exclude=[
             {"container": "legacy-*", "reason": "php CLI removed; covered by trivy-image"},
@@ -164,7 +167,10 @@ def test_exclusion_skips_probe_and_gap_and_is_reported(docker):
     ).php_policy()
     inv = inventory(docker, ["legacy-php", "coolify", "php-app"], php_policy=policy)
     assert [a["asset_id"] for a in inv["assets"]] == ["php-app"]
-    assert inv["gaps"] == []
+    assert [g for g in inv["gaps"] if g["reason"] == "php_runtime_unverified"] == [
+        {"asset_id": name, "reason": "php_runtime_unverified", "excluded": True}
+        for name in ("legacy-php", "coolify")
+    ]
     assert php_execs(docker) == ["php-app"]
     assert inv["php_probe_excluded"] == [
         {

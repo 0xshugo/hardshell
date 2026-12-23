@@ -45,6 +45,7 @@ class _RegistryFileMixin:
             hashes.append(hashlib.sha256(raw).hexdigest())
         self.evidence = {
             "schema_version": 1,
+            "coverage": "complete",  # every source was read and has the expected shape
             "source_count": len(payloads),
             "targets_observed": sum(len(p[self.registry_section]) for _, p in payloads),
             "source_sha256": hashes,

@@ -27,8 +27,10 @@ from hardshell.models import Finding
 from hardshell.scanners.trivy import (
     cache_args,
     failure_evidence,
-    parse_report,
+    load_report,
+    os_packages_gap,
     result_findings,
+    settings_gap,
 )
 
 DOCKER_TIMEOUT_SECONDS = 60
@@ -148,7 +150,8 @@ class TrivyImageScanner:
             ref,
         ]
 
-    async def _list_images(self) -> list[RunningImage]:
+    async def _list_images(self) -> tuple[list[RunningImage], int]:
+        """The running images, and how many running containers are missing from them."""
         rc, out, err = await _run(
             ["docker", "ps", "--no-trunc", "--format", "{{.ID}}"], DOCKER_TIMEOUT_SECONDS
         )
@@ -157,7 +160,7 @@ class TrivyImageScanner:
             raise RuntimeError("docker_ps_failed")
         container_ids = [c for c in out.decode(errors="replace").split() if c]
         if not container_ids:
-            return []
+            return [], 0
 
         rc, c_out, err = await _run(
             [
@@ -193,11 +196,12 @@ class TrivyImageScanner:
         if rc != 0 and not i_out.strip():
             self.evidence = failure_evidence("docker_image_inspect_failed", rc, i_out, err)
             raise RuntimeError("docker_image_inspect_failed")
-        return build_inventory(container_lines, i_out.decode(errors="replace"))
+        images = build_inventory(container_lines, i_out.decode(errors="replace"))
+        return images, max(len(container_ids) - sum(len(i.containers) for i in images), 0)
 
-    def _image_findings(self, img: RunningImage, raw: str) -> list[Finding]:
+    def _image_findings(self, img: RunningImage, report: dict) -> list[Finding]:
         return result_findings(
-            parse_report(raw),
+            report["Results"],
             self.name,
             affected_suffix=f" ({img.display_ref})",
             metadata={
@@ -209,7 +213,8 @@ class TrivyImageScanner:
 
     async def scan(self, config: ScanConfig) -> list[Finding]:
         self.evidence = None
-        images = await self._list_images()
+        images, unlisted = await self._list_images()
+        settings = settings_gap()
 
         started = time.monotonic()
         deadline = started + config.trivy_image_budget_seconds
@@ -219,6 +224,7 @@ class TrivyImageScanner:
         scanned_ids: list[str] = []
         skipped: list[dict[str, object]] = []
         failures: list[dict[str, object]] = []
+        incomplete: list[dict[str, object]] = []
 
         def note(img: RunningImage, reason: str, extra: dict[str, object] | None = None):
             entry: dict[str, object] = {
@@ -253,17 +259,30 @@ class TrivyImageScanner:
                     note(img, "scanner_nonzero", {**ev, "seconds": elapsed})
                     return
                 try:
-                    found = self._image_findings(img, out.decode(errors="replace"))
+                    report = load_report(out.decode(errors="replace"))
+                    found = self._image_findings(img, report)
                 except RuntimeError as exc:
                     ev = failure_evidence(str(exc), rc, out, err, IMAGE_STDERR_TAIL_BYTES)
                     note(img, str(exc), {**ev, "seconds": elapsed})
                     return
                 findings.extend(found)
                 scanned.append(img.display_ref)
-                scanned_ids.append(img.image_id)
+                # The findings stay either way, but only proof makes the image a checked one.
+                if gap := os_packages_gap(report) or settings:
+                    incomplete.append(
+                        {"image_ref": img.display_ref, "image_id": img.image_id, "reason": gap}
+                    )
+                else:
+                    scanned_ids.append(img.image_id)
 
         await asyncio.gather(*(scan_one(img) for img in images))
 
+        if not images and not unlisted:
+            coverage = "none"
+        elif len(scanned_ids) == len(images) and not unlisted:
+            coverage = "complete"
+        else:
+            coverage = "partial"
         self.evidence = {
             "images_total": len(images),
             "images_scanned": len(scanned),
@@ -271,10 +290,13 @@ class TrivyImageScanner:
             "images_failed": len(failures),
             "containers_total": sum(len(i.containers) for i in images),
             "elapsed_seconds": round(time.monotonic() - started, 1),
-            "coverage": "complete" if len(scanned) == len(images) else "partial",
-            # Positive proof an image was scanned: early-warning reads "CVE absent for
-            # this image" as distro-fixed only for IDs listed here (or with findings).
+            "containers_not_listed": unlisted,
+            "coverage": coverage,
+            # Positive proof the OS packages of an image were checked: early-warning reads
+            # "CVE absent for this image" as distro-fixed only for IDs listed here (or with
+            # findings), never for those in "incomplete".
             "scanned_image_ids": sorted(scanned_ids),
+            "incomplete": incomplete,
             "skipped": skipped,
             "failures": failures[:MAX_RECORDED_FAILURES],
         }

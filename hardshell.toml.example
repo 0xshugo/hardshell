@@ -27,6 +27,8 @@ trivy_image_parallelism = 1         # 1-2 concurrent trivy processes
 # Nuclei scan targets (URLs)
 # runtime-eol (Node.js binaries behind their security release or past EOL; defaults shown)
 # runtime_eol_roots = ["/"]                 # find -xdev; container storage and /proc etc. pruned
+#                                          # add other disks, e.g. ["/", "/home"]: a part that is
+#                                          # left out makes the coverage "partial"
 # runtime_eol_cache_dir = "~/.cache/hardshell/runtime-eol"
 # runtime_eol_timeout_seconds = 300
 
@@ -51,13 +53,15 @@ agent_registry_paths = ["~/hardshell/build/hardshell-agent-posture.json"]
 # (php-fpm, frankenphp, docker-php-entrypoint, serversideup/php ...). When the image Env
 # has PHP_VERSION it is used as the runtime version and nothing is exec'd. apache2/httpd
 # in Entrypoint/Cmd (mod_php, e.g. freshrss) is probed too, but a miss is not a gap.
-# Containers with no signal are neither exec'd nor reported as php_runtime_unverified.
+# Containers with no signal are not exec'd. A PHP or nginx that runs there all the same is seen
+# in the process list and reported as a gap unless its version was checked.
 #
 # Rules: `container` / `image` are fnmatch globs on the container name / image ref
 # (every given field must match); `reason` is required and is copied into
 # early-warning.json `php_probe_excluded[]`.
 #
-# Never exec php and never report a PHP gap for these:
+# Never exec php in these. Each running one is reported as php_runtime_unverified with
+# "excluded": true; the exit code of watch does not change, `hardshell guardian` counts it:
 # [[early_warning.php_probe_exclude]]
 # container = "legacy-*"
 # reason = "php CLI removed from image; PHP CVEs covered by trivy-image"

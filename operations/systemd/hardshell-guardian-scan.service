@@ -1,0 +1,29 @@
+# Guardian (paid): the scan report that hardshell-guardian.service sends. Example; see
+# docs/guardian.md. Not needed when your own job already writes it every 12 hours.
+[Unit]
+Description=HardShell: scan for the posture summary
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/guardian.md
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# root, like a scan run by hand with sudo: the checks read system files and Docker.
+User=root
+UMask=0077
+StateDirectory=hardshell
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/hardshell
+Environment=HARDSHELL_HOME=/var/lib/hardshell
+TimeoutStartSec=1h
+Nice=10
+CPUQuota=50%
+
+# Scanners: system checks settings only. trivy looks for known vulnerabilities and has to be
+# installed separately (docs/guardian.md); without it, or another vulnerability scanner, the
+# summary says "not verified" instead of 0. Add trivy-image if you run containers.
+#
+# Exit code 2 means "report written, but a part could not be checked", and also "wrong
+# arguments". Only the first writes a report, so 2 counts as success only with a new file. The
+# last good report stays in place until then.
+ExecStart=/bin/sh -c 'rm -f scan.new.json; /opt/hardshell/venv/bin/hardshell scan --scanner system,trivy --enrich --format json --output scan.new.json; code=$$?; if [ "$$code" -eq 2 ] && [ -s scan.new.json ]; then code=0; fi; [ "$$code" -eq 0 ] && { mv -f scan.new.json scan.json || code=1; }; exit "$$code"'

@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 
 from hardshell.config import ScanConfig
-from hardshell.models import Finding, Severity
+from hardshell.models import SEVERITY_UNKNOWN, Finding, Severity
+from hardshell.scanners.os_support import support_gap
 
 SEVERITY_MAP = {
     "CRITICAL": Severity.CRITICAL,
     "HIGH": Severity.HIGH,
     "MEDIUM": Severity.MEDIUM,
     "LOW": Severity.LOW,
-    "UNKNOWN": Severity.INFO,
 }
 
 
@@ -48,6 +49,25 @@ ROOTFS_SKIP_FILES = (
     "**/LOCK",
     "**/.lock",
     "**/*.lck",
+)
+
+# Trivy reads these files from the current directory and every flag from ``TRIVY_*``. They can drop
+# findings (ignore list, severity, only fixed ones, another database) without a word in the report.
+SETTINGS_FILES = ("trivy.yaml", ".trivyignore", ".trivyignore.yaml", ".trivyignore.yml")
+HARMLESS_ENV = frozenset(
+    "TRIVY_" + name
+    for name in (
+        "CACERT",
+        "CACHE_DIR",
+        "DEBUG",
+        "DISABLE_TELEMETRY",
+        "FORMAT",  # always given on the command line, which wins
+        "NO_PROGRESS",
+        "QUIET",
+        "SCANNERS",  # always given on the command line, which wins
+        "SKIP_VERSION_CHECK",
+        "TIMEOUT",
+    )
 )
 
 # trivy's walk error when a file disappears mid-scan, e.g.
@@ -164,8 +184,8 @@ def failure_evidence(
     }
 
 
-def parse_report(raw: str) -> list[dict]:
-    """Validate a trivy JSON report and return its ``Results`` list."""
+def load_report(raw: str) -> dict:
+    """Validate a trivy JSON report and return it; ``Results`` is a non-empty list."""
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -179,7 +199,72 @@ def parse_report(raw: str) -> list[dict]:
     for result in data["Results"]:
         if not isinstance(result, dict):
             raise RuntimeError("scanner_invalid_report")
-    return data["Results"]
+    return data
+
+
+def parse_report(raw: str) -> list[dict]:
+    """Validate a trivy JSON report and return its ``Results`` list."""
+    return load_report(raw)["Results"]
+
+
+def _name(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def settings_gap() -> str | None:
+    """Whether trivy would pick up settings that can hide results. Call it before the run."""
+    if any(os.path.lexists(name) for name in SETTINGS_FILES) or any(
+        name.startswith("TRIVY_") and name not in HARMLESS_ENV for name in os.environ
+    ):
+        return "scanner_settings_may_hide_results"
+    return None
+
+
+def _entries(result: dict, key: str, *names: str) -> int | None:
+    """How many entries the list has; ``None`` when it is not a list of named entries."""
+    entries = result.get(key)
+    if entries is None:
+        return 0
+    if not isinstance(entries, list) or not all(
+        isinstance(entry, dict) and all(_name(entry.get(name)) for name in names)
+        for entry in entries
+    ):
+        return None
+    return len(entries)
+
+
+def os_packages_gap(report: dict) -> str | None:
+    """Why the report does not prove that the OS packages were checked; ``None`` when it does.
+
+    Trivy exits 0 also when it did not recognise the OS, has no advisories for it (Fedora: the OS
+    is named, but no result has the class ``os-pkgs``; Debian testing and Kali: all packages are
+    listed, none can match) or none that are current (end of support). The proof is an OS release
+    known to be checked plus an ``os-pkgs`` result that names at least one package.
+    """
+    metadata = report.get("Metadata")
+    os_info = metadata.get("OS") if isinstance(metadata, dict) else None
+    if (
+        not isinstance(os_info, dict)
+        or not _name(os_info.get("Family"))
+        or not _name(os_info.get("Name"))
+    ):
+        return "os_not_detected"
+    if os_info.get("EOSL", False) is not False:
+        return "os_out_of_support"
+    if gap := support_gap(os_info["Family"], os_info["Name"]):
+        return gap
+    counts: list[int | None] = []
+    for result in report["Results"]:
+        if result.get("Class") == "os-pkgs":
+            counts.append(_entries(result, "Packages", "Name"))
+            counts.append(_entries(result, "Vulnerabilities", "VulnerabilityID", "PkgName"))
+    return None if None not in counts and any(counts) else "os_packages_not_checked"
+
+
+def host_coverage(report: dict, target: str, settings: str | None = None) -> dict[str, object]:
+    """Whether the report covers the whole host, for ``scanner_evidence``."""
+    gap = "target_is_not_the_host" if target != "/" else os_packages_gap(report) or settings
+    return {"coverage": "partial", "coverage_gap": gap} if gap else {"coverage": "complete"}
 
 
 def vuln_location(target: str, vuln: dict) -> str | None:
@@ -197,10 +282,18 @@ def result_findings(
     findings: list[Finding] = []
     for result in results:
         target = result.get("Target", "") or ""
-        for vuln in result.get("Vulnerabilities") or []:
+        vulnerabilities = result.get("Vulnerabilities") or []
+        if not isinstance(vulnerabilities, list) or not all(
+            isinstance(vuln, dict) for vuln in vulnerabilities
+        ):
+            raise RuntimeError("scanner_invalid_report")
+        for vuln in vulnerabilities:
             cve_id = vuln.get("VulnerabilityID", "UNKNOWN")
-            sev = SEVERITY_MAP.get(vuln.get("Severity", "UNKNOWN"), Severity.INFO)
+            sev = SEVERITY_MAP.get(str(vuln.get("Severity", "UNKNOWN")))
             meta: dict[str, object] = dict(metadata or {})
+            if sev is None:
+                sev = Severity.INFO
+                meta[SEVERITY_UNKNOWN] = True
             meta["target"] = target
             if result.get("Type"):
                 meta["target_type"] = result["Type"]
@@ -268,6 +361,7 @@ class TrivyScanner:
     async def scan(self, config: ScanConfig) -> list[Finding]:
         self.evidence = None
         cmd = self._build_cmd(config.trivy_target, config.trivy_cache_dir)
+        settings = settings_gap()
 
         returncode, stdout, stderr = await self._run(cmd)
         retry: dict[str, object] = {}
@@ -284,12 +378,12 @@ class TrivyScanner:
             raise RuntimeError("scanner_nonzero")
 
         try:
-            findings = self._parse(stdout.decode(errors="replace"))
+            report = load_report(stdout.decode(errors="replace"))
+            findings = result_findings(report["Results"], self.name)
         except RuntimeError as exc:
             self.evidence = {**failure_evidence(str(exc), returncode, stdout, stderr), **retry}
             raise
-        if retry:
-            self.evidence = retry
+        self.evidence = {**host_coverage(report, config.trivy_target, settings), **retry}
         return findings
 
     def _parse(self, raw: str) -> list[Finding]:

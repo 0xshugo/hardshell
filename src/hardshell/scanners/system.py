@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import sys
@@ -38,13 +39,36 @@ def is_relay_process(name: str) -> bool:
 
 
 class SystemScanner:
+    """Settings of the host.
+
+    Each check adds its item to ``_looked`` only after it read what it needs. An item of ``ITEMS``
+    that is missing at the end was not looked at, whatever the reason, and makes the coverage
+    ``partial``. fail2ban and Docker not being installed is a result, not a gap.
+    """
+
     name = "system"
+    ITEMS = (
+        "packages",
+        "listening_ports",
+        "ssh_config",
+        "firewall",
+        "fail2ban",
+        "automatic_updates",
+        "linux_lsm",
+        "docker",
+    )
+
+    def __init__(self) -> None:
+        self.evidence: dict[str, object] | None = None
+        self._looked: set[str] = set()
 
     @staticmethod
     def is_available() -> bool:
         return True  # Always available — built-in checks only
 
     async def scan(self, config: ScanConfig) -> list[Finding]:
+        self.evidence = None
+        self._looked = set()
         checks = [
             self._check_os_packages(),
             self._check_listening_ports(),
@@ -60,6 +84,8 @@ class SystemScanner:
         for result in results:
             if isinstance(result, list):
                 findings.extend(result)
+        gaps = [item for item in self.ITEMS if item not in self._looked]
+        self.evidence = {"coverage": "partial" if gaps else "complete", "not_checked": gaps}
         if any(isinstance(result, BaseException) for result in results):
             raise RuntimeError("scanner_incomplete")
         return findings
@@ -88,6 +114,8 @@ class SystemScanner:
         if shutil.which("apt"):
             rc, out, _ = await self._run("apt", "list", "--upgradable")
             if rc == 0:
+                if out.strip():  # apt prints a heading even when nothing can be upgraded
+                    self._looked.add("packages")
                 lines = [ln for ln in out.strip().splitlines() if "/" in ln and "Listing" not in ln]
                 security_lines = [ln for ln in lines if "security" in ln.lower()]
 
@@ -118,6 +146,8 @@ class SystemScanner:
 
         elif shutil.which("dnf"):
             rc, out, _ = await self._run("dnf", "check-update", "--security", "-q")
+            if rc == 0 or out.strip():
+                self._looked.add("packages")
             if rc == 100:  # dnf returns 100 when updates are available
                 lines = [ln for ln in out.strip().splitlines() if ln.strip()]
                 if lines:
@@ -145,6 +175,8 @@ class SystemScanner:
         rc, out, _ = await self._run("ss", "-tlnp")
         if rc != 0:
             return findings
+        if out.strip():  # ss prints a heading even when nothing listens
+            self._looked.add("listening_ports")
 
         seen_ports: set[str] = set()
         for line in out.strip().splitlines()[1:]:  # skip header
@@ -267,8 +299,10 @@ class SystemScanner:
         config_paths = [Path("/etc/ssh/sshd_config")]
         # Include drop-in configs
         dropin = Path("/etc/ssh/sshd_config.d")
+        readable = True
         if dropin.is_dir():
             config_paths.extend(sorted(dropin.glob("*.conf")))
+            readable = os.access(dropin, os.R_OK | os.X_OK)  # glob() hides a refused listing
 
         combined = ""
         for p in config_paths:
@@ -276,7 +310,11 @@ class SystemScanner:
                 try:
                     combined += p.read_text()
                 except PermissionError:
-                    pass
+                    readable = False
+        # No main file is fine only when there is no SSH server that it would configure.
+        installed = shutil.which("sshd") or Path("/usr/sbin/sshd").exists()
+        if readable and (config_paths[0].exists() or not installed):
+            self._looked.add("ssh_config")
 
         if not combined:
             return findings
@@ -350,6 +388,8 @@ class SystemScanner:
 
         if shutil.which("ufw"):
             rc, out, _ = await self._run("ufw", "status")
+            if rc == 0 and "active" in out.lower():
+                self._looked.add("firewall")
             if rc == 0 and "inactive" in out.lower():
                 findings.append(
                     Finding(
@@ -373,6 +413,7 @@ class SystemScanner:
                 )
         elif shutil.which("firewall-cmd"):
             rc, out, _ = await self._run("firewall-cmd", "--state")
+            self._looked.add("firewall")
             if rc != 0 or "not running" in out.lower():
                 findings.append(
                     Finding(
@@ -387,6 +428,8 @@ class SystemScanner:
         elif shutil.which("iptables"):
             rc, out, _ = await self._run("iptables", "-L", "-n")
             if rc == 0:
+                if "Chain " in out:
+                    self._looked.add("firewall")
                 if out.count("ACCEPT") >= 3 and out.count("\n") < 12:
                     findings.append(
                         Finding(
@@ -399,6 +442,7 @@ class SystemScanner:
                         )
                     )
         else:
+            self._looked.add("firewall")
             findings.append(
                 Finding(
                     id="SYS-FW-NONE",
@@ -418,6 +462,7 @@ class SystemScanner:
         findings: list[Finding] = []
 
         if not shutil.which("fail2ban-client"):
+            self._looked.add("fail2ban")
             findings.append(
                 Finding(
                     id="SYS-F2B-MISSING",
@@ -431,6 +476,8 @@ class SystemScanner:
             return findings
 
         rc, out, _ = await self._run("fail2ban-client", "status")
+        if rc != 0 or out.strip():
+            self._looked.add("fail2ban")
         if rc != 0:
             findings.append(
                 Finding(
@@ -463,10 +510,12 @@ class SystemScanner:
         findings: list[Finding] = []
 
         if not shutil.which("apt"):
+            self._looked.add("automatic_updates")
             return findings  # Only relevant for Debian/Ubuntu
 
         auto_conf = Path("/etc/apt/apt.conf.d/20auto-upgrades")
         if not auto_conf.exists():
+            self._looked.add("automatic_updates")
             findings.append(
                 Finding(
                     id="SYS-AUTOUPD-OFF",
@@ -483,6 +532,7 @@ class SystemScanner:
         else:
             try:
                 content = auto_conf.read_text()
+                self._looked.add("automatic_updates")
                 if '"1"' not in content and '"true"' not in content.lower():
                     findings.append(
                         Finding(
@@ -506,6 +556,7 @@ class SystemScanner:
         if not sys.platform.startswith("linux"):
             return findings
 
+        readable = Path("/sys/module").exists()
         apparmor_enabled = False
         selinux_enforcing = False
 
@@ -514,14 +565,16 @@ class SystemScanner:
             try:
                 apparmor_enabled = apparmor_flag.read_text().strip().lower() in {"y", "yes", "1"}
             except (OSError, PermissionError):
-                pass
+                readable = False
 
         selinux_flag = Path("/sys/fs/selinux/enforce")
         if selinux_flag.exists():
             try:
                 selinux_enforcing = selinux_flag.read_text().strip() == "1"
             except (OSError, PermissionError):
-                pass
+                readable = False
+        if readable:
+            self._looked.add("linux_lsm")
 
         if apparmor_enabled:
             findings.append(
@@ -746,7 +799,9 @@ class SystemScanner:
         findings: list[Finding] = []
 
         if not shutil.which("docker"):
+            self._looked.add("docker")
             return findings
+        complete = True
 
         # Docker daemon remote API exposure. Port 2375 is plaintext; 2376 is
         # conventionally TLS but is still a high-value management surface.
@@ -843,11 +898,12 @@ class SystemScanner:
                         )
                     )
             except (OSError, PermissionError):
-                pass
+                complete = False
 
         # Check for images using mutable tags.
         docker_fmt = "{{.Repository}}:{{.Tag}} {{.ID}} {{.CreatedSince}}"
         rc, out, _ = await self._run("docker", "images", "--format", docker_fmt)
+        complete = complete and rc == 0
         if rc == 0:
             for line in out.strip().splitlines():
                 if not line.strip():
@@ -869,6 +925,7 @@ class SystemScanner:
         # Inspect running containers without exposing their environment variables.
         container_ports: dict[str, dict] = {}
         rc, out, _ = await self._run("docker", "ps", "--format", "{{.Names}}")
+        complete = complete and rc == 0
         if rc == 0:
             for container in out.strip().splitlines():
                 container = container.strip()
@@ -882,7 +939,9 @@ class SystemScanner:
                     "docker", "inspect", "--format", inspect_fmt, container
                 )
                 if rc2 != 0 or inspect_out.count("|||") < 1:
+                    complete = False
                     continue
+                complete = complete and inspect_out.count("|||") >= 4
                 parts = inspect_out.strip().split("|||", 4)
                 host_raw = parts[0]
                 mounts_raw = parts[1]
@@ -908,12 +967,15 @@ class SystemScanner:
                 )
                 if isinstance(ports, dict):
                     container_ports[container] = ports
+                else:
+                    complete = False
 
         if container_ports and shutil.which("ufw"):
             try:
                 rc_ufw, out_ufw, _ = await self._run("ufw", "status")
             except RuntimeError:
                 rc_ufw, out_ufw = 1, ""
+            complete = complete and rc_ufw == 0
             ufw_active = rc_ufw == 0 and "status: active" in out_ufw.lower()
             if ufw_active:
                 docker_user_rules: str | None = None
@@ -932,6 +994,8 @@ class SystemScanner:
                     )
                 )
 
+        if complete:
+            self._looked.add("docker")
         return findings
 
     def _docker_ufw_bypass_findings(

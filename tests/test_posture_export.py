@@ -175,3 +175,72 @@ def test_posture_export_cli_smoke(tmp_path: Path, ed25519_keypair: tuple[str, st
     # Missing --sign-key-id with --sign-key must exit 2
     bad = runner.invoke(app, ["posture-export", "--sign-key", str(priv_path)])
     assert bad.exit_code == 2
+
+
+async def _real_scan_report(tmp_path: Path, monkeypatch, *, fail: bool) -> Path:
+    """A report written by the real scan command, with stand-in scanners."""
+    import typer
+
+    import hardshell.scanners
+    from hardshell.cli import _run_scan
+    from hardshell.config import ScanConfig
+    from hardshell.models import Finding, Severity
+
+    class Scanner:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def scan(self, _cfg) -> list[Finding]:
+            if self.name == "lynis":
+                if fail:
+                    raise RuntimeError("scanner broke")
+                return []
+            common = {"scanner": self.name, "title": "example", "affected": "openssl"}
+            common["severity"] = Severity.MEDIUM
+            return [
+                Finding(id="CVE-2026-1111", in_cisa_kev=True, **common),
+                Finding(id="CVE-2026-2222", **common),
+            ]
+
+    names = ["trivy", "lynis"]
+    monkeypatch.setattr(hardshell.scanners, "list_available_scanners", lambda: names)
+    monkeypatch.setattr(hardshell.scanners, "get_scanner", Scanner)
+    output = tmp_path / "scan.json"
+    wanted = [*names, "nuclei"] if fail else names
+    cfg = ScanConfig(scanners=wanted, enrich=False, format="json", output=str(output))
+    try:
+        await _run_scan(cfg)
+    except typer.Exit:
+        assert fail
+    return output
+
+
+async def test_real_scan_report_counts_exploited_and_names_failed_scanners(tmp_path, monkeypatch):
+    path = await _real_scan_report(tmp_path, monkeypatch, fail=True)
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["scanner_status"] == {"trivy": "ok", "lynis": "failed", "nuclei": "unavailable"}
+
+    payload = build_posture_summary(scan_report_path=path)["payload"]
+    assert payload["scan"]["kev_open"] == 1
+    assert payload["scan"]["failed_scanners"] == ["lynis", "nuclei"]
+    # An exploited vulnerability needs attention even when its severity is only medium.
+    assert payload["scan"]["counts"]["critical"] == 0
+    assert payload["overall_status"] == "attention_required"
+
+
+async def test_real_scan_report_without_failures_names_none(tmp_path, monkeypatch):
+    path = await _real_scan_report(tmp_path, monkeypatch, fail=False)
+    scan = build_posture_summary(scan_report_path=path)["payload"]["scan"]
+    assert (scan["status"], scan["failed_scanners"]) == ("complete", [])
+
+
+@pytest.mark.parametrize("state", ["failed", "unavailable", {"status": "failed"}, {}, None])
+def test_a_scanner_that_did_not_succeed_is_a_gap(tmp_path: Path, state):
+    warning = tmp_path / "early-warning.json"
+    warning.write_text(json.dumps({"status": "needs_review", "cases": []}), encoding="utf-8")
+    scan = tmp_path / "scan.json"
+    for value, expected in ((state, "partial_verified"), ("ok", "verified")):
+        report = {"status": "complete", "findings": [], "scanner_status": {"trivy": value}}
+        scan.write_text(json.dumps(report), encoding="utf-8")
+        summary = build_posture_summary(scan_report_path=scan, early_warning_path=warning)
+        assert summary["payload"]["overall_status"] == expected

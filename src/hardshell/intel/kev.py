@@ -9,38 +9,69 @@ from pathlib import Path
 
 import httpx
 
-from hardshell.models import Finding
+from hardshell.models import RELATED_CVES, VULNERABILITY_SCANNERS, Finding
 
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 CVE_ID = re.compile(r"CVE-\d{4}-\d{4,19}")
+# Debian's placeholder for an issue that has no CVE id. The catalog lists CVE ids only, so such
+# an issue cannot be in it. (A GHSA id is different: it often has a CVE id we do not know.)
+NO_CVE_ASSIGNED = re.compile(r"TEMP-\d+-[0-9A-F]+")
 KEV_REFRESH = timedelta(hours=6)  # a cached catalog younger than this is not fetched again
 KEV_MAX_BYTES = 16 * 1024 * 1024
 
 
-async def enrich_kev(findings: list[Finding]) -> None:
-    """Mark findings that appear in the CISA KEV catalog."""
-    cve_findings = [f for f in findings if f.is_cve]
-    if not cve_findings:
-        return
+async def enrich_kev(findings: list[Finding]) -> bool:
+    """Mark findings that appear in the CISA KEV catalog.
+
+    Returns whether every vulnerability was matched: ``True`` also when there was none,
+    ``False`` when no valid catalog could be fetched (the findings are then left as they are)
+    or when a vulnerability has no CVE id to match: neither its own id nor one that grype
+    relates to it (a GHSA id alone, for example).
+    """
+    all_matchable = not any(_unmatchable(f) for f in findings)
+    candidates = [(f, {f.id} if CVE_ID.fullmatch(f.id) else _related_cves(f)) for f in findings]
+    candidates = [(f, cves) for f, cves in candidates if cves]
+    if not candidates:
+        return all_matchable
 
     try:
         kev_cves = await _fetch_kev_cves()
-    except (httpx.HTTPError, KeyError, ValueError):
-        return  # Graceful degradation
+    except (httpx.HTTPError, ValueError):
+        return False  # Graceful degradation
 
-    for finding in cve_findings:
-        if finding.id in kev_cves:
+    for finding, cves in candidates:
+        if cves & kev_cves:
             finding.in_cisa_kev = True
             finding.has_public_exploit = True  # KEV implies active exploitation
+    return all_matchable
+
+
+def _related_cves(finding: Finding) -> set[str]:
+    """The CVE ids that grype relates to the finding; empty unless every one is a valid id."""
+    cves = finding.metadata.get(RELATED_CVES) if finding.scanner == "grype" else None
+    if not isinstance(cves, list):
+        return set()
+    if not all(isinstance(cve, str) and CVE_ID.fullmatch(cve) for cve in cves):
+        return set()
+    return set(cves)
+
+
+def _unmatchable(finding: Finding) -> bool:
+    if CVE_ID.fullmatch(finding.id) or NO_CVE_ASSIGNED.fullmatch(finding.id):
+        return False
+    if _related_cves(finding):
+        return False
+    # Other scanners report settings, not vulnerabilities, unless the id names one
+    # (nuclei: ``NUCLEI-CVE-2021-44228``).
+    named = finding.id.upper()
+    return finding.scanner in VULNERABILITY_SCANNERS or "CVE-" in named or "GHSA-" in named
 
 
 async def _fetch_kev_cves() -> set[str]:
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.get(KEV_URL)
         resp.raise_for_status()
-        data = resp.json()
-
-    return {v["cveID"] for v in data.get("vulnerabilities", [])}
+        return set(_parse_catalog(resp.json()))
 
 
 def _parse_catalog(data) -> dict[str, str]:

@@ -180,6 +180,56 @@ class ScanSummary(BaseModel):
         )
 
 
+# Scanners that look for known vulnerabilities.
+VULNERABILITY_SCANNERS = frozenset({"trivy", "trivy-image", "grype"})
+
+# The ones that look at the packages of the host itself. Without one of them, "0 vulnerabilities"
+# and "0 exploited" say nothing: ``system`` checks settings and ``trivy-image`` containers only.
+HOST_VULNERABILITY_SCANNERS = frozenset({"trivy", "grype"})
+
+# ``Finding.metadata`` key of a vulnerability whose severity the scanner did not know. It is shown
+# as info, but it may be critical, so it leaves "0 critical" unverified.
+SEVERITY_UNKNOWN = "severity_unknown"
+
+# ``Finding.metadata`` key: the CVE ids that grype itself relates to a finding whose own id is not
+# one (GHSA, GO, ...). CISA KEV lists CVE ids only, so these are what can be matched against it.
+RELATED_CVES = "related_cves"
+
+# Keys of ``ScanResult.allowlisted``. ``unknown`` is a vulnerability without a known severity.
+ALLOWLISTED_COUNTS = (*(severity.value for severity in Severity), "unknown", "in_cisa_kev")
+
+
+def count_allowlisted(findings: list[Finding]) -> dict[str, int]:
+    """What the allowlist took out of a report, as numbers only."""
+    counts = dict.fromkeys(ALLOWLISTED_COUNTS, 0)
+    for finding in findings:
+        unknown = SEVERITY_UNKNOWN in finding.metadata
+        counts["unknown" if unknown else finding.severity.value] += 1
+        counts["in_cisa_kev"] += finding.in_cisa_kev
+    return counts
+
+
+def scanner_outcomes(status: object, evidence: object = None) -> tuple[set[str], set[str]]:
+    """``(completed, incomplete)`` scanner names of a scan report.
+
+    Ending without an error is not evidence that a scanner looked at its whole target. Only
+    ``scanner_evidence[name]["coverage"] == "complete"`` is, and the scanner writes that word
+    after it saw proof in its own output. ``none`` (there was nothing to check) counts as neither;
+    ``partial``, any other value and no word at all count as incomplete.
+    """
+    completed: set[str] = set()
+    incomplete: set[str] = set()
+    evidence = evidence if isinstance(evidence, dict) else {}
+    for name, state in status.items() if isinstance(status, dict) else ():
+        own = evidence.get(name)
+        coverage = own.get("coverage") if isinstance(own, dict) else None
+        if state == "ok" and coverage == "complete":
+            completed.add(name)
+        elif state != "ok" or coverage != "none":
+            incomplete.add(name)
+    return completed, incomplete
+
+
 class ScanResult(BaseModel):
     """Complete result of a hardshell scan run."""
 
@@ -193,6 +243,20 @@ class ScanResult(BaseModel):
     status: str = "legacy_unverified"
     scanner_status: dict[str, str] = Field(default_factory=dict)
     scanner_evidence: dict[str, dict[str, object]] = Field(default_factory=dict)
+    kev_checked: bool = Field(
+        default=False,
+        description=(
+            "trivy or grype checked all OS packages of the host, and every vulnerability found "
+            "has a CVE id that was matched against a valid CISA KEV catalog (--enrich)"
+        ),
+    )
+    allowlisted: dict[str, int] | None = Field(
+        default=None,
+        description=(
+            "how many findings the allowlist took out of this report, by severity, and how many "
+            "of them are in the CISA KEV catalog; null when it was not recorded"
+        ),
+    )
 
     def sorted_findings(self) -> list[Finding]:
         """Return findings sorted by risk_score descending."""

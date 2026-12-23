@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import platform
 import socket
 from pathlib import Path
@@ -11,10 +12,17 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from typer.core import TyperGroup
 
 from hardshell import PROCESS_STARTED, __version__
 from hardshell.config import ScanConfig, load_config
-from hardshell.models import ScanResult, ScanSummary
+from hardshell.models import (
+    HOST_VULNERABILITY_SCANNERS,
+    ScanResult,
+    ScanSummary,
+    count_allowlisted,
+    scanner_outcomes,
+)
 
 app = typer.Typer(
     name="hardshell",
@@ -58,6 +66,40 @@ opsd_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(opsd_app, name="opsd")
+
+
+class _QuietGroup(TyperGroup):
+    """Wrong arguments are not repeated on the screen: one of them may be the licence key."""
+
+    def make_context(self, *args, **kwargs):
+        return self._quietly(super().make_context, *args, **kwargs)
+
+    def invoke(self, ctx):
+        return self._quietly(super().invoke, ctx)
+
+    @staticmethod
+    def _quietly(call, *args, **kwargs):
+        try:
+            return call(*args, **kwargs)
+        except typer.BadParameter.__base__ as error:  # click's UsageError, under any typer
+            if type(error).__name__ == "NoArgsIsHelpError":
+                raise
+        # Outside the handler, so that the original error is not chained to this one.
+        typer.echo(
+            "guardian: wrong arguments (not repeated here); "
+            "see hardshell guardian --help, or --help after the command",
+            err=True,
+        )
+        raise typer.Exit(2)
+
+
+guardian_app = typer.Typer(
+    name="guardian",
+    cls=_QuietGroup,
+    help="Guardian (paid): register, send a posture summary, trust page (docs/guardian.md).",
+    no_args_is_help=True,
+)
+app.add_typer(guardian_app, name="guardian")
 console = Console()
 
 
@@ -1569,12 +1611,14 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
 
     from hardshell.early_warning import build_report, collect_inventory
     from hardshell.intel.vendor import fetch_nginx, fetch_php
+    from hardshell.php_absence import look_for_php
 
     state = _guardian_root() / "build" / "state"
     advisories = []
     gaps = []
     source_requests = []
     observed_stamps = []
+    php_observed_at = None
     try:
         php_intel = await fetch_php(cache_dir=state / "vendor")
         for item in php_intel.get("advisories", []):
@@ -1583,10 +1627,12 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
             advisories.append(row)
         gaps.extend(php_intel.get("gaps", []))
         source_requests.extend(php_intel.get("source_requests", []))
-        if php_intel.get("observed_at"):
-            observed_stamps.append(php_intel["observed_at"])
+        php_observed_at = php_intel.get("observed_at")
     except Exception:
         gaps.append({"source": "php.net", "reason": "acquisition_failed"})
+    php_gaps = list(gaps)
+    if php_observed_at:
+        observed_stamps.append(php_observed_at)
     try:
         nginx_intel = await fetch_nginx(cache_dir=state / "vendor")
         for item in nginx_intel.get("advisories", []):
@@ -1611,6 +1657,7 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
         "gaps": gaps,
         "source_requests": source_requests,
     }
+    php_absent = False
     try:
         if inventory_path:
             if inventory_path.stat().st_size > 2 * 1024 * 1024:
@@ -1619,6 +1666,15 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
         else:
             php_policy, config_gap = _watch_php_policy(config_path)
             inventory = await asyncio.to_thread(collect_inventory, php_policy=php_policy)
+            # The probes see only what runs right now, so the files are searched every time.
+            php_absent, file_gaps = await asyncio.to_thread(look_for_php, inventory)
+            inventory["gaps"] = [*inventory["gaps"], *file_gaps]
+            # News of PHP that is missing matters only when there may be a PHP to warn about.
+            php_absent = php_absent and bool(php_gaps)
+            if php_absent:
+                intel["gaps"] = gaps[len(php_gaps) :]
+                nginx_stamps = observed_stamps[1:] if php_observed_at else observed_stamps
+                intel["observed_at"] = min(nginx_stamps) if nginx_stamps else None
             if config_gap:
                 inventory["gaps"] = [*inventory.get("gaps", []), config_gap]
         now = datetime.now(UTC)
@@ -1635,6 +1691,8 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
             advisory_first_seen=first_seen,
             kev=kev,
         )
+        if php_absent:
+            result["php_confirmed_absent"] = True
     except Exception:
         result = {
             "schema_version": 1,
@@ -1793,11 +1851,95 @@ def watch_exit_status(result: dict, *, ai: bool) -> tuple[int, list[str]]:
     return 0, notes
 
 
+# ── Guardian (paid) ─────────────────────────────────────────────────────────
+
+
+def _run_guardian(action):
+    """Run one Guardian action. Failures print fixed text only, never a traceback: its frames
+    would hold the licence key and the scan contents."""
+    from hardshell.guardian import EXIT_RETRY, GuardianError
+
+    try:
+        return action()
+    except GuardianError as error:
+        message, code = str(error), error.exit_code
+    except Exception as error:
+        message, code = f"unexpected failure ({type(error).__name__})", EXIT_RETRY
+    typer.echo(f"guardian: {message}", err=True)
+    raise typer.Exit(code)
+
+
+@guardian_app.command("activate")
+def guardian_activate(
+    node_id: Annotated[str, typer.Option("--node-id", help="A name you choose for this machine")],
+    key_file: Annotated[
+        str, typer.Option("--key-file", help="File with the licence key (mode 0600), or - (stdin)")
+    ],
+) -> None:
+    """Register this machine with a licence key read from a file or standard input."""
+    from hardshell import guardian
+
+    typer.echo("\n".join(_run_guardian(lambda: guardian.activate(node_id, key_file))))
+
+
+@guardian_app.command("send")
+def guardian_send(
+    scan: Annotated[Path, typer.Option("--scan", help="JSON report of hardshell scan")],
+    early_warning: Annotated[
+        Path, typer.Option("--early-warning", help="JSON report of hardshell watch")
+    ],
+    slug: Annotated[
+        str | None, typer.Option("--slug", help="Public name; publishes the trust page")
+    ] = None,
+    remediation_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--remediation-dir",
+            help="Folder with remediation receipts (default: build/remediation); only their "
+            "number and digests are sent",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print everything that would be sent, send nothing")
+    ] = False,
+) -> None:
+    """Send the posture summary once (exit 1: retry later, 2: action needed, 3: bad report)."""
+    from hardshell import guardian
+
+    root = Path(os.environ.get("HARDSHELL_HOME") or Path.cwd())
+    receipts = remediation_dir or root / "build" / "remediation"
+    inputs = (scan, early_warning, receipts, slug, remediation_dir is not None)
+    if dry_run:
+        shown, notes = _run_guardian(lambda: guardian.dry_run(*inputs))
+        typer.echo(json.dumps(shown, indent=2, ensure_ascii=False))
+    else:
+        lines, notes = _run_guardian(lambda: guardian.send(*inputs))
+        typer.echo("\n".join(lines))
+    for note in notes:
+        typer.echo(f"guardian: note: {note}", err=True)
+
+
+@guardian_app.command("status")
+def guardian_status() -> None:
+    """Show the last successful send, the expiry and the trust page URL."""
+    from hardshell import guardian
+
+    typer.echo("\n".join(_run_guardian(guardian.status)))
+
+
+@guardian_app.command("deactivate")
+def guardian_deactivate() -> None:
+    """Delete the key and registration stored on this machine; the server is not contacted."""
+    from hardshell import guardian
+
+    typer.echo("\n".join(_run_guardian(guardian.deactivate)))
+
+
 # ── Internal async implementations ──────────────────────────────────────────
 
 
 async def _run_scan(cfg: ScanConfig) -> None:
-    from hardshell.scanners import get_scanner, list_available_scanners
+    from hardshell.scanners import SCANNER_CLASSES, get_scanner, list_available_scanners
     from hardshell.scanners.base import ScanIncompleteError
 
     available = list_available_scanners()
@@ -1807,6 +1949,10 @@ async def _run_scan(cfg: ScanConfig) -> None:
     for name in cfg.scanners:
         if name == "all":
             scanners_to_run = [get_scanner(n) for n in available]
+            # Not installed is not "nothing found": say which ones were left out.
+            for missing in (n for n in SCANNER_CLASSES if n not in available):
+                scanner_status[missing] = "unavailable"
+                console.print(f"[yellow]Scanner '{missing}' not available, skipping[/yellow]")
             break
         if name in available:
             scanners_to_run.append(get_scanner(name))
@@ -1848,14 +1994,17 @@ async def _run_scan(cfg: ScanConfig) -> None:
         console.print(f"  Found {len(findings)} finding(s)")
         all_findings.extend(findings)
 
-    all_findings = _apply_allowlist(all_findings, cfg)
+    all_findings, allowlisted = _apply_allowlist(all_findings, cfg)
 
+    kev_checked = False
     if cfg.enrich:
         console.print("\n[cyan]▶ Enriching with CTI data...[/cyan]")
         from hardshell.intel.epss import enrich_epss
         from hardshell.intel.kev import enrich_kev
 
-        await enrich_kev(all_findings)
+        matched = await enrich_kev([*all_findings, *allowlisted])
+        completed, _ = scanner_outcomes(scanner_status, scanner_evidence)
+        kev_checked = matched and bool(completed & HOST_VULNERABILITY_SCANNERS)
         await enrich_epss(all_findings)
 
     from hardshell.analysis.scorer import score_findings
@@ -1871,6 +2020,8 @@ async def _run_scan(cfg: ScanConfig) -> None:
         status="complete" if all(v == "ok" for v in scanner_status.values()) else "partial",
         scanner_status=scanner_status,
         scanner_evidence=scanner_evidence,
+        kev_checked=kev_checked,
+        allowlisted=count_allowlisted(allowlisted),
     )
 
     if cfg.analyze:
@@ -1998,10 +2149,8 @@ def _output_report(result: ScanResult, cfg: ScanConfig) -> None:
 
 
 def _apply_allowlist(findings, cfg):
-    if not cfg.allowlist:
-        return findings
-    kept = []
-    suppressed = 0
+    """``(kept, suppressed)``. The report counts the suppressed ones without naming them."""
+    kept, suppressed = [], []
     for f in findings:
         match = False
         for entry in cfg.allowlist:
@@ -2011,9 +2160,9 @@ def _apply_allowlist(findings, cfg):
                 match = True
                 break
         if match:
-            suppressed += 1
+            suppressed.append(f)
         else:
             kept.append(f)
     if suppressed:
-        console.print(f"  [yellow]↳ Allowlist suppressed {suppressed} finding(s)[/yellow]")
-    return kept
+        console.print(f"  [yellow]↳ Allowlist suppressed {len(suppressed)} finding(s)[/yellow]")
+    return kept, suppressed

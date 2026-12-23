@@ -6,12 +6,15 @@ import fnmatch
 import hashlib
 import ipaddress
 import json
+import os
 import re
+import stat
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import IO, NamedTuple
 
 from hardshell.intel.vendor import VERSION, nginx_version_affected
 from hardshell.report_stream import read_report
@@ -440,10 +443,10 @@ PHP_WEAK_HINT = re.compile(r"(?<![a-z0-9])(?:apache2|httpd)(?![a-z0-9])", re.I)
 
 
 def _image_php_metadata(image_id: str) -> dict | None:
-    """Read-only ``docker image inspect``: PHP signals from image metadata, no exec.
+    """Read-only ``docker image inspect``: PHP and nginx signals from image metadata, no exec.
 
-    Only the ``PHP_VERSION`` and ``PHP_INI_DIR`` keys are read from Env; no other Env
-    value is retained. Returns None when the image cannot be inspected.
+    Only the ``PHP_VERSION``, ``PHP_INI_DIR`` and ``NGINX_VERSION`` keys are read from Env; no
+    other Env value is retained. Returns None when the image cannot be inspected.
     """
     try:
         raw = subprocess.check_output(
@@ -458,6 +461,7 @@ def _image_php_metadata(image_id: str) -> dict | None:
         return None
     signals: list[str] = []
     weak: list[str] = []
+    nginx: list[str] = []
     version = None
     for item in config.get("Env") or []:
         if not isinstance(item, str):
@@ -469,6 +473,8 @@ def _image_php_metadata(image_id: str) -> dict | None:
                 version = value
         elif key == "PHP_INI_DIR":
             signals.append("env:PHP_INI_DIR")
+        elif key == "NGINX_VERSION":
+            nginx.append("env:NGINX_VERSION")
     for field in ("Entrypoint", "Cmd"):
         tokens = config.get(field) or []
         if isinstance(tokens, str):
@@ -478,6 +484,8 @@ def _image_php_metadata(image_id: str) -> dict | None:
             signals.append(field.lower())
         elif PHP_WEAK_HINT.search(text):
             weak.append(field.lower())
+        if "nginx" in text.lower():
+            nginx.append(field.lower())
     labels = config.get("Labels") or {}
     if isinstance(labels, dict):
         signals.extend(
@@ -485,7 +493,17 @@ def _image_php_metadata(image_id: str) -> dict | None:
             for key, value in sorted(labels.items())
             if "php" in f"{key}={value}".lower()
         )
-    return {"php_version": version, "signals": signals, "weak_signals": weak}
+        nginx.extend(
+            f"label:{key}"
+            for key, value in sorted(labels.items())
+            if "nginx" in f"{key}={value}".lower()
+        )
+    return {
+        "php_version": version,
+        "signals": signals,
+        "weak_signals": weak,
+        "nginx_signals": nginx,
+    }
 
 
 def _php_rule(rules, name: str, image_ref: str) -> dict | None:
@@ -507,16 +525,16 @@ def _php_rule(rules, name: str, image_ref: str) -> dict | None:
     return None
 
 
-def _php_probe_plan(name: str, image: str, image_ref: str, policy: dict | None):
+def _php_probe_plan(name: str, image_ref: str, policy: dict | None, meta: dict | None):
     """Decide how to observe PHP in a container before any ``docker exec``.
 
     Returns ``(mode, detail)``:
-    - ``excluded``: config exclusion; no exec, no gap.
+    - ``excluded``: config exclusion; no exec, always a gap.
     - ``env``: image Env declares ``PHP_VERSION``; use it, no exec.
     - ``probe``: PHP signal (env/entrypoint/cmd/label/image ref, include rule, or image
       metadata unreadable); exec ``php``, a miss is ``php_runtime_unverified``.
-    - ``probe_quiet``: weak apache/httpd hint; exec ``php``, a miss is not a gap.
-    - ``skip``: no PHP signal; no exec, no gap.
+    - ``probe_quiet``: weak apache/httpd hint; exec ``php``, a miss is no sighting of PHP.
+    - ``skip``: no PHP signal; no exec, no sighting. A running PHP is still found by its process.
     """
     policy = policy or {}
     rule = _php_rule(policy.get("exclude"), name, image_ref)
@@ -526,7 +544,6 @@ def _php_probe_plan(name: str, image: str, image_ref: str, policy: dict | None):
             "image_ref": image_ref,
             "reason": rule.get("reason", ""),
         }
-    meta = _image_php_metadata(image)
     if meta is not None and meta["php_version"]:
         return "env", {"version": meta["php_version"], "signals": meta["signals"]}
     if _php_rule(policy.get("include"), name, image_ref) is not None:
@@ -559,43 +576,46 @@ def _php_env_asset(name: str, image: str, image_ref: str, version: str) -> dict:
 
 
 def _probe_container(name: str, php_policy: dict | None = None):
-    """Returns ``(assets, gaps, php_excluded)`` for one running container."""
+    """Returns ``(assets, gaps, php_excluded, sightings)`` for one running container.
+
+    ``gaps`` are probes that failed. What was seen without its version goes to ``sightings``,
+    which :func:`_unlinked_sightings` turns into gaps.
+    """
     image = _docker_image_id(name)
     image_ref = _docker_image_ref(name)
     labels = _docker_labels(name)
-    assets = []
-    gaps = []
+    meta = _image_php_metadata(image)
+    assets, gaps, excluded, sightings = [], [], [], []
     nginx_asset, nginx_gap = _probe_nginx_container(
         name, image=image, image_ref=image_ref, labels=labels
     )
     if nginx_asset is not None:
         assets.append(nginx_asset)
-    elif nginx_gap is not None and nginx_gap.get("reason") == "embedded_nginx_unverified":
+    elif nginx_gap is None:
+        if meta is not None and meta["nginx_signals"]:
+            details = {"nginx_signals": meta["nginx_signals"], "blocks_status": False}
+            sightings.append(_Sighting(name, "nginx", "image", details=details))
+    elif nginx_gap["reason"] in ("nginx_runtime_unverified", "embedded_nginx_unverified"):
+        sightings.append(_Sighting(name, "nginx", "image", details=nginx_gap))
+    else:
         gaps.append(nginx_gap)
-    elif nginx_gap is not None and nginx_gap.get("reason") in {
-        "image_changed",
-        "runtime_probe_timeout",
-        "nginx_runtime_unverified",
-    }:
-        # Known nginx-shaped asset or probe failure: do not also emit php_runtime_unverified.
-        return [], [nginx_gap], []
-    mode, detail = _php_probe_plan(name, image, image_ref, php_policy)
+
+    mode, detail = _php_probe_plan(name, image_ref, php_policy, meta)
     if mode == "excluded":
-        return assets, gaps, [detail]
-    if mode == "skip":
-        return assets, gaps, []
-    if mode == "env":
+        excluded.append(detail)
+        sightings.append(_Sighting(name, "php", "config", details={"excluded": True}))
+    elif mode == "env":
         assets.append(_php_env_asset(name, image, image_ref, detail["version"]))
-        return assets, gaps, []
-    php_asset, php_gap = _probe_php_container(name, image=image, image_ref=image_ref)
-    if php_asset is not None:
-        assets.append(php_asset)
-    elif php_gap is not None and php_gap.get("reason") == "php_runtime_unverified":
-        if mode == "probe" and not assets:
-            gaps.append({**php_gap, "php_signals": detail["signals"]})
-    elif php_gap is not None:
-        gaps.append(php_gap)
-    return assets, gaps, []
+    elif mode != "skip":
+        php_asset, php_gap = _probe_php_container(name, image=image, image_ref=image_ref)
+        if php_asset is not None:
+            assets.append(php_asset)
+        elif php_gap["reason"] != "php_runtime_unverified":
+            gaps.append(php_gap)
+        elif mode == "probe":
+            details = {"php_signals": detail["signals"]}
+            sightings.append(_Sighting(name, "php", "image", details=details))
+    return assets, gaps, excluded, sightings
 
 
 def _tunnel_projects(rows) -> set[str]:
@@ -675,6 +695,230 @@ def _exposure_context(
     return context
 
 
+HOST_PROC = Path("/proc")
+CONTAINER_MARKERS = (Path("/.dockerenv"), Path("/run/.containerenv"))
+
+
+WEB_PRODUCTS = ("nginx", "php")
+# The names that count as nginx or PHP. Processes and files on the disk are judged by the same
+# rule, so that no name is known to only one of them. A tool that merely has such a name counts
+# too: it stays unverified, which is the safe side.
+PROGRAM_NAMES = {"nginx": ("nginx",), "php": ("php", "swoole-cli")}
+# PHP as a library: libphp, mod_php, the plugins of uwsgi and unit.
+PHP_LIBRARY = re.compile(r"php[^/]*\.so(?:\.|$)", re.I)
+# What the program itself holds: the ``Server`` and ``X-Powered-By`` headers that it sends.
+PROGRAM_VERSION = {
+    "nginx": re.compile(rb"nginx/(\d+\.\d+\.\d+)"),
+    "php": re.compile(rb"X-Powered-By: PHP/(\d+\.\d+\.\d+)"),
+}
+PROGRAM_MAX_BYTES = 512 * 1024 * 1024
+PROGRAM_CHUNK_BYTES = 8 * 1024 * 1024
+PROGRAM_OVERLAP_BYTES = 64  # longer than anything that is searched for
+
+
+class _Sighting(NamedTuple):
+    """One place where nginx or PHP was seen. ``container`` is None for the host."""
+
+    container: str | None
+    product: str
+    source: str  # "process", "image" or "config"
+    version: str | None = None  # of the running program, for "process"
+    details: dict | None = None
+
+
+def _unlinked_sightings(assets: list[dict], sightings: list[_Sighting]) -> list[dict]:
+    """The one place that decides whether a seen nginx or PHP has evidence of its version.
+
+    Evidence is an asset of the same product in the same container. A process also has to run
+    the version of that asset, because a container can hold several builds. Everything else is
+    a gap, one for each container and product; nothing seen elsewhere cancels it.
+    """
+    evidence: dict[tuple, set] = {}
+    for asset in assets:
+        key = (asset["asset_id"], asset["product"])
+        evidence.setdefault(key, set()).add(asset["version"])
+    gaps: dict[tuple, dict] = {}
+    for seen in sightings:
+        key = (seen.container, seen.product)
+        versions = evidence.get(key, set()) if seen.container is not None else set()
+        if seen.source == "image" and versions:
+            continue
+        if seen.source == "process" and seen.version in versions:
+            continue
+        gap = {
+            "asset_id": "host" if seen.container is None else seen.container,
+            "reason": f"{seen.product}_runtime_unverified",
+            **(seen.details or {}),
+        }
+        if seen.container is None or (versions and seen.version is None):
+            gap["blocks_status"] = False  # listed without changing the watch exit code
+        first = gaps.setdefault(key, gap)
+        if "blocks_status" not in gap:
+            first.pop("blocks_status", None)
+    return list(gaps.values())
+
+
+def _container_of(pid: Path, container_ids: list[str]) -> str | None:
+    """Which of the containers that ``docker ps`` showed the process belongs directly to.
+
+    Podman, Kubernetes, LXC and containers inside a container are not probed by name, so what
+    runs in them stays on the list of the host.
+    """
+    owners = [line.rsplit("/", 1)[-1] for line in (pid / "cgroup").read_text().splitlines()]
+    for found in container_ids:
+        pattern = rf"(?:docker-)?{re.escape(found)}[0-9a-f]*(?:\.scope)?"
+        if found and any(re.fullmatch(pattern, owner) for owner in owners):
+            return found
+    return None
+
+
+def _in_probed_container(pid: Path, container_ids: list[str]) -> bool:
+    return _container_of(pid, container_ids) is not None
+
+
+def names_product(name: str, product: str) -> bool:
+    """Whether a program or process with this name counts as ``product``."""
+    name = name.lower()
+    return any(part in name for part in PROGRAM_NAMES[product])
+
+
+def _search_program(program: IO[bytes], pattern: re.Pattern[bytes]) -> set[bytes]:
+    """All that ``pattern`` finds in an open file, read in parts.
+
+    Not with mmap: a file that shrinks meanwhile would then end this process.
+    """
+    found: set[bytes] = set()
+    program.seek(0)
+    kept, part = b"", program.read(PROGRAM_CHUNK_BYTES)
+    while part:
+        following = program.read(PROGRAM_CHUNK_BYTES)
+        content = kept + part
+        for match in pattern.finditer(content):
+            # At the end of a part the match may be cut short; the next part has it in full.
+            if not following or match.end() < len(content):
+                found.add(match[match.lastindex or 0])
+        kept, part = content[-PROGRAM_OVERLAP_BYTES:], following
+    return found
+
+
+def _program_version(path: Path, product: str, known: dict) -> str | None:
+    """The version that a running program holds, read from its file. Nothing is executed."""
+    try:
+        # Without O_NONBLOCK, a pipe that took the place of the file would block here.
+        with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as program:
+            info = os.fstat(program.fileno())
+            key = (product, info.st_dev, info.st_ino)
+            if key not in known:
+                known[key] = None
+                if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= PROGRAM_MAX_BYTES:
+                    found = _search_program(program, PROGRAM_VERSION[product])
+                    if len(found) == 1:
+                        known[key] = found.pop().decode()
+            return known[key]
+    except (OSError, ValueError):
+        return None
+
+
+def _running_products(pid: Path, known: dict) -> tuple[dict[str, str | None], bool]:
+    """nginx and PHP that this process runs, with their versions, and whether all was readable.
+
+    The name of a process is not enough: a script that starts with ``#!/usr/bin/php`` and a
+    link give it another name, and a web server can load PHP as a module.
+    """
+    command = (pid / "comm").read_text(errors="replace").strip()
+    names, readable = [command], True
+    try:
+        names.append(os.readlink(pid / "exe").rsplit("/", 1)[-1])
+    except (FileNotFoundError, ProcessLookupError):
+        pass  # a kernel thread, or a process that ended
+    except OSError:
+        readable = False
+    try:
+        maps = (pid / "maps").read_text(errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        maps = ""
+    except OSError:
+        if command in ("apache2", "httpd"):
+            return {"php": None}, True  # its PHP module cannot be ruled out
+        maps, readable = "", False
+    if any(name.startswith("runsc") for name in names):
+        return dict.fromkeys(WEB_PRODUCTS), readable  # gVisor hides what runs inside
+
+    products: dict[str, str | None] = {}
+    if any(names_product(name, "nginx") for name in names):
+        products["nginx"] = _program_version(pid / "exe", "nginx", known)
+    holders = {}  # the files of this process that may hold a PHP
+    if any(names_product(name, "php") for name in names):
+        holders[""] = pid / "exe"
+    for line in maps.splitlines():
+        path = line.partition("/")[2].removesuffix(" (deleted)")
+        if path not in holders and PHP_LIBRARY.search(path.rsplit("/", 1)[-1]):
+            start, end = (int(part, 16) for part in line.split()[0].split("-"))
+            holders[path] = pid / "map_files" / f"{start:x}-{end:x}"
+    if holders:
+        # A program that loads libphp, and an extension of PHP, hold no version of their own.
+        versions = {_program_version(path, "php", known) for path in holders.values()} - {None}
+        products["php"] = versions.pop() if len(versions) == 1 else None
+    if products and _is_zombie(pid):
+        return {}, readable
+    return products, readable
+
+
+def _is_zombie(pid: Path) -> bool:
+    """A process that ended and only waits for its parent. It runs nothing."""
+    try:
+        return (pid / "stat").read_text(errors="replace").rpartition(")")[2].split()[:1] == ["Z"]
+    except OSError:
+        return False
+
+
+def _process_sightings(containers: dict[str, str]) -> list[_Sighting]:
+    """nginx and PHP in the process list. ``containers``: ID to name, as ``docker ps`` showed.
+
+    A process whose container is unknown is one of the host. When the list could not be read in
+    full, or shows nothing of a container, both products count as seen there.
+    """
+    hidden = {"blocks_status": False}
+    sightings, shown, known = [], set(), {}
+    ids = list(containers)
+    try:
+        complete = (HOST_PROC / "1" / "comm").exists() and not any(
+            marker.exists() for marker in CONTAINER_MARKERS
+        )
+        pids = [path for path in HOST_PROC.iterdir() if path.name.isdigit()]
+    except OSError:
+        complete, pids = False, []
+    for pid in pids:
+        try:
+            products, readable = _running_products(pid, known)
+            complete = complete and readable
+            try:
+                owner = _container_of(pid, ids)
+            except FileNotFoundError:
+                if not (pid / "comm").exists():
+                    continue
+                owner = None
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # the process ended meanwhile
+        except OSError:
+            complete = False
+            continue
+        shown.add(owner)
+        for product, version in products.items():
+            sightings.append(_Sighting(containers.get(owner), product, "process", version))
+    if not complete:
+        sightings += [_Sighting(None, product, "process") for product in WEB_PRODUCTS]
+    else:
+        # Docker on another machine, or a container in a virtual machine.
+        sightings += [
+            _Sighting(name, product, "process", details=hidden)
+            for found, name in containers.items()
+            if found and found not in shown
+            for product in WEB_PRODUCTS
+        ]
+    return sightings
+
+
 def collect_inventory(
     budget_seconds: float = 180.0,
     max_workers: int = 4,
@@ -689,15 +933,16 @@ def collect_inventory(
             "docker",
             "ps",
             "--format",
-            '{{.Names}}\t{{.Image}}\t{{.Label "com.docker.compose.project"}}',
+            '{{.Names}}\t{{.Image}}\t{{.Label "com.docker.compose.project"}}\t{{.ID}}',
         ],
         text=True,
         timeout=15,
     ).splitlines()
-    rows = []
+    rows, container_ids = [], []
     for line in lines:
-        parts = (line.split("\t") + ["", ""])[:3]
+        parts = (line.split("\t") + ["", "", ""])[:4]
         rows.append((parts[0], parts[1], parts[2]))
+        container_ids.append(parts[3])
     names = [row[0] for row in rows]
     tunnels = _tunnel_projects(rows)
     projects = {name: project for name, _ref, project in rows}
@@ -706,7 +951,7 @@ def collect_inventory(
     for name in names:
         if not CONTAINER_NAME.fullmatch(name):
             raise ValueError("invalid_container_name")
-    assets, gaps, php_excluded = [], [], []
+    assets, gaps, php_excluded, sightings = [], [], [], []
     deadline = time.monotonic() + budget_seconds
     with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
         futures = [pool.submit(_probe_container, name, php_policy) for name in names]
@@ -718,7 +963,7 @@ def collect_inventory(
                 gaps.append({"reason": "runtime_collection_budget_exceeded"})
                 break
             try:
-                found_assets, found_gaps, found_excluded = fut.result(timeout=remaining)
+                found_assets, found_gaps, found_excluded, found_seen = fut.result(timeout=remaining)
             except TimeoutError:
                 for pending in futures[idx:]:
                     pending.cancel()
@@ -727,6 +972,9 @@ def collect_inventory(
             assets.extend(found_assets)
             gaps.extend(found_gaps)
             php_excluded.extend(found_excluded)
+            sightings.extend(found_seen)
+    sightings.extend(_process_sightings(dict(zip(container_ids, names, strict=True))))
+    gaps.extend(_unlinked_sightings(assets, sightings))
     nginx_assets = [a for a in assets if a.get("product") == "nginx"]
     proxies = _running_proxies(rows) if any(a.get("coolify") for a in nginx_assets) else []
     for asset in nginx_assets:
@@ -742,7 +990,9 @@ def collect_inventory(
             "php from image PHP_VERSION env or php on PATH, only where image metadata "
             "signals PHP (env, entrypoint/cmd, labels, apache hint, config include); "
             "Coolify recreate image via labels; "
-            "host and embedded unverified runtimes remain coverage gaps"
+            "every nginx and PHP seen in the process list, the image metadata or a probe that has "
+            "no matching version remains a coverage gap (host, Podman, Kubernetes, LXC, start "
+            "scripts, programs off PATH, containers left out of the PHP probe)"
         ),
     }
 
@@ -886,12 +1136,17 @@ class _ImageScanEvidence:
             return None
         evidence = (report.get("scanner_evidence") or {}).get("trivy-image") or {}
         listed = {i for i in evidence.get("scanned_image_ids") or [] if isinstance(i, str)}
+        incomplete = {
+            row.get("image_id")
+            for row in evidence.get("incomplete") or []
+            if isinstance(row, dict) and isinstance(row.get("image_id"), str)
+        }
         for finding in report.get("findings") or []:
             self.add(finding)
         return {
             "source": source,
             "scanned_at": report.get("timestamp"),
-            "scanned_image_ids": listed | self.scanned,
+            "scanned_image_ids": (listed | self.scanned) - incomplete,
             "packages": self.packages,
             "findings": self.findings,
         }
@@ -901,7 +1156,8 @@ def image_scan_evidence(report: dict | None, source: str | None = None) -> dict 
     """Distro nginx evidence from a weekly scan report's ``trivy-image`` findings.
 
     Returns ``None`` when the report has no successful trivy-image run. Otherwise:
-    ``scanned_image_ids`` (positive proof of a scan: evidence list or any finding),
+    ``scanned_image_ids`` (positive proof of a scan: evidence list or any finding,
+    without images whose OS packages were not proven to be checked),
     ``packages`` (image ID -> distro nginx package -> installed version) and ``findings``
     (image ID -> CVE -> package rows). Only Debian/Ubuntu OS-package findings count.
     """
@@ -1153,9 +1409,9 @@ def _coolify_recreate_gaps(asset, advisories):
 def blocking_coverage_gaps(gaps) -> list[dict]:
     """Coverage gaps that need follow-up (watch exit 2 / ops-check).
 
-    ``php_runtime_unverified`` (a container whose image metadata signals PHP but whose
-    ``php`` did not answer) stays listed for weekly review only; ``blocks_status: false`` marks
-    low-priority gaps (internal_only Coolify recreate) that stay listed only.
+    ``php_runtime_unverified`` (a PHP that was seen without evidence of its version) stays listed
+    for weekly review only; ``blocks_status: false`` marks low-priority gaps (internal_only Coolify
+    recreate) that stay listed only.
     """
     return [
         g

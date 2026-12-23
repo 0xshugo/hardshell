@@ -11,15 +11,28 @@ from hardshell.config import ScanConfig
 from hardshell.models import Finding, Severity
 
 
+def _file_state(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
 class LynisScanner:
     name = "lynis"
+
+    def __init__(self) -> None:
+        self.evidence: dict[str, object] | None = None
 
     @staticmethod
     def is_available() -> bool:
         return shutil.which("lynis") is not None
 
     async def scan(self, config: ScanConfig) -> list[Finding]:
+        self.evidence = None
         log_path = Path("/var/log/lynis-report.dat")
+        before = _file_state(log_path)
 
         proc = await asyncio.create_subprocess_exec(
             "lynis",
@@ -38,7 +51,19 @@ class LynisScanner:
         if not log_path.exists():
             raise RuntimeError("scanner_missing_report")
 
-        return self._parse(log_path.read_text(errors="replace"))
+        written = _file_state(log_path) not in (None, before)
+        report = log_path.read_text(errors="replace")
+        # Without root lynis writes elsewhere, and a report of an earlier run stays in place.
+        if not written:
+            gap = "report_not_from_this_run"
+        elif "finish=true" not in report.splitlines():
+            gap = "report_not_finished"
+        else:
+            gap = None
+        self.evidence = (
+            {"coverage": "partial", "coverage_gap": gap} if gap else {"coverage": "complete"}
+        )
+        return self._parse(report)
 
     def _parse(self, report: str) -> list[Finding]:
         findings: list[Finding] = []

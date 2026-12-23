@@ -48,15 +48,18 @@
      Env の `PHP_VERSION`（あれば exec せずにその値を版にする: `observed_runtimes[].version_source=="image_env"`）/ `PHP_INI_DIR`、
      Entrypoint / Cmd / イメージラベル / イメージ名に `php`（php-fpm, frankenphp, docker-php-entrypoint, serversideup/php 等）があれば exec して確認（`version_source=="exec"`）。
      Entrypoint / Cmd の `apache2` / `httpd`（mod_php。freshrss がこれ）も exec するが、`php` が無くてもギャップにしない。
-     シグナルの無いコンテナ（DB / キャッシュ / Python / Node 等）は exec もギャップもしない。
-     したがって `php_runtime_unverified` は「PHP を示すイメージなのに `php` が応答しない」実在の穴で、`php_signals` に根拠が付く。
+     シグナルの無いコンテナ（DB / キャッシュ / Python / Node 等）は exec しない。
+     それとは別に、動いているプロセスからも PHP と nginx を探し、版の証拠と結び付かないものは、製品ごと・コンテナごとに `php_runtime_unverified` / `embedded_nginx_unverified` になる（起動スクリプト経由、PATH の外、同居など）。
+     動いていない PHP（cron など）は、ホスト、動いているコンテナ、Docker の image の保存場所のファイル名から毎回探す。版の証拠と結び付かないものと、調べ終えられなかった回は `php_runtime_unverified`（`blocks_status: false`、`asset_id` はコンテナ名か `host`）になる。古い image に残った別の版の PHP も `host` に出る。
+     したがって `php_runtime_unverified` は「PHP があるのに版を確かめていない」か「PHP がないと確かめきれなかった」穴で、イメージから分かったものには `php_signals` に根拠が付く。
      件数が 0 でないなら中身を見る（watch exit 2 / ops-check の対象には今も含めない）:
      ```bash
      jq '.coverage_gaps[] | select(.reason=="php_runtime_unverified") | {asset_id, php_signals}' build/early-warning.json
      jq '.observed_runtimes[] | select(.product=="php") | {asset_id, version, version_source, image_ref}' build/early-warning.json
      jq '.php_probe_excluded' build/early-warning.json
      ```
-     PHP を持たないと分かっているのにシグナルが出るコンテナは、config の `[[early_warning.php_probe_exclude]]`（`container` / `image` の glob と必須の `reason`）で除外する。
+     PHP を持たないと分かっているのにシグナルが出るコンテナは、config の `[[early_warning.php_probe_exclude]]`（`container` / `image` の glob と必須の `reason`）で exec から外す。
+     外したコンテナは確かめていないので、`excluded: true` の付いた `php_runtime_unverified` として残る（watch の終了コードは変わらない）。
      逆にメタデータに何も出ない埋め込み PHP は `[[early_warning.php_probe_include]]` で exec 対象にする（例: `hardshell.toml.example`）。
      config が読めないときは `early_warning_config_invalid`（ブロッキング）になる。
    - `needs_evidence`: 稼働中の PHP マイナー系列（例 8.4.x）に修正版が出ていない advisory（例 8.5.13 のみ）。

@@ -123,14 +123,16 @@ def _summarize_scan_report(scan_path: Path | None) -> dict:
         sev = str(item.get("severity") or "").lower()
         if sev in counts:
             counts[sev] += 1
-        if item.get("kev") is True:
+        # `scan --json` writes `in_cisa_kev`; `kev` is an older hand-written form.
+        if item.get("in_cisa_kev") is True or item.get("kev") is True:
             kev_open += 1
 
     scanner_status = data.get("scanner_status") or {}
+    # `scan --json` writes {"trivy": "failed"}; the older form is {"trivy": {"status": "failed"}}.
     failed_scanners = sorted(
         name
         for name, info in scanner_status.items()
-        if isinstance(info, dict) and info.get("status") not in {"ok", "success"}
+        if (info.get("status") if isinstance(info, dict) else info) not in ("ok", "success")
     )
     return {
         "present": True,

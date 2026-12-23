@@ -18,6 +18,9 @@ against Ubuntu advisories, and runner / nvm / brew / IDE copies are plain files.
   ``READ_BUDGET_SECONDS`` for all reads. Whatever a limit (or a timed-out walk) leaves out is
   listed in the evidence and raises ``ScanIncompleteError``: the findings stay in the report and the
   scanner is recorded as failed.
+- **Parts not searched**: a root that is missing or not fully readable, and disk file systems no
+  root covers, are listed in ``not_searched`` and make the coverage ``partial``; the scan itself
+  does not fail. ``/snap``, ``/boot``, container storage and memory file systems are not listed.
 - **Findings**: ``RUNTIME-NODE-EOL`` (critical) when the major line is past its EOL date,
   otherwise ``RUNTIME-NODE-OUTDATED`` (high) when the binary is older than the newest security
   release of its major line. ``location`` is the binary path, ``metadata.owner`` says who
@@ -64,6 +67,15 @@ PRUNE = (
     "/var/lib/docker",
     "/var/lib/containerd",
     "/snap",
+)
+MOUNTINFO = Path("/proc/self/mountinfo")
+# File systems that hold no installed programs of the host: made by the kernel, kept in memory, or
+# container layers and read-only images. ``find -xdev`` does not enter one that is mounted below a
+# root, so every other type, also an unknown one, counts as a part that was not searched.
+NOT_DISK_FILESYSTEMS = frozenset(
+    "autofs binfmt_misc bpf cgroup cgroup2 configfs debugfs devpts devtmpfs efivarfs fuse.lxcfs "
+    "fusectl hugetlbfs mqueue nfsd nsfs overlay proc pstore ramfs "
+    "rpc_pipefs securityfs selinuxfs squashfs sysfs tmpfs tracefs".split()
 )
 _VERSION = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 # Bounded digit runs: int() raises on thousands of digits, and the files are untrusted.
@@ -217,19 +229,23 @@ def find_node_binaries(
     timeout: int,
     timed_out: list[str] | None = None,
     dropped: list[str] | None = None,
+    not_searched: list[str] | None = None,
 ) -> list[Path]:
     """Regular executable files named ``node`` (symlinks are skipped: their target is found).
 
     A root whose walk hits ``timeout`` is appended to ``timed_out``: what it returned is only
     part of that root, and the caller must not report the inventory as complete. The same
-    holds for the paths over ``MAX_BINARIES``, which are appended to ``dropped``.
+    holds for the paths over ``MAX_BINARIES``, which are appended to ``dropped``. A root that is
+    not there or that ``find`` could not read in full is appended to ``not_searched``.
     """
+    missed: list[str] = []
     prune: list[str] = []
     for p in PRUNE:
         prune += ["-path", p, "-o"]
     found: list[Path] = []
     for root in roots:
         if not Path(root).is_dir():
+            missed.append(root)
             continue
         cmd = [
             "find",
@@ -249,7 +265,22 @@ def find_node_binaries(
             "-print0",
         ]
         try:
-            out = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False).stdout
+            run = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+            out = run.stdout
+            # A file that vanished during the walk is not a part that was left out.
+            problems = [
+                line
+                for line in run.stderr.splitlines()
+                if line.strip() and not line.endswith(b"No such file or directory")
+            ]
+            if problems or (run.returncode and not run.stderr.strip()):
+                missed.append(root)
         except subprocess.TimeoutExpired as exc:
             out = exc.stdout or b""
             if timed_out is not None:
@@ -260,7 +291,41 @@ def find_node_binaries(
     ordered = _by_owner(set(found))
     if dropped is not None:
         dropped.extend(str(p) for p in ordered[MAX_BINARIES:])
+    if not_searched is not None:
+        not_searched.extend(missed)
     return ordered[:MAX_BINARIES]
+
+
+def host_parts_left_out(roots: list[str]) -> list[str]:
+    """Parts of the host that a walk of ``roots`` does not enter; empty when it covers the host.
+
+    These are the host itself when ``/`` is not a root, and other file systems, on a disk or on
+    the network.
+    """
+    searched = {os.path.realpath(root) for root in roots}
+    if "/" not in searched:
+        return ["/"]
+    skipped = (*PRUNE, "/boot")
+    left_out = set()
+    try:
+        mounts = MOUNTINFO.read_text(errors="replace").splitlines()
+    except OSError:
+        mounts = []  # not Linux
+    for line in mounts:
+        fields, _, source = line.partition(" - ")
+        if source.split(" ", 1)[0] in NOT_DISK_FILESYSTEMS:
+            continue
+        point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields.split(" ")[4])
+        if any(point == path or point.startswith(f"{path}/") for path in skipped):
+            continue
+        above = [root for root in searched if root == "/" or f"{point}/".startswith(f"{root}/")]
+        try:
+            device = os.stat(point).st_dev
+            if all(os.stat(root).st_dev != device for root in above):
+                left_out.add(point)
+        except OSError:
+            left_out.add(point)
+    return sorted(left_out)
 
 
 def _open_regular(path: Path, *, follow: bool = False) -> int:
@@ -442,13 +507,16 @@ class RuntimeEolScanner:
         data, sources = await load_release_data(cache_dir)
         timed_out: list[str] = []
         dropped: list[str] = []
+        not_searched: list[str] = []
         binaries = await asyncio.to_thread(
             find_node_binaries,
             config.runtime_eol_roots,
             config.runtime_eol_timeout_seconds,
             timed_out,
             dropped,
+            not_searched,
         )
+        not_searched += host_parts_left_out(config.runtime_eol_roots)
         unknown: list[str] = []
         evidence: dict[str, object] = {
             "release_data": sources,
@@ -456,6 +524,10 @@ class RuntimeEolScanner:
             "unknown_version": unknown,
         }
         self.evidence = evidence
+        if not_searched:
+            # The search ran as configured, so this is no failure, but it is not the whole host.
+            evidence["not_searched"] = sorted(set(not_searched))
+            evidence["coverage"] = "partial"
         if timed_out:
             evidence["incomplete_roots"] = timed_out
             evidence["timeout_seconds"] = config.runtime_eol_timeout_seconds
@@ -467,6 +539,7 @@ class RuntimeEolScanner:
         if not data.has_index and not data.has_eol:
             # Fail open: without release data nothing can be judged, and the scan goes on.
             evidence["skipped"] = "release_data_unavailable"
+            evidence["coverage"] = "partial"
         else:
             deadline = time.monotonic() + READ_BUDGET_SECONDS
             for path in binaries:
@@ -481,6 +554,8 @@ class RuntimeEolScanner:
                 if finding := judge(path, version, data, today):
                     findings.append(finding)
             evidence["findings"] = len(findings)
+            if unknown or not (data.has_index and data.has_eol):
+                evidence["coverage"] = "partial"
         if not_read:
             evidence["not_fully_read"] = not_read
         if timed_out or dropped or not_read:
@@ -488,4 +563,5 @@ class RuntimeEolScanner:
             # stay, so that one planted file cannot hide every other binary's.
             evidence["failure"] = "inventory_incomplete"
             raise ScanIncompleteError("inventory_incomplete", findings)
+        evidence.setdefault("coverage", "complete")
         return findings
