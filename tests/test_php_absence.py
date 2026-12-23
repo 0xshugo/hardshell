@@ -250,8 +250,67 @@ def test_a_mount_table_that_cannot_be_read(server):
     assert not php_absence.php_is_absent(inventory())
 
 
+def table(server, pid, *mounts):
+    """Mounts as (number, parent, file system, directory in it, mount point, type)."""
+    (server.proc / str(pid) / "mountinfo").write_text(
+        "".join(
+            f"{number} {parent} {device} {top} {point} rw shared:1 - {fs} source rw\n"
+            for number, parent, device, top, point, fs in mounts
+        )
+    )
+
+
+ROOT = (20, 1, "8:1", "/", "/", "ext4")
+RUN = (21, 20, "0:25", "/", "/run", "tmpfs")
+USER = (22, 21, "0:60", "/", "/run/user/1000", "tmpfs")
+
+
+@pytest.fixture
+def protected(server):
+    """A user is logged in, and a service with ProtectHome=yes has a cover over /run/user."""
+    (server.host / "run/user/1000").mkdir(parents=True)
+    service = server.host.parent / "service"
+    (service / "run/user").mkdir(parents=True)
+    server.process(60, service, "service", "0::/system.slice/systemd-resolved.service")
+    table(server, 1, ROOT, RUN, USER)
+    cover = (43, 41, "0:25", "/systemd/inaccessible/dir", "/run/user", "tmpfs")
+    server.covered = [(40, 2, *ROOT[2:]), (41, 40, *RUN[2:]), (42, 41, *USER[2:]), cover]
+    table(server, 60, *server.covered)
+    return server
+
+
+def test_a_covered_mount_that_was_read_on_the_host(protected):
+    assert php_absence.php_is_absent(inventory())
+
+
+def test_php_in_a_mount_that_is_covered_only_for_a_service(protected):
+    protected.put(protected.host, "run/user/1000/php")
+    assert not php_absence.php_is_absent(inventory())
+
+
+@pytest.mark.parametrize("device, top", [("0:61", "/"), ("0:60", "/other")])
+def test_a_covered_mount_that_was_not_read_anywhere(protected, device, top):
+    protected.covered[2] = (42, 41, device, top, "/run/user/1000", "tmpfs")
+    table(protected, 60, *protected.covered)
+    assert not php_absence.php_is_absent(inventory())
+
+
+@pytest.mark.parametrize(
+    "cover",
+    [
+        (23, 22, "0:70", "/", "/run/user/1000", "tmpfs"),
+        (23, 21, "0:70", "/", "/run/user", "tmpfs"),
+        (23, 20, "0:70", "/", "/run", "tmpfs"),
+    ],
+)
+def test_a_mount_that_is_covered_on_the_host_too_was_not_read(protected, cover):
+    table(protected, 1, ROOT, RUN, USER, cover)
+    table(protected, 8, ROOT, RUN, USER, cover)
+    assert not php_absence.php_is_absent(inventory())
+
+
 def test_a_mount_that_is_gone(server):
-    server.mount(50, "/missing", "ext4")
+    table(server, 50, (30, 2, "0:50", "/", "/", "overlay"), (31, 30, "8:9", "/", "/gone", "ext4"))
     assert not php_absence.php_is_absent(inventory())
 
 

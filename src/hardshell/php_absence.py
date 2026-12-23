@@ -16,6 +16,7 @@ import stat
 import subprocess
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 from hardshell import early_warning
 
@@ -57,6 +58,14 @@ class _NotProvenError(Exception):
     """PHP was found, or something could not be looked at."""
 
 
+class _Mount(NamedTuple):
+    number: str
+    parent: str
+    source: tuple[str, str]  # the file system, and the directory in it that is mounted
+    point: str
+    type: str
+
+
 def php_is_absent(inventory: dict, budget_seconds: float = 120.0) -> bool:
     """Whether this server was shown to have no PHP. Any doubt is ``False``.
 
@@ -82,8 +91,9 @@ def _prove(inventory: dict, deadline: float) -> None:
     proc = early_warning.HOST_PROC
     seen: set[tuple[int, int]] = set()
     walked: set[tuple] = set()
+    sources: set[tuple[str, str]] = set()
     # The host first, so that the larger part of the containers is already seen.
-    _walk_view(proc / "1", seen, deadline)
+    _walk_view(proc / "1", seen, sources, deadline)
     walked.add(_view(proc / "1"))
     _check_image_store(proc / "1" / "root")
 
@@ -94,7 +104,7 @@ def _prove(inventory: dict, deadline: float) -> None:
         except (FileNotFoundError, ProcessLookupError):
             continue  # the process ended meanwhile
         if view not in walked:
-            _walk_view(pid, seen, deadline)
+            _walk_view(pid, seen, sources, deadline)
             walked.add(view)
 
     # Asked last: a container that started meanwhile has a view that was not walked.
@@ -143,22 +153,39 @@ def _view(pid: Path) -> tuple:
     return os.readlink(pid / "ns" / "mnt"), root.st_dev, root.st_ino
 
 
-def _mounts(pid: Path) -> dict[str, set[str]]:
-    """Mount point -> the types of everything mounted there."""
-    mounts: dict[str, set[str]] = {}
+def _mounts(pid: Path) -> list[_Mount]:
+    mounts = []
     for line in os.fsdecode((pid / "mountinfo").read_bytes()).splitlines():
         before, separator, after = line.partition(" - ")
         fields = before.split(" ")
         if not separator or len(fields) < 6:
             raise _NotProvenError("unreadable mount table")
         point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])
-        mounts.setdefault(point, set()).add(after.split(" ")[0])
+        source = fields[2], fields[3]
+        mounts.append(_Mount(fields[0], fields[1], source, point, after.split(" ")[0]))
     return mounts
 
 
-def _walk_view(pid: Path, seen: set, deadline: float) -> None:
+def _is_visible(mount: _Mount, mounts: list[_Mount]) -> bool:
+    """Whether its path leads to this mount, and not to one that covers it or a parent."""
+    parents = {other.number: other.parent for other in mounts}
+    chain, number = set(), mount.number
+    while number in parents and number not in chain:
+        chain.add(number)
+        number = parents[number]
+    return all(
+        other.number in chain
+        for other in mounts
+        if f"{mount.point}/".startswith(f"{other.point.rstrip('/')}/")
+    )
+
+
+def _walk_view(pid: Path, seen: set, sources: set, deadline: float) -> None:
     view = _view(pid)
-    mounts = _mounts(pid)
+    table = _mounts(pid)
+    mounts: dict[str, set[str]] = {}
+    for mount in table:
+        mounts.setdefault(mount.point, set()).add(mount.type)
     root = str(pid / "root")
     points = {root if point == "/" else root + point for point in mounts}
     starts = [root]  # also when a process was confined to a directory that is no mount point
@@ -175,7 +202,14 @@ def _walk_view(pid: Path, seen: set, deadline: float) -> None:
         raise _NotProvenError("the root is not a file system that is read")
     for start in starts:
         # The root of a process is a link of the kernel, so only that one is followed.
-        status = os.stat(start) if start == root else os.lstat(start)
+        try:
+            status = os.stat(start) if start == root else os.lstat(start)
+        except FileNotFoundError:
+            # Services with ProtectHome have an empty directory over /run/user, while their mount
+            # table still lists what is below. That is fine only for files read elsewhere.
+            if all(m.source in sources for m in table if root + m.point == start):
+                continue
+            raise
         if stat.S_ISDIR(status.st_mode):
             _walk(start, status, points, seen, deadline)
         elif _is_php(os.path.basename(start), status):
@@ -183,6 +217,7 @@ def _walk_view(pid: Path, seen: set, deadline: float) -> None:
     # When the process ended during the walk, its files merely looked gone.
     if _view(pid) != view:
         raise _NotProvenError("the view changed")
+    sources.update(m.source for m in table if m.type in LOCAL_FS and _is_visible(m, table))
 
 
 def _walk(start: str, status: os.stat_result, points: set, seen: set, deadline: float) -> None:
