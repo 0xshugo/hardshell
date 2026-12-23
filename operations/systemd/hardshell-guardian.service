@@ -1,0 +1,49 @@
+# Guardian (paid): send the posture summary once. Example; see docs/guardian.md.
+# Runs apart from the scan and watch jobs, so a failure here never stops them.
+[Unit]
+Description=HardShell Guardian: send the posture summary
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/guardian.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=hardshell-guardian
+Group=hardshell-guardian
+UMask=0077
+TimeoutStartSec=60
+Nice=10
+CPUQuota=20%
+MemoryMax=256M
+TasksMax=32
+
+# Adjust these two source paths to where your scan and watch jobs write their reports.
+# "+" copies them as root, so the sender needs no right to read the originals; "-" goes on
+# when a report is missing, and the command then stops with exit code 3.
+RuntimeDirectory=hardshell-guardian
+RuntimeDirectoryMode=0700
+ExecStartPre=-+/usr/bin/install -o hardshell-guardian -g hardshell-guardian -m 0600 /var/lib/hardshell/scan.json /run/hardshell-guardian/scan.json
+ExecStartPre=-+/usr/bin/install -o hardshell-guardian -g hardshell-guardian -m 0600 /var/lib/hardshell/early-warning.json /run/hardshell-guardian/early-warning.json
+ExecStart=/opt/hardshell/venv/bin/hardshell guardian send --scan /run/hardshell-guardian/scan.json --early-warning /run/hardshell-guardian/early-warning.json
+WorkingDirectory=/run/hardshell-guardian
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/etc/hardshell/guardian
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

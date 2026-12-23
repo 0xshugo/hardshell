@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import platform
 import socket
 from pathlib import Path
@@ -58,6 +59,12 @@ opsd_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(opsd_app, name="opsd")
+guardian_app = typer.Typer(
+    name="guardian",
+    help="Guardian (paid): register, send a posture summary, trust page (docs/guardian.md).",
+    no_args_is_help=True,
+)
+app.add_typer(guardian_app, name="guardian")
 console = Console()
 
 
@@ -1791,6 +1798,83 @@ def watch_exit_status(result: dict, *, ai: bool) -> tuple[int, list[str]]:
     if result["feed_gaps"] or blocking_coverage_gaps(result.get("coverage_gaps")):
         return 2, notes
     return 0, notes
+
+
+# ── Guardian (paid) ─────────────────────────────────────────────────────────
+
+
+def _run_guardian(action):
+    """Run one Guardian action. Failures print fixed text only, never a traceback: its frames
+    would hold the licence key and the scan contents."""
+    from hardshell.guardian import EXIT_RETRY, GuardianError
+
+    try:
+        return action()
+    except GuardianError as error:
+        message, code = str(error), error.exit_code
+    except Exception as error:
+        message, code = f"unexpected failure ({type(error).__name__})", EXIT_RETRY
+    typer.echo(f"guardian: {message}", err=True)
+    raise typer.Exit(code)
+
+
+@guardian_app.command(
+    "activate", context_settings={"allow_extra_args": True, "ignore_unknown_options": True}
+)
+def guardian_activate(
+    ctx: typer.Context,
+    node_id: Annotated[str, typer.Option("--node-id", help="A name you choose for this machine")],
+    key_file: Annotated[
+        str, typer.Option("--key-file", help="File with the licence key (mode 0600), or - (stdin)")
+    ],
+) -> None:
+    """Register this machine with a licence key read from a file or standard input."""
+    from hardshell import guardian
+
+    def action():
+        if ctx.args:
+            # Not repeated: the extra word may be the key.
+            raise guardian.GuardianError(
+                "activate takes only --node-id and --key-file", guardian.EXIT_ACTION
+            )
+        return guardian.activate(node_id, key_file)
+
+    typer.echo("\n".join(_run_guardian(action)))
+
+
+@guardian_app.command("send")
+def guardian_send(
+    scan: Annotated[Path, typer.Option("--scan", help="JSON report of hardshell scan")],
+    early_warning: Annotated[
+        Path, typer.Option("--early-warning", help="JSON report of hardshell watch")
+    ],
+    slug: Annotated[
+        str | None, typer.Option("--slug", help="Public name; publishes the trust page")
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print everything that would be sent, send nothing")
+    ] = False,
+) -> None:
+    """Send the posture summary once (exit 1: retry later, 2: action needed, 3: bad report)."""
+    from hardshell import guardian
+
+    receipts = Path(os.environ.get("HARDSHELL_HOME") or Path.cwd()) / "build" / "remediation"
+    if dry_run:
+        shown, notes = _run_guardian(lambda: guardian.dry_run(scan, early_warning, receipts, slug))
+        typer.echo(json.dumps(shown, indent=2, ensure_ascii=False))
+    else:
+        lines, notes = _run_guardian(lambda: guardian.send(scan, early_warning, receipts, slug))
+        typer.echo("\n".join(lines))
+    for note in notes:
+        typer.echo(f"guardian: note: {note}", err=True)
+
+
+@guardian_app.command("status")
+def guardian_status() -> None:
+    """Show the last successful send, the expiry and the trust page URL."""
+    from hardshell import guardian
+
+    typer.echo("\n".join(_run_guardian(guardian.status)))
 
 
 # ── Internal async implementations ──────────────────────────────────────────

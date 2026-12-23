@@ -1,0 +1,844 @@
+"""Guardian client: what is sent, what is stored, and every failure, against a fake server."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import logging
+import os
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import pytest
+from typer.testing import CliRunner
+
+from hardshell import guardian
+from hardshell.cli import app
+from hardshell.scanners import SCANNER_CLASSES
+
+ROOT = Path(__file__).resolve().parents[1]
+KEY = "HS-SOLO-ABCD-EFGH-JKLM-NPQR"
+MARK = "ZZmarkerZZ"
+START = 1_900_000_000
+DAY = 86400
+
+
+class FakeTransport(httpx.BaseTransport):
+    """Answers as an unread stream, like a real connection."""
+
+    def __init__(self, server):
+        self.server = server
+
+    def handle_request(self, request):
+        request.read()
+        answer = self.server(request)
+        return httpx.Response(
+            answer.status_code, headers=answer.headers, stream=httpx.ByteStream(answer.content)
+        )
+
+
+class FakeServer:
+    """The server's side of the contract, with the same clock as the client."""
+
+    def __init__(self):
+        self.now = START
+        self.requests: list[httpx.Request] = []
+        self.answers: list = []  # queued answers replace the normal behaviour
+        self.cancelled = False
+        self.machines: set[str] = set()
+        self.slugs = {"taken-name": "other-machine"}
+        self.beats: dict[str, dict] = {}
+        self.issued = 0
+
+    def bodies(self, path=None):
+        return [json.loads(r.content) for r in self.requests if path in (None, r.url.path)]
+
+    def __call__(self, request):
+        self.requests.append(request)
+        if self.answers:
+            answer = self.answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        body = json.loads(request.content)
+        if request.url.path == guardian.HEARTBEAT_PATH:
+            return self._heartbeat(body)
+        if self.cancelled:
+            return httpx.Response(403, json={"error": "license_expired"})
+        if body["license_key"] != KEY:
+            return httpx.Response(403, json={"error": "invalid_license_key"})
+        if request.url.path == guardian.ACTIVATE_PATH:
+            self.machines.add(body["node_id"])
+        elif body["node_id"] not in self.machines:
+            return httpx.Response(403, json={"error": "node_not_activated"})
+        self.issued += 1
+        token = f"token.{self.issued:04d}.{body['node_id']}.{self.now + 14 * DAY}"
+        return httpx.Response(
+            200,
+            json={
+                "token": token,
+                "refresh_after": self.now + 7 * DAY,
+                "expires_at": self.now + 14 * DAY,
+            },
+        )
+
+    def _heartbeat(self, body):
+        _, _, node, expires = body["entitlement_token"].split(".")
+        if self.now >= int(expires):
+            return httpx.Response(403, json={"error": "entitlement_expired_token"})
+        slug = body.get("public_slug") or self.beats.get(node, {}).get("slug")
+        if slug and self.slugs.setdefault(slug, node) != node:
+            return httpx.Response(409, json={"error": "slug_already_claimed"})
+        self.beats[node] = {
+            "slug": slug,
+            "late_after": self.now + body["interval_seconds"] * 2 + 60,
+            "summary": body["posture_summary"],
+        }
+        return httpx.Response(200, json={"status": "alive", "public_slug": slug})
+
+    def page(self, slug):
+        for beat in self.beats.values():
+            if beat["slug"] == slug:
+                return "stale" if self.now > beat["late_after"] else "alive"
+        return None
+
+
+def stamp(epoch):
+    return datetime.fromtimestamp(epoch, UTC).isoformat()
+
+
+def clean_scan(now=START):
+    return {
+        "timestamp": stamp(now),
+        "hostname": "h",
+        "findings": [],
+        "status": "complete",
+        "scanner_status": {"system": "ok", "trivy": "ok"},
+    }
+
+
+def clean_warning(now=START):
+    return {
+        "generated_at": stamp(now),
+        "status": "insufficient_evidence",
+        "feed_gaps": [],
+        "coverage_gaps": [],
+        "cases": [],
+        "observed_runtimes": [{"product": "nginx"}],
+    }
+
+
+class Machine:
+    def __init__(self, tmp_path, server):
+        self.server = server
+        self.state = tmp_path / "state"
+        self.state.mkdir(mode=0o700)
+        self.home = tmp_path / "home"
+        self.home.mkdir()
+        self.scan = tmp_path / "scan.json"
+        self.warning = tmp_path / "warning.json"
+        self.key_file = tmp_path / "licence"
+        self.key_file.write_text(KEY + "\n")
+        self.key_file.chmod(0o600)
+        self.report()
+
+    def report(self, scan=None, warning=None):
+        self.scan.write_text(json.dumps(scan or clean_scan(self.server.now)))
+        self.warning.write_text(json.dumps(warning or clean_warning(self.server.now)))
+
+    def run(self, *args, stdin=None):
+        return CliRunner().invoke(app, ["guardian", *map(str, args)], input=stdin)
+
+    def activate(self, node="web-01"):
+        return self.run("activate", "--node-id", node, "--key-file", self.key_file)
+
+    def send(self, *extra):
+        return self.run("send", "--scan", self.scan, "--early-warning", self.warning, *extra)
+
+    def saved(self):
+        return json.loads((self.state / "state.json").read_text())
+
+
+@pytest.fixture
+def server(monkeypatch):
+    fake = FakeServer()
+    monkeypatch.setattr(guardian, "_transport", FakeTransport(fake))
+    monkeypatch.setattr(guardian, "_now", lambda: fake.now)
+    return fake
+
+
+@pytest.fixture
+def machine(tmp_path, server, monkeypatch):
+    made = Machine(tmp_path, server)
+    monkeypatch.setattr(guardian, "STATE_DIR", made.state)
+    monkeypatch.setenv("HARDSHELL_HOME", str(made.home))
+    return made
+
+
+@pytest.fixture
+def registered(machine):
+    result = machine.activate()
+    assert result.exit_code == 0, result.output
+    machine.server.requests.clear()
+    return machine
+
+
+# ── What is sent ─────────────────────────────────────────────────────────────
+
+
+def marked(value):
+    """Copy a report with the marker in every string and every free key."""
+    if isinstance(value, str):
+        return f"{MARK}{value}"
+    if isinstance(value, list):
+        return [marked(item) for item in value]
+    if isinstance(value, dict):
+        return {key: marked(item) for key, item in value.items()} | {f"{MARK}key": MARK}
+    return value
+
+
+def full_reports():
+    """Reports with every field the real models have."""
+    from hardshell.models import Finding, ScanResult, ScanSummary
+
+    finding = Finding(
+        id="CVE-1",
+        scanner="trivy",
+        severity="high",
+        title="t",
+        description="d",
+        affected="a",
+        current_version="1",
+        fixed_version="2",
+        remediation="r",
+        location="l",
+        metadata={"image": "i", "nested": {"names": ["n"]}},
+        in_cisa_kev=True,
+    )
+    result = ScanResult(
+        timestamp=datetime.fromtimestamp(START, UTC),
+        hostname="h",
+        os_info="o",
+        scanners_used=["trivy"],
+        findings=[finding],
+        summary=ScanSummary.from_findings([finding]),
+        status="complete",
+        scanner_status={"trivy": "failed"},
+        scanner_evidence={"trivy": {"detail": "x"}},
+    )
+    warning = clean_warning() | {
+        "scope": "s",
+        "feed_gaps": [{"source": "u", "reason": "inventory_failed", "error": "e"}],
+        "coverage_gaps": [{"asset": "a", "reason": "image_changed"}],
+        "cases": [{"case_id": "c", "status": "actionable", "asset": {"name": "n"}}],
+        "observed_runtimes": [{"product": "php", "container": "c", "version": "8"}],
+    }
+    return json.loads(result.model_dump_json()), warning
+
+
+def test_marker_in_every_field_never_leaves_the_machine(registered, caplog):
+    caplog.set_level(logging.DEBUG)
+    scan, warning = full_reports()
+    scan, warning = marked(scan), marked(warning)
+    scan["timestamp"], warning["generated_at"] = stamp(START), stamp(START)
+    registered.report(scan, warning)
+    receipts = registered.home / "build" / "remediation"
+    receipts.mkdir(parents=True)
+    raw = json.dumps({"product": MARK, "note": MARK}).encode()
+    (receipts / f"{MARK}.json").write_bytes(raw)
+
+    shown = registered.send("--dry-run")
+    sent = registered.send()
+    status = registered.run("status")
+
+    assert (shown.exit_code, sent.exit_code, status.exit_code) == (0, 0, 0)
+    [request] = registered.server.requests
+    outside = [shown.output, sent.output, status.output, caplog.text, str(request.url)]
+    outside += [request.content.decode(), str(request.headers), registered.saved()]
+    assert MARK.lower() not in repr(outside).lower()
+    payload = json.loads(request.content)["posture_summary"]["payload"]
+    assert payload["scan"]["counts"] == dict.fromkeys(guardian.SEVERITIES, 0) | {"other": 1}
+    assert payload["scan"]["failed_scanners"] == ["other", "trivy"]
+    assert payload["early_warning"] == {
+        "coverage_gaps_by_reason": {"other": 2},
+        "observed_products": ["other"],
+    }
+    digest = hashlib.sha256(raw).hexdigest()
+    assert payload["remediation_receipts"] == {"count": 1, "digests": [{"receipt_sha256": digest}]}
+
+
+@pytest.mark.parametrize("report", ["scan", "warning"])
+def test_marker_in_one_field_at_a_time_never_appears(registered, caplog, report):
+    """Also the time, status and list fields, where a bad value stops the send."""
+    caplog.set_level(logging.DEBUG)
+    originals = dict(zip(("scan", "warning"), full_reports(), strict=True))
+    codes = set()
+    for field in originals[report]:
+        for value in (MARK, [MARK], {MARK: MARK}, [{MARK: MARK, "status": [MARK]}]):
+            changed = originals | {report: originals[report] | {field: value}}
+            registered.report(changed["scan"], changed["warning"])
+            for extra in ([], ["--dry-run"]):
+                result = registered.send(*extra)
+                codes.add(result.exit_code)
+                assert MARK not in result.output, field
+                assert "unexpected failure" not in result.output, field
+    sent = b"".join(r.content for r in registered.server.requests).decode()
+    assert MARK not in sent + caplog.text
+    assert codes == {0, 3}
+
+
+def test_payload_has_only_the_documented_fields(registered):
+    scan, warning = full_reports()
+    registered.report(scan, warning)
+    assert registered.send("--slug", "my-server").exit_code == 0
+    [body] = registered.server.bodies()
+    assert set(body) == {
+        "entitlement_token",
+        "interval_seconds",
+        "posture_summary",
+        "public_slug",
+    }
+    assert body["interval_seconds"] == 1800
+    payload = body["posture_summary"]["payload"]
+    assert payload == {
+        "schema_version": 1,
+        "purpose": "hardshell.posture_summary.v1",
+        "overall_status": "attention_required",
+        "scan": {
+            "scanned_at": "2030-03-17T17:46:40Z",
+            "counts": {"critical": 0, "high": 1, "medium": 0, "low": 0, "info": 0},
+            "kev_open": 1,
+            "failed_scanners": ["trivy"],
+        },
+        "early_warning": {
+            "coverage_gaps_by_reason": {"image_changed": 1, "inventory_failed": 1},
+            "observed_products": ["php"],
+        },
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    digest = hashlib.sha256(canonical.encode()).hexdigest()
+    assert body["posture_summary"]["content_sha256"] == digest
+
+
+def test_dry_run_shows_exactly_what_is_sent_and_uses_no_network(registered):
+    shown = json.loads(registered.send("--dry-run", "--slug", "my-server").stdout)
+    assert registered.server.requests == []
+    assert not (registered.saved())["slug"]
+    registered.send("--slug", "my-server")
+    [body] = registered.server.bodies()
+    assert shown["destination"] == "https://hardshell.aoifuture.com"
+    assert shown["send"]["body"] == body | {"entitlement_token": "(not shown)"}
+    assert shown["renew_registration_when_due"]["body"] == {
+        "license_key": "(not shown)",
+        "node_id": "web-01",
+    }
+
+
+def test_dry_run_works_before_registration(machine):
+    result = machine.send("--dry-run")
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["send"]["body"]["posture_summary"]["payload"]
+    assert "not registered" in result.stderr
+    assert machine.server.requests == []
+
+
+@pytest.mark.parametrize(
+    ("scan", "warning", "expected"),
+    [
+        ({}, {}, "verified"),
+        ({"findings": [{"severity": "high"}]}, {}, "verified"),
+        ({"findings": [{"severity": "critical"}]}, {}, "attention_required"),
+        ({"findings": [{"severity": "low", "in_cisa_kev": True}]}, {}, "attention_required"),
+        ({}, {"cases": [{"status": "actionable"}]}, "attention_required"),
+        ({}, {"cases": [{"status": "needs_evidence"}]}, "partial_verified"),
+        ({}, {"cases": [{"status": "not_affected"}]}, "verified"),
+        ({"findings": [{"severity": "new-word"}]}, {}, "partial_verified"),
+        ({"status": "partial"}, {}, "partial_verified"),
+        ({"scanner_status": {}}, {}, "partial_verified"),
+        ({"scanner_status": {"trivy": "failed"}}, {}, "partial_verified"),
+        ({}, {"feed_gaps": [{"reason": "acquisition_failed"}]}, "partial_verified"),
+        ({}, {"coverage_gaps": [{"reason": "image_changed"}]}, "partial_verified"),
+    ],
+)
+def test_overall_status_never_hides_missing_evidence(registered, scan, warning, expected):
+    registered.report(clean_scan() | scan, clean_warning() | warning)
+    assert registered.send().exit_code == 0
+    [body] = registered.server.bodies()
+    assert body["posture_summary"]["payload"]["overall_status"] == expected
+
+
+def test_early_warning_without_inventory_is_sent_as_a_gap(registered):
+    warning = clean_warning() | {"feed_gaps": [{"reason": "inventory_failed"}]}
+    del warning["coverage_gaps"], warning["observed_runtimes"]
+    registered.report(None, warning)
+    assert registered.send().exit_code == 0
+    [body] = registered.server.bodies()
+    section = body["posture_summary"]["payload"]["early_warning"]
+    assert section == {"coverage_gaps_by_reason": {"inventory_failed": 1}, "observed_products": []}
+
+
+def test_receipts_count_all_and_send_the_last_25_digests(registered):
+    receipts = registered.home / "build" / "remediation"
+    receipts.mkdir(parents=True)
+    for number in range(30):
+        (receipts / f"{number:02d}.json").write_text(json.dumps({"n": number}))
+    (receipts / "broken.json").write_text("{")
+    (receipts / "note.txt").write_text("{}")
+    registered.send()
+    [body] = registered.server.bodies()
+    section = body["posture_summary"]["payload"]["remediation_receipts"]
+    assert section["count"] == 30
+    assert len(section["digests"]) == 25
+    assert section["digests"][-1]["receipt_sha256"] == hashlib.sha256(b'{"n": 29}').hexdigest()
+
+
+def test_vocabulary_follows_the_code():
+    """A new scanner or gap reason must be added here, or it is sent as "other"."""
+    assert set(SCANNER_CLASSES) == guardian.SCANNERS
+    found = set()
+    for path in [
+        ROOT / "src/hardshell/cli.py",
+        ROOT / "src/hardshell/early_warning.py",
+        *(ROOT / "src/hardshell/intel").glob("*.py"),
+    ]:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values, strict=True):
+                    if isinstance(key, ast.Constant) and key.value in ("reason", "deferred_reason"):
+                        found |= {
+                            leaf.value
+                            for leaf in ast.walk(value)
+                            if isinstance(leaf, ast.Constant)
+                            and isinstance(leaf.value, str)
+                            and re.fullmatch(r"[a-z]+(_[a-z]+)+", leaf.value)
+                        }
+    assert len(found) > 10
+    # Two notes of the AI review, and a field name.
+    not_gaps = {"budget_store_unavailable", "provider_key_missing", "deferred_reason"}
+    assert found - not_gaps <= guardian.GAP_REASONS
+
+
+# ── The key and the destination ──────────────────────────────────────────────
+
+
+def test_activate_sends_only_key_and_name_and_stores_private_files(machine):
+    result = machine.activate()
+    assert result.exit_code == 0
+    [request] = machine.server.requests
+    assert str(request.url) == "https://hardshell.aoifuture.com/v1/licenses/activate"
+    assert json.loads(request.content) == {"license_key": KEY, "node_id": "web-01"}
+    assert sorted(p.name for p in machine.state.iterdir()) == ["key", "state.json", "token"]
+    assert {p.stat().st_mode & 0o777 for p in machine.state.iterdir()} == {0o600}
+    token = json.loads((machine.state / "token").read_text())["token"]
+    assert KEY not in result.output and token not in result.output
+
+
+def test_activate_reads_the_key_from_standard_input(machine):
+    result = machine.run("activate", "--node-id", "web-01", "--key-file", "-", stdin=KEY + "\n")
+    assert result.exit_code == 0
+    assert (machine.state / "key").read_text().strip() == KEY
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--node-id", "web-01", "--key-file", KEY],
+        ["--node-id", KEY, "--key-file", "-"],
+        ["--node-id", "web-01", "--key-file", "-", KEY],
+        ["--node-id", "web-01", "--key-file", "-", "--key", KEY],
+        ["--node-id", "web-01", "--key-file", "-", f"--key={KEY}"],
+    ],
+)
+def test_key_as_an_argument_is_refused_and_not_repeated(machine, args):
+    result = machine.run("activate", *args, stdin=KEY)
+    assert result.exit_code == 2
+    assert KEY not in result.output
+    assert machine.server.requests == []
+
+
+@pytest.mark.parametrize("content", ["", "nonsense\n", KEY + "\nsecond line"])
+def test_a_text_that_is_not_a_key_is_not_sent(machine, content):
+    result = machine.run("activate", "--node-id", "web-01", "--key-file", "-", stdin=content)
+    assert result.exit_code == 2
+    assert machine.server.requests == []
+
+
+def test_key_and_token_never_appear_in_output_or_logs(machine, caplog):
+    caplog.set_level(logging.DEBUG)
+    output = machine.activate().output
+    token = json.loads((machine.state / "token").read_text())["token"]
+    machine.server.answers = [
+        httpx.Response(403, json={"error": f"{KEY} {token}"}),
+        httpx.Response(500, text=f"{KEY} {token}"),
+        httpx.Response(302, headers={"Location": f"https://x.invalid/{KEY}/{token}"}),
+        httpx.Response(200, text=f"{KEY} {token}"),
+        httpx.ConnectError(f"{KEY} {token}"),
+        RuntimeError(f"{KEY} {token}"),
+    ]
+    for _ in range(6):
+        result = machine.send()
+        assert result.exit_code in (1, 2)
+        output += result.output
+    output += machine.send().output + machine.send("--dry-run").output
+    output += machine.run("status").output
+    assert KEY not in output + caplog.text
+    assert token not in output + caplog.text
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://hardshell.aoifuture.com/v1",
+        "https://hardshell.aoifuture.com.evil.invalid/v1",
+        "https://evil.invalid/v1",
+        "https://hardshell.aoifuture.com:8443/v1",
+        "https://user@hardshell.aoifuture.com/v1",
+        "http://127.0.0.1:8080/v1",
+    ],
+)
+def test_other_destinations_are_refused(registered, monkeypatch, url):
+    with pytest.raises(guardian.GuardianError):
+        guardian._check_destination(httpx.URL(url))
+    monkeypatch.setattr(guardian, "OFFICIAL_ORIGIN", url)
+    result = registered.send()
+    assert result.exit_code == 2
+    assert registered.server.requests == []
+
+
+def test_nothing_in_the_environment_or_options_changes_the_destination(registered, monkeypatch):
+    source = (ROOT / "src/hardshell/guardian.py").read_text()
+    assert "os.environ" not in source and "getenv" not in source
+    for name in ("HTTPS_PROXY", "ALL_PROXY", "HARDSHELL_RELAY_URL", "HARDSHELL_GUARDIAN_URL"):
+        monkeypatch.setenv(name, "http://evil.invalid:1")
+    assert registered.send().exit_code == 0
+    assert registered.server.requests[0].url.host == "hardshell.aoifuture.com"
+    for option in ("--url", "--relay", "--server", "--state-dir"):
+        assert registered.send(option, "https://evil.invalid").exit_code == 2
+    assert len(registered.server.requests) == 1
+
+
+@pytest.mark.parametrize("code", [301, 302, 307, 308])
+def test_redirects_are_not_followed(registered, code):
+    registered.server.answers = [
+        httpx.Response(code, headers={"Location": "https://evil.invalid/v1/witness/heartbeat"})
+    ]
+    result = registered.send()
+    assert result.exit_code == 1
+    assert "redirect" in result.output
+    assert len(registered.server.requests) == 1
+
+
+# ── What is stored ───────────────────────────────────────────────────────────
+
+
+def test_missing_state_directory_says_how_to_create_it(machine):
+    machine.state.rmdir()
+    result = machine.activate()
+    assert result.exit_code == 2
+    assert "sudo install -d -m 0700" in result.output
+    assert machine.server.requests == []
+
+
+@pytest.mark.parametrize("problem", ["mode", "link", "owner"])
+def test_unsafe_state_directory_stops_before_the_network(machine, monkeypatch, problem):
+    if problem == "mode":
+        machine.state.chmod(0o750)
+    elif problem == "link":
+        link = machine.state.with_name("link")
+        link.symlink_to(machine.state)
+        monkeypatch.setattr(guardian, "STATE_DIR", link)
+    else:
+        real = os.geteuid()
+        monkeypatch.setattr(guardian.os, "geteuid", lambda: real + 1)
+    for result in (machine.activate(), machine.send(), machine.run("status")):
+        assert result.exit_code == 2
+    assert machine.server.requests == []
+    assert list(machine.state.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["key", "token", "state.json"])
+@pytest.mark.parametrize("problem", ["mode", "symlink", "hardlink", "fifo"])
+def test_unsafe_state_file_stops_the_send(registered, tmp_path, name, problem):
+    path = registered.state / name
+    if problem == "mode":
+        path.chmod(0o640)
+    elif problem == "hardlink":
+        os.link(path, tmp_path / "second")
+    else:
+        moved = tmp_path / "moved"
+        path.rename(moved)
+        path.symlink_to(moved) if problem == "symlink" else os.mkfifo(path, 0o600)
+    result = registered.send()
+    assert result.exit_code == 2
+    assert registered.server.requests == []
+
+
+@pytest.mark.parametrize("problem", ["mode", "symlink"])
+def test_unsafe_key_file_is_refused(machine, tmp_path, problem):
+    if problem == "mode":
+        machine.key_file.chmod(0o644)
+    else:
+        link = tmp_path / "key-link"
+        link.symlink_to(machine.key_file)
+        machine.key_file = link
+    assert machine.activate().exit_code == 2
+    assert machine.server.requests == []
+
+
+def test_writing_replaces_a_link_and_leaves_its_target(machine, tmp_path):
+    target = tmp_path / "victim"
+    target.write_text("keep")
+    (machine.state / "key").symlink_to(target)
+    assert machine.activate().exit_code == 0
+    assert target.read_text() == "keep"
+    assert not (machine.state / "key").is_symlink()
+
+
+def test_failed_write_keeps_the_old_file_and_no_temporary(registered, monkeypatch):
+    before = (registered.state / "state.json").read_text()
+
+    def full(*args, **kwargs):
+        raise OSError(28, "no space")
+
+    monkeypatch.setattr(guardian.os, "replace", full)
+    result = registered.send()
+    assert result.exit_code == 1
+    assert (registered.state / "state.json").read_text() == before
+    assert sorted(p.name for p in registered.state.iterdir()) == ["key", "state.json", "token"]
+
+
+def test_registering_again_keeps_the_public_name_only_for_the_same_machine(registered):
+    registered.send("--slug", "my-server")
+    registered.activate()
+    assert registered.saved()["slug"] == "my-server"
+    registered.activate("web-02")
+    assert registered.saved() == {"node_id": "web-02", "slug": None, "last_success": None}
+
+
+# ── Every failure in the design table ────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.ConnectError("x"),
+        httpx.ReadTimeout("x"),
+        *(httpx.Response(code) for code in (408, 429, 500, 502, 503)),
+        httpx.Response(200, text="not json"),
+        httpx.Response(200, json={"status": "unknown"}),
+        httpx.Response(200, content=b"x" * 100_000),
+    ],
+)
+def test_temporary_failure_exits_1_and_the_next_run_sends_only_the_latest(registered, answer):
+    before = registered.saved()
+    registered.server.answers = [answer]
+    assert registered.send().exit_code == 1
+    assert registered.saved() == before
+
+    registered.server.now += 900
+    registered.report()
+    registered.server.requests.clear()
+    assert registered.send().exit_code == 0
+    [body] = registered.server.bodies()
+    scanned = body["posture_summary"]["payload"]["scan"]["scanned_at"]
+    assert scanned == guardian._format_time(START + 900)
+
+
+def test_the_request_has_a_10_second_timeout(registered, monkeypatch):
+    seen = {}
+    real = httpx.Client
+
+    def client(**kwargs):
+        seen.update(kwargs)
+        return real(**kwargs)
+
+    monkeypatch.setattr(guardian.httpx, "Client", client)
+    registered.send()
+    assert (seen["timeout"], seen["follow_redirects"], seen["trust_env"]) == (10.0, False, False)
+
+
+def test_renewal_happens_when_due(registered):
+    registered.server.now += 7 * DAY
+    registered.report()
+    assert registered.send().exit_code == 0
+    paths = [request.url.path for request in registered.server.requests]
+    assert paths == [guardian.REFRESH_PATH, guardian.HEARTBEAT_PATH]
+    assert registered.server.bodies()[1]["entitlement_token"].startswith("token.0002.")
+    registered.send()
+    assert len(registered.server.requests) == 3
+
+
+def test_failed_renewal_keeps_sending_only_while_the_registration_is_valid(registered):
+    registered.server.now += 8 * DAY
+    registered.report()
+    registered.server.answers = [httpx.Response(503)]
+    result = registered.send()
+    assert result.exit_code == 0
+    assert "renewal failed" in result.stderr
+
+    registered.server.now += 7 * DAY
+    registered.report()
+    registered.server.requests.clear()
+    registered.server.answers = [httpx.Response(503)]
+    assert registered.send().exit_code == 1
+    assert [r.url.path for r in registered.server.requests] == [guardian.REFRESH_PATH]
+
+
+@pytest.mark.parametrize(
+    ("code", "hint"),
+    [
+        ("license_expired", "cancelled or has expired"),
+        ("license_revoked", "cancelled"),
+        ("license_inactive", "not active"),
+        ("node_limit_exceeded", "maximum number of machines"),
+        ("invalid_license_key", "not accepted"),
+        ("something_new", "HTTP 403"),
+    ],
+)
+def test_refused_licence_exits_2_with_a_next_step(registered, code, hint):
+    refusal = httpx.Response(403, json={"error": code})
+    registered.server.answers = [refusal]
+    result = registered.activate()
+    assert result.exit_code == 2
+    assert hint in result.output
+
+    registered.server.now += 7 * DAY
+    registered.report()
+    registered.server.requests.clear()
+    registered.server.answers = [httpx.Response(403, json={"error": code})]
+    result = registered.send()
+    assert result.exit_code == 2
+    assert hint in result.output
+    assert len(registered.server.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(401, "entitlement_required"), (403, "entitlement_revoked_epoch")],
+)
+def test_refused_registration_says_activate_again(registered, status, code):
+    registered.server.answers = [httpx.Response(status, json={"error": code})]
+    result = registered.send()
+    assert result.exit_code == 2
+    assert "run activate again" in result.output
+
+
+def test_taken_public_name_exits_2_and_is_not_saved(registered):
+    result = registered.send("--slug", "taken-name")
+    assert result.exit_code == 2
+    assert "another --slug" in result.output
+    assert registered.saved()["slug"] is None
+
+
+@pytest.mark.parametrize("slug", ["ab", "-abc", "Upper", "a/b", "a" * 64, "abc\n"])
+def test_bad_public_name_is_not_sent(registered, slug):
+    assert registered.send("--slug", slug).exit_code == 2
+    assert registered.server.requests == []
+
+
+@pytest.mark.parametrize("which", ["scan", "warning"])
+@pytest.mark.parametrize("problem", ["missing", "broken", "list", "deep", "old", "future", "naive"])
+def test_bad_report_is_not_sent(registered, which, problem):
+    path = getattr(registered, which)
+    field = {"scan": "timestamp", "warning": "generated_at"}[which]
+    data = json.loads(path.read_text())
+    if problem == "missing":
+        path.unlink()
+    elif problem in ("broken", "list", "deep"):
+        path.write_text({"broken": '{"a":', "list": "[]", "deep": "[" * 200_000}[problem])
+    else:
+        times = {
+            "old": stamp(START - DAY - 1),
+            "future": stamp(START + 3600),
+            "naive": (datetime.fromtimestamp(START, UTC) - timedelta(0)).strftime("%FT%T"),
+        }
+        path.write_text(json.dumps(data | {field: times[problem]}))
+    for extra in ([], ["--dry-run"]):
+        result = registered.send(*extra)
+        assert result.exit_code == 3
+        assert "othing was sent" in result.output
+        assert str(path) not in result.output
+    assert registered.server.requests == []
+    assert registered.saved()["last_success"] is None
+
+
+def test_a_pipe_as_report_does_not_hang(registered):
+    registered.scan.unlink()
+    os.mkfifo(registered.scan)
+    assert registered.send().exit_code == 3
+
+
+def test_send_before_registration_exits_2(machine):
+    result = machine.send()
+    assert result.exit_code == 2
+    assert "guardian activate" in result.output
+    assert machine.server.requests == []
+
+
+# ── Status and the whole life ────────────────────────────────────────────────
+
+
+def test_status_before_registration(machine):
+    assert machine.run("status").exit_code == 2
+
+
+def test_from_registration_to_cancellation(machine):
+    server = machine.server
+    assert machine.activate().exit_code == 0
+    assert "never" in machine.run("status").output
+    assert "Trust page: none" in machine.send().output
+    assert server.page("my-server") is None
+
+    sent = machine.send("--slug", "my-server")
+    assert "https://hardshell.aoifuture.com/trust/my-server" in sent.output
+    assert server.page("my-server") == "alive"
+
+    server.now += guardian.STALE_AFTER_SECONDS
+    assert server.page("my-server") == "alive"
+    assert "stale" not in machine.run("status").output
+    server.now += 1
+    assert server.page("my-server") == "stale"
+    assert "stale" in machine.run("status").output
+
+    machine.report()
+    assert machine.send().exit_code == 0  # the saved public name is used
+    assert server.page("my-server") == "alive"
+    status = machine.run("status")
+    assert status.exit_code == 0
+    assert guardian._format_time(server.now) in status.output
+    assert "/trust/my-server" in status.output
+
+    server.cancelled = True
+    server.now += 7 * DAY
+    machine.report()
+    server.requests.clear()
+    result = machine.send()
+    assert result.exit_code == 2
+    assert "cancelled" in result.output
+    assert [r.url.path for r in server.requests] == [guardian.REFRESH_PATH]
+    assert server.page("my-server") == "stale"
+
+
+def test_guardian_is_loaded_only_by_its_own_commands():
+    """The free commands must work the same with or without this module."""
+    users = [
+        path.name
+        for path in (ROOT / "src/hardshell").rglob("*.py")
+        if re.search(r"hardshell\.guardian|import guardian", path.read_text())
+    ]
+    assert users == ["cli.py"]
+    top = ast.parse((ROOT / "src/hardshell/cli.py").read_text()).body
+    imported = [ast.unparse(n) for n in top if isinstance(n, (ast.Import, ast.ImportFrom))]
+    assert not any("guardian" in line for line in imported)
+
+
+def test_systemd_example_matches_the_client():
+    service = (ROOT / "operations/systemd/hardshell-guardian.service").read_text()
+    timer = (ROOT / "operations/systemd/hardshell-guardian.timer").read_text()
+    assert f"User={guardian.SERVICE_USER}" in service
+    assert "ReadWritePaths=/etc/hardshell/guardian" in service
+    assert "HS-" not in service and "Environment=" not in service
+    assert "OnUnitActiveSec=15min" in timer

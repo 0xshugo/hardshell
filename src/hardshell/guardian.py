@@ -1,0 +1,714 @@
+"""Guardian (paid) client: register a machine, send a posture summary, show the trust page.
+
+What leaves the machine is never the scan report. ``build_payload`` builds new data from
+counts, fixed-vocabulary words, normalised times and digests; a word this file does not know
+is sent as ``other``. The full list of what is sent is in docs/guardian.md.
+
+The destination is a constant on purpose: there is no option, setting or environment variable
+that changes it.
+"""
+
+from __future__ import annotations
+
+import getpass
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+import time
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+
+OFFICIAL_HOST = "hardshell.aoifuture.com"
+OFFICIAL_ORIGIN = f"https://{OFFICIAL_HOST}"
+ACTIVATE_PATH = "/v1/licenses/activate"
+REFRESH_PATH = "/v1/licenses/refresh"
+HEARTBEAT_PATH = "/v1/witness/heartbeat"
+STATE_DIR = Path("/etc/hardshell/guardian")
+SERVICE_USER = "hardshell-guardian"
+
+INTERVAL_SECONDS = 1800
+STALE_AFTER_SECONDS = INTERVAL_SECONDS * 2 + 60
+TIMEOUT_SECONDS = 10.0
+MAX_RESPONSE_BYTES = 64 * 1024
+MAX_REPORT_BYTES = 32 * 1024 * 1024
+MAX_REPORT_AGE_SECONDS = 24 * 3600
+MAX_CLOCK_SKEW_SECONDS = 300
+TOKEN_MARGIN_SECONDS = 60
+MAX_RECEIPT_DIGESTS = 25
+
+EXIT_RETRY = 1  # temporary: the next timer run tries again
+EXIT_ACTION = 2  # somebody has to do something (licence, name, setup)
+EXIT_REPORT = 3  # the scan results are missing, broken or too old: nothing was sent
+
+OTHER = "other"
+SEVERITIES = ("critical", "high", "medium", "low", "info")
+SCANNERS = frozenset(
+    {
+        "system",
+        "ssl",
+        "agent-registry",
+        "tool-mcp",
+        "secret-config",
+        "trivy",
+        "trivy-image",
+        "runtime-eol",
+        "grype",
+        "lynis",
+        "nuclei",
+    }
+)
+PRODUCTS = frozenset({"nginx", "php"})
+CASE_STATUSES = frozenset({"actionable", "potentially_affected", "needs_evidence", "not_affected"})
+GAP_REASONS = frozenset(
+    {
+        "acquisition_failed",
+        "coolify_recreate_image_unverified",
+        "coolify_recreate_reverts_nginx",
+        "early_warning_config_invalid",
+        "embedded_nginx_unverified",
+        "image_changed",
+        "inventory_failed",
+        "kev_stale_or_missing",
+        "nginx_advisories_unavailable",
+        "nginx_runtime_unverified",
+        "nginx_severity_unparsed",
+        "origin_blocked_or_cooling_down",
+        "origin_request_budget_exhausted",
+        "php_runtime_unverified",
+        "preannouncement_feed_unavailable",
+        "runtime_collection_budget_exceeded",
+        "runtime_probe_timeout",
+        "source_cooling_down",
+        "source_request_failed",
+        "stale_or_missing_observation",
+        "vendor_details_unavailable",
+    }
+)
+
+_NODE_ID = re.compile(r"[A-Za-z0-9_.:-]{4,128}")
+_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{2,62}")
+_LICENSE_KEY = re.compile(r"HS-[A-Z0-9]{2,8}(?:-[A-Z0-9]{4}){4}")
+_TOKEN = re.compile(r"[\x21-\x7e]{16,8192}")
+_NOT_SHOWN = "(not shown)"
+
+# Fixed texts only: nothing the server answers is ever printed.
+_REFUSALS = {
+    "invalid_license_key": "the licence key was not accepted; check the key you received",
+    "license_revoked": "the licence was cancelled; renew it, then run activate again",
+    "license_expired": "the licence was cancelled or has expired; renew it, then run "
+    "activate again",
+    "license_inactive": "the licence is not active; check the payment, then run activate again",
+    "node_limit_exceeded": "the licence already has its maximum number of machines; use the name "
+    "of a registered machine or a larger plan",
+    "node_not_activated": "this machine is not registered; run activate again",
+    "invalid_node_id": "the machine name was not accepted; choose another --node-id",
+    "slug_already_claimed": "that public name is already taken; choose another --slug",
+    "invalid_public_slug": "the public name was not accepted; choose another --slug",
+    "entitlement_required": "the registration was not accepted; run activate again",
+    "oob_witness_not_entitled": "this licence does not include regular sending; check your plan",
+    "trust_page_not_entitled": "this licence does not include the trust page; check your plan",
+}
+
+# Always None in the product. Tests put an in-process httpx transport here.
+_transport: httpx.BaseTransport | None = None
+
+
+class GuardianError(Exception):
+    """A failure whose message is safe to print: fixed text, never input or server data."""
+
+    def __init__(self, message: str, exit_code: int) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+def _format_time(epoch: int) -> str:
+    return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+# ── What is sent ─────────────────────────────────────────────────────────────
+
+
+def _known(value: object, vocabulary: frozenset[str]) -> str:
+    return value if isinstance(value, str) and value in vocabulary else OTHER
+
+
+def _read_report(path: Path, option: str) -> dict:
+    """Read one report. Only a regular file of a sane size; messages never name the path."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise ValueError
+            raw = handle.read(MAX_REPORT_BYTES + 1)
+        if len(raw) > MAX_REPORT_BYTES:
+            raise ValueError
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        raise GuardianError(
+            f"the {option} file is missing or unreadable; nothing was sent", EXIT_REPORT
+        ) from None
+    return data
+
+
+def _broken(option: str) -> GuardianError:
+    return GuardianError(
+        f"the {option} file is not a complete report; nothing was sent", EXIT_REPORT
+    )
+
+
+def _report_time(value: object, option: str, now: int) -> str:
+    try:
+        if not isinstance(value, str):
+            raise ValueError
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            raise ValueError
+        epoch = int(parsed.timestamp())
+    except (ValueError, OverflowError):
+        raise _broken(option) from None
+    if epoch < now - MAX_REPORT_AGE_SECONDS:
+        raise GuardianError(
+            f"the {option} file is more than 24 hours old; run the check again. Nothing was sent",
+            EXIT_REPORT,
+        )
+    if epoch > now + MAX_CLOCK_SKEW_SECONDS:
+        raise GuardianError(
+            f"the {option} file is dated in the future; check the clock. Nothing was sent",
+            EXIT_REPORT,
+        )
+    return _format_time(epoch)
+
+
+def _dicts(value: object, option: str) -> list[dict]:
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise _broken(option)
+    return value
+
+
+def _scan_section(data: dict, now: int) -> tuple[dict, bool]:
+    option = "--scan"
+    counts = dict.fromkeys(SEVERITIES, 0)
+    kev_open = 0
+    for finding in _dicts(data.get("findings"), option):
+        severity = _known(finding.get("severity"), frozenset(SEVERITIES))
+        counts[severity] = counts.get(severity, 0) + 1
+        kev_open += finding.get("in_cisa_kev") is True
+    scanners = data.get("scanner_status")
+    if not isinstance(scanners, dict):
+        raise _broken(option)
+    failed = sorted({_known(name, SCANNERS) for name, state in scanners.items() if state != "ok"})
+    complete = data.get("status") == "complete" and bool(scanners) and not failed
+    section = {
+        "scanned_at": _report_time(data.get("timestamp"), option, now),
+        "counts": counts,
+        "kev_open": kev_open,
+        "failed_scanners": failed,
+    }
+    return section, complete and OTHER not in counts
+
+
+def _early_warning_section(data: dict, now: int) -> tuple[dict, bool, bool]:
+    option = "--early-warning"
+    _report_time(data.get("generated_at"), option, now)
+    cases = {
+        _known(case.get("status"), CASE_STATUSES) for case in _dicts(data.get("cases"), option)
+    }
+    # A failed inventory leaves these two lists out and says so in feed_gaps.
+    gaps = _dicts(data.get("feed_gaps"), option) + _dicts(data.get("coverage_gaps", []), option)
+    runtimes = _dicts(data.get("observed_runtimes", []), option)
+    reasons = Counter(_known(gap.get("reason"), GAP_REASONS) for gap in gaps)
+    section = {
+        "coverage_gaps_by_reason": dict(sorted(reasons.items())),
+        "observed_products": sorted({_known(item.get("product"), PRODUCTS) for item in runtimes}),
+    }
+    return section, "actionable" in cases, not gaps and cases <= {"not_affected"}
+
+
+def _receipts_section(directory: Path) -> dict | None:
+    """Count and digest the remediation receipts; their content is not sent."""
+    digests = []
+    try:
+        for path in sorted(directory.iterdir()):
+            if path.suffix != ".json" or not path.is_file():
+                continue
+            raw = path.read_bytes()
+            try:
+                if not isinstance(json.loads(raw), dict):
+                    continue
+            except (ValueError, RecursionError):
+                continue
+            digests.append({"receipt_sha256": hashlib.sha256(raw).hexdigest()})
+    except OSError:
+        return None
+    return {"count": len(digests), "digests": digests[-MAX_RECEIPT_DIGESTS:]}
+
+
+def build_payload(scan: dict, early_warning: dict, receipts_dir: Path, now: int) -> dict:
+    """Build the posture summary from scratch; no string of the inputs is copied."""
+    scan_section, scan_clean = _scan_section(scan, now)
+    warning_section, actionable, warning_clean = _early_warning_section(early_warning, now)
+    if scan_section["counts"]["critical"] or scan_section["kev_open"] or actionable:
+        overall = "attention_required"
+    elif scan_clean and warning_clean:
+        overall = "verified"
+    else:
+        overall = "partial_verified"
+    payload = {
+        "schema_version": 1,
+        "purpose": "hardshell.posture_summary.v1",
+        "overall_status": overall,
+        "scan": scan_section,
+        "early_warning": warning_section,
+    }
+    receipts = _receipts_section(receipts_dir)
+    if receipts is not None:
+        payload["remediation_receipts"] = receipts
+    return payload
+
+
+def _envelope(payload: dict) -> dict:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return {
+        "payload": payload,
+        "content_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+    }
+
+
+# ── What is stored ───────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Registration:
+    key: str
+    token: str
+    node_id: str
+    refresh_after: int
+    expires_at: int
+
+
+@dataclass
+class State:
+    node_id: str
+    slug: str | None = None
+    last_success: int | None = None
+
+
+class Store:
+    """Files in the state directory, always opened relative to its checked descriptor."""
+
+    def __init__(self, dir_fd: int) -> None:
+        self._dir = dir_fd
+
+    def _read(self, name: str) -> str | None:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._dir)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise _unsafe_file(name) from None
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not _is_private_file(info):
+                raise _unsafe_file(name)
+            raw = handle.read(MAX_RESPONSE_BYTES)
+        try:
+            return raw.decode("ascii")
+        except UnicodeDecodeError:
+            return ""
+
+    def _write(self, name: str, text: str) -> None:
+        temporary = f".{name}.{secrets.token_hex(8)}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        try:
+            fd = os.open(temporary, flags, 0o600, dir_fd=self._dir)
+            try:
+                with os.fdopen(fd, "w", encoding="ascii") as handle:
+                    handle.write(text)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, name, src_dir_fd=self._dir, dst_dir_fd=self._dir)
+            except BaseException:
+                os.unlink(temporary, dir_fd=self._dir)
+                raise
+            os.fsync(self._dir)
+        except OSError:
+            raise GuardianError(
+                f"cannot write to {STATE_DIR}; check free space and permissions", EXIT_RETRY
+            ) from None
+
+    def _read_json(self, name: str) -> dict:
+        try:
+            data = json.loads(self._read(name) or "{}")
+        except (ValueError, RecursionError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def save_registration(self, registration: Registration) -> None:
+        self._write("key", registration.key + "\n")
+        fields = {
+            "token": registration.token,
+            "node_id": registration.node_id,
+            "refresh_after": registration.refresh_after,
+            "expires_at": registration.expires_at,
+        }
+        self._write("token", json.dumps(fields) + "\n")
+
+    def registration(self) -> Registration:
+        key = (self._read("key") or "").strip()
+        data = self._read_json("token")
+        token, node_id = data.get("token"), data.get("node_id")
+        if not (
+            _LICENSE_KEY.fullmatch(key)
+            and isinstance(token, str)
+            and _TOKEN.fullmatch(token)
+            and isinstance(node_id, str)
+            and _NODE_ID.fullmatch(node_id)
+            and _count(data.get("refresh_after"))
+            and _count(data.get("expires_at"))
+        ):
+            raise GuardianError(
+                "this machine is not registered; run hardshell guardian activate", EXIT_ACTION
+            )
+        return Registration(key, token, node_id, data["refresh_after"], data["expires_at"])
+
+    def save_state(self, state: State) -> None:
+        self._write("state.json", json.dumps(vars(state)) + "\n")
+
+    def state(self, node_id: str) -> State:
+        """The public name and last success, or a fresh state if they belong to another name."""
+        data = self._read_json("state.json")
+        state = State(node_id)
+        if data.get("node_id") == node_id:
+            slug, last = data.get("slug"), data.get("last_success")
+            if isinstance(slug, str) and _SLUG.fullmatch(slug):
+                state.slug = slug
+            if _count(last):
+                state.last_success = last
+        return state
+
+
+def _is_private_file(info: os.stat_result) -> bool:
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and not info.st_mode & 0o077
+        and info.st_nlink == 1
+    )
+
+
+def _unsafe_file(name: str) -> GuardianError:
+    return GuardianError(
+        f"{STATE_DIR / name} must be a regular file that only its owner can read "
+        "(mode 0600, no link)",
+        EXIT_ACTION,
+    )
+
+
+@contextmanager
+def open_store():
+    try:
+        fd = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise GuardianError(
+            f"{STATE_DIR} does not exist; create it with: sudo install -d -m 0700 "
+            f"-o {SERVICE_USER} -g {SERVICE_USER} {STATE_DIR}",
+            EXIT_ACTION,
+        ) from None
+    except PermissionError:
+        raise _wrong_user() from None
+    except OSError:
+        raise GuardianError(
+            f"{STATE_DIR} must be a real directory, not a link", EXIT_ACTION
+        ) from None
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid():
+            raise _wrong_user()
+        if info.st_mode & 0o077:
+            raise GuardianError(
+                f"{STATE_DIR} is open to other users; set its mode to 0700", EXIT_ACTION
+            )
+        yield Store(fd)
+    finally:
+        os.close(fd)
+
+
+def _wrong_user() -> GuardianError:
+    return GuardianError(
+        f"{STATE_DIR} belongs to another user; run this as its owner "
+        f"(for example: sudo -u {SERVICE_USER} hardshell guardian ...)",
+        EXIT_ACTION,
+    )
+
+
+def read_license_key(source: str) -> str:
+    """Read the key from a private file, or from standard input for ``-``."""
+    try:
+        if source == "-":
+            if sys.stdin.isatty():
+                text = getpass.getpass("Licence key (not shown): ")
+            else:
+                text = sys.stdin.read(4096)
+        else:
+            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, "rb") as handle:
+                if not _is_private_file(os.fstat(handle.fileno())):
+                    raise GuardianError(
+                        "the key file must be a regular file that only you can read; "
+                        "run chmod 600 on it",
+                        EXIT_ACTION,
+                    )
+                text = handle.read(4096).decode("ascii")
+    except (OSError, ValueError, EOFError):
+        # The value is not repeated: somebody may have typed the key itself here.
+        raise GuardianError(
+            "cannot read the key; --key-file takes a file name (not a link), or - for "
+            "standard input",
+            EXIT_ACTION,
+        ) from None
+    key = text.strip()
+    if not _LICENSE_KEY.fullmatch(key):
+        raise GuardianError("the key does not look like a licence key", EXIT_ACTION)
+    return key
+
+
+# ── Talking to the server ────────────────────────────────────────────────────
+
+
+def _check_destination(url: httpx.URL) -> None:
+    if (url.scheme, url.host, url.port, url.userinfo) != ("https", OFFICIAL_HOST, None, b""):
+        raise GuardianError("refused to send to an unofficial destination", EXIT_ACTION)
+
+
+def _post(path: str, body: dict) -> dict:
+    """POST once. Returns the JSON object of a 200 answer or raises GuardianError."""
+    deadline = time.monotonic() + TIMEOUT_SECONDS
+    raw = b""
+    try:
+        with httpx.Client(
+            timeout=TIMEOUT_SECONDS,
+            follow_redirects=False,
+            trust_env=False,
+            transport=_transport,
+            headers={"User-Agent": "hardshell-guardian", "Accept-Encoding": "identity"},
+        ) as client:
+            request = client.build_request("POST", OFFICIAL_ORIGIN + path, json=body)
+            _check_destination(request.url)
+            response = client.send(request, stream=True)
+            try:
+                status = response.status_code
+                for chunk in response.iter_raw():
+                    raw += chunk
+                    if len(raw) > MAX_RESPONSE_BYTES or time.monotonic() > deadline:
+                        raise GuardianError(
+                            "the server's answer was too long or too slow", EXIT_RETRY
+                        )
+            finally:
+                response.close()
+    except httpx.HTTPError:
+        raise GuardianError(
+            "cannot reach the server; the next run tries again", EXIT_RETRY
+        ) from None
+    try:
+        answer = json.loads(raw)
+    except (ValueError, RecursionError):
+        answer = None
+    if not isinstance(answer, dict):
+        answer = {}
+    if status == 200:
+        return answer
+    raise _refusal(status, answer.get("error"))
+
+
+def _refusal(status: int, code: object) -> GuardianError:
+    if 300 <= status < 400:
+        return GuardianError("the server answered with a redirect; not followed", EXIT_RETRY)
+    if status in (408, 429) or status >= 500:
+        return GuardianError(
+            f"the server is not available now (HTTP {status}); the next run tries again",
+            EXIT_RETRY,
+        )
+    if isinstance(code, str):
+        text = _REFUSALS.get(code) or _REFUSALS.get(code.removeprefix("entitlement_"))
+        if text:
+            return GuardianError(text, EXIT_ACTION)
+        if code.startswith("entitlement_"):
+            return GuardianError(_REFUSALS["entitlement_required"], EXIT_ACTION)
+    return GuardianError(f"the server refused the request (HTTP {status})", EXIT_ACTION)
+
+
+def _register(path: str, key: str, node_id: str) -> Registration:
+    answer = _post(path, {"license_key": key, "node_id": node_id})
+    token = answer.get("token")
+    refresh_after, expires_at = answer.get("refresh_after"), answer.get("expires_at")
+    if not (
+        isinstance(token, str)
+        and _TOKEN.fullmatch(token)
+        and _count(refresh_after)
+        and _count(expires_at)
+        and expires_at > _now()
+    ):
+        raise GuardianError("the server's answer was not understood", EXIT_RETRY)
+    return Registration(key, token, node_id, refresh_after, expires_at)
+
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+
+
+def activate(node_id: str, key_source: str) -> list[str]:
+    if not _NODE_ID.fullmatch(node_id):
+        raise GuardianError(
+            "--node-id must be 4 to 128 characters of A-Z a-z 0-9 _ . : -", EXIT_ACTION
+        )
+    if _LICENSE_KEY.fullmatch(node_id):
+        raise GuardianError("--node-id is a name you choose, not the licence key", EXIT_ACTION)
+    with open_store() as store:
+        registration = _register(ACTIVATE_PATH, read_license_key(key_source), node_id)
+        store.save_registration(registration)
+        store.save_state(store.state(node_id))
+    return [
+        f"Registered as {node_id}.",
+        f"Registration valid until {_format_time(registration.expires_at)}; sending renews it.",
+        "Next: hardshell guardian send --dry-run shows what would be sent.",
+    ]
+
+
+def _fresh_registration(store: Store) -> tuple[Registration, str | None]:
+    """The stored registration, renewed when due. A failed renewal is only a note while the
+    stored one is still valid; a refused one (cancelled, expired) stops the send."""
+    registration = store.registration()
+    now = _now()
+    valid = now < registration.expires_at - TOKEN_MARGIN_SECONDS
+    if valid and now < registration.refresh_after:
+        return registration, None
+    try:
+        registration = _register(REFRESH_PATH, registration.key, registration.node_id)
+        store.save_registration(registration)
+    except GuardianError as error:
+        if error.exit_code != EXIT_RETRY or not valid:
+            raise
+        return registration, f"renewal failed ({error}); using the current registration"
+    return registration, None
+
+
+def _check_slug(slug: str | None) -> None:
+    if slug is not None and not _SLUG.fullmatch(slug):
+        raise GuardianError(
+            "--slug must be 3 to 63 characters of a-z 0-9 - and not start with -", EXIT_ACTION
+        )
+
+
+def _heartbeat(token: str, slug: str | None, payload: dict) -> dict:
+    body = {
+        "entitlement_token": token,
+        "interval_seconds": INTERVAL_SECONDS,
+        "posture_summary": _envelope(payload),
+    }
+    if slug is not None:
+        body["public_slug"] = slug
+    return body
+
+
+def _load_payload(scan_path: Path, early_warning_path: Path, receipts_dir: Path) -> dict:
+    return build_payload(
+        _read_report(scan_path, "--scan"),
+        _read_report(early_warning_path, "--early-warning"),
+        receipts_dir,
+        _now(),
+    )
+
+
+def dry_run(
+    scan_path: Path, early_warning_path: Path, receipts_dir: Path, slug: str | None
+) -> tuple[dict, list[str]]:
+    """Everything ``send`` would send, without using the network."""
+    _check_slug(slug)
+    payload = _load_payload(scan_path, early_warning_path, receipts_dir)
+    node_id, notes = None, []
+    try:
+        with open_store() as store:
+            node_id = store.registration().node_id
+            slug = slug or store.state(node_id).slug
+    except GuardianError as error:
+        notes.append(str(error))
+    shown = {
+        "destination": OFFICIAL_ORIGIN,
+        "send": {
+            "path": HEARTBEAT_PATH,
+            "body": _heartbeat(_NOT_SHOWN, slug, payload),
+        },
+        "renew_registration_when_due": {
+            "path": REFRESH_PATH,
+            "body": {"license_key": _NOT_SHOWN, "node_id": node_id},
+        },
+    }
+    return shown, notes
+
+
+def send(
+    scan_path: Path, early_warning_path: Path, receipts_dir: Path, slug: str | None
+) -> tuple[list[str], list[str]]:
+    """Send once. Returns (output lines, notes)."""
+    _check_slug(slug)
+    payload = _load_payload(scan_path, early_warning_path, receipts_dir)
+    with open_store() as store:
+        registration, note = _fresh_registration(store)
+        state = store.state(registration.node_id)
+        answer = _post(HEARTBEAT_PATH, _heartbeat(registration.token, slug or state.slug, payload))
+        if answer.get("status") != "alive":
+            raise GuardianError("the server's answer was not understood", EXIT_RETRY)
+        published = answer.get("public_slug")
+        if isinstance(published, str) and _SLUG.fullmatch(published):
+            state.slug = published
+        else:
+            state.slug = slug or state.slug
+        state.last_success = _now()
+        store.save_state(state)
+    lines = [f"Sent at {_format_time(state.last_success)}.", _page_line(state.slug)]
+    return lines, [note] if note else []
+
+
+def _page_line(slug: str | None) -> str:
+    if slug is None:
+        return "Trust page: none (set a public name with send --slug)"
+    return f"Trust page: {OFFICIAL_ORIGIN}/trust/{slug}"
+
+
+def status() -> list[str]:
+    with open_store() as store:
+        registration = store.registration()
+        state = store.state(registration.node_id)
+    now = _now()
+    expired = " (expired; the next send renews it)" if now >= registration.expires_at else ""
+    lines = [
+        f"Machine: {registration.node_id}",
+        f"Registration valid until: {_format_time(registration.expires_at)}{expired}",
+    ]
+    if state.last_success is None:
+        lines.append("Last successful send: never")
+    else:
+        late = now - state.last_success > STALE_AFTER_SECONDS
+        lines.append(
+            f"Last successful send: {_format_time(state.last_success)}"
+            + (" (more than 61 minutes ago; the trust page shows it as stale)" if late else "")
+        )
+    return [*lines, _page_line(state.slug)]

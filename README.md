@@ -96,7 +96,14 @@ hardshell status
 
 # Show config
 hardshell config
+
+# Guardian (paid): show what would be sent; uses no network
+hardshell guardian send --scan scan.json --early-warning early-warning.json --dry-run
 ```
+
+`hardshell guardian activate / send / status` registers a machine, sends a posture summary every
+15 minutes and publishes a trust page. What is sent, and how to set it up:
+[docs/guardian.md](docs/guardian.md) (Japanese). All other commands work without it.
 
 ## Configuration
 

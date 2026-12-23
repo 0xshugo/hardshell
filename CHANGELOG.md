@@ -8,6 +8,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **`hardshell guardian activate / send / status`** (2026-12-23): the client of the paid version.
+  It registers a machine, sends a posture summary and publishes a trust page. The scan report
+  itself is never sent: the summary is built from counts, fixed-vocabulary words, normalised
+  times and digests, and an unknown word becomes `other`. `send --dry-run` prints everything that
+  would be sent without using the network. The licence key is read from a private file or standard
+  input, never from an argument; the destination is fixed and redirects are refused. Exit codes:
+  1 temporary, 2 action needed, 3 report missing, broken or older than 24 hours. Example
+  `hardshell-guardian.service` / `.timer` (every 15 minutes; not yet run on a real server) and
+  `docs/guardian.md`. No new dependency; the free commands are unchanged.
+
 - **opsd verb `install-wheel`** (2026-12-23, Tier 0 PR, owner review: it widens what opsd can
   do as root): rebuilds `/opt/hardshell-executor/venv` from the production tree at HEAD, only
   when the tree is on `main`, has no tracked change and HEAD is in `origin/main`. The helper

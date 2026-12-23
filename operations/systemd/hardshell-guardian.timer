@@ -1,0 +1,16 @@
+# Guardian (paid): every 15 minutes. The trust page turns stale 61 minutes after the last
+# successful send, so a few failed runs in a row do not show.
+[Unit]
+Description=HardShell Guardian: send the posture summary every 15 minutes
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/guardian.md
+
+[Timer]
+OnBootSec=3min
+OnActiveSec=1min
+OnUnitActiveSec=15min
+AccuracySec=1min
+RandomizedDelaySec=1min
+Unit=hardshell-guardian.service
+
+[Install]
+WantedBy=timers.target
