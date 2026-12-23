@@ -619,7 +619,9 @@ def test_containers_are_told_apart_by_their_id(host_without_web_server):
         assert [(gap["asset_id"], gap["reason"]) for gap in gaps] == [(where, BOTH[0])]
 
 
-def test_an_unreadable_process_or_a_container_view_is_a_gap(host_without_web_server, monkeypatch):
+def test_a_container_view_is_a_gap_an_unreadable_process_is_not(
+    host_without_web_server, monkeypatch
+):
     marker = host_without_web_server / "marker"
     marker.touch()
     monkeypatch.setattr(early_warning, "CONTAINER_MARKERS", (marker,))
@@ -627,7 +629,7 @@ def test_an_unreadable_process_or_a_container_view_is_a_gap(host_without_web_ser
     monkeypatch.setattr(early_warning, "CONTAINER_MARKERS", ())
     start(host_without_web_server, 7, "sshd")
     (host_without_web_server / "7" / "comm").chmod(0)
-    assert len(reasons()) == 2
+    assert reasons() == []  # unreadable, not a gap: nothing was seen
 
 
 def test_nginx_on_the_host_is_counted_as_unverified(

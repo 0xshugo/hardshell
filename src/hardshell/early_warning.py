@@ -745,6 +745,10 @@ def _unlinked_sightings(assets: list[dict], sightings: list[_Sighting]) -> list[
             continue
         if seen.source == "process" and seen.version in versions:
             continue
+        if seen.source == "process" and seen.version is None and versions:
+            # The process could not be read (another user's process, a container's), and the
+            # container has a verified asset of this product: unreadable, not a gap.
+            continue
         gap = {
             "asset_id": "host" if seen.container is None else seen.container,
             "reason": f"{seen.product}_runtime_unverified",
@@ -875,19 +879,22 @@ def _is_zombie(pid: Path) -> bool:
 def _process_sightings(containers: dict[str, str]) -> list[_Sighting]:
     """nginx and PHP in the process list. ``containers``: ID to name, as ``docker ps`` showed.
 
-    A process whose container is unknown is one of the host. When the list could not be read in
-    full, or shows nothing of a container, both products count as seen there.
+    A process whose container is unknown is one of the host. When there is no process list, or
+    it shows nothing of a container, both products count as seen there. A list in which single
+    processes cannot be read (``exe`` or ``maps`` of another user's process, as for a watch that
+    does not run as root) is not a gap by itself: what was read still counts, the rest is unknown.
     """
     hidden = {"blocks_status": False}
     sightings, shown, known = [], set(), {}
     ids = list(containers)
     try:
-        complete = (HOST_PROC / "1" / "comm").exists() and not any(
+        listed = complete = (HOST_PROC / "1" / "comm").exists() and not any(
             marker.exists() for marker in CONTAINER_MARKERS
         )
         pids = [path for path in HOST_PROC.iterdir() if path.name.isdigit()]
     except OSError:
-        complete, pids = False, []
+        listed = complete = False
+        pids = []
     for pid in pids:
         try:
             products, readable = _running_products(pid, known)
@@ -906,9 +913,9 @@ def _process_sightings(containers: dict[str, str]) -> list[_Sighting]:
         shown.add(owner)
         for product, version in products.items():
             sightings.append(_Sighting(containers.get(owner), product, "process", version))
-    if not complete:
+    if not listed:
         sightings += [_Sighting(None, product, "process") for product in WEB_PRODUCTS]
-    else:
+    elif complete:
         # Docker on another machine, or a container in a virtual machine.
         sightings += [
             _Sighting(name, product, "process", details=hidden)
