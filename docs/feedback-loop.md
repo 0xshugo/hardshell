@@ -208,7 +208,7 @@ positives unknown until then).
 **Signing hook (Solo Guardian).** Community never signs: `signing.status` is always `unsigned`.
 `canonical_bytes(pack)` (sorted keys, no whitespace, UTF-8) is the exact byte string to sign,
 and `--canonical-out` writes it. Solo Guardian signs those bytes with Ed25519, keeps the key, and
-publishes the pack with its detached signature on the Public Verified Trust Page. The pack format
+publishes the pack with its detached signature on the public Trust Page. The pack format
 does not change when it is signed.
 
 ## 5. Monthly Community release

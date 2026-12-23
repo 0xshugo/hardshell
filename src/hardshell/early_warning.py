@@ -677,11 +677,41 @@ def _exposure_context(
 
 HOST_PROC = Path("/proc")
 CONTAINER_MARKERS = (Path("/.dockerenv"), Path("/run/.containerenv"))
-CONTAINER_CGROUP = re.compile(r"docker|containerd|kubepods|libpod|crio|lxc|machine\.slice")
 
 
-def _host_runtime_gaps() -> list[dict]:
-    """nginx and php-fpm that run directly on the host. Their versions are not read here.
+def _host_product(pid: Path) -> str | None:
+    """``nginx`` or ``php`` when this process runs one of them, embedded PHP included."""
+    command = (pid / "comm").read_text(errors="replace").strip()
+    if command.startswith("nginx"):
+        return "nginx"
+    if command.startswith(("php", "lsphp", "frankenphp")):
+        return "php"
+    if command in ("apache2", "httpd"):
+        try:
+            loaded = (pid / "maps").read_text(errors="replace")
+        except PermissionError:
+            return "php"  # its PHP module cannot be ruled out
+        return "php" if re.search(r"/(?:lib|mod_)php[^/]*\.so", loaded) else None
+    return None
+
+
+def _in_probed_container(pid: Path, container_ids: list[str]) -> bool:
+    """Whether the process belongs directly to one of the containers that ``docker ps`` showed.
+
+    Podman, Kubernetes, LXC and containers inside a container are not probed by name, so what
+    runs in them stays on the list of the host.
+    """
+    owners = [line.rsplit("/", 1)[-1] for line in (pid / "cgroup").read_text().splitlines()]
+    return any(
+        re.fullmatch(rf"(?:docker-)?{re.escape(found)}[0-9a-f]*(?:\.scope)?", owner)
+        for found in container_ids
+        for owner in owners
+        if found
+    )
+
+
+def _host_runtime_gaps(container_ids: list[str]) -> list[dict]:
+    """nginx and PHP that run outside the probed containers. Their versions are not read here.
 
     A product is left out only when the process list was readable in full and it is not in it.
     ``blocks_status: false`` keeps these gaps listed without changing the watch exit code.
@@ -696,9 +726,8 @@ def _host_runtime_gaps() -> list[dict]:
         complete, pids = False, []
     for pid in pids:
         try:
-            command = (pid / "comm").read_text(errors="replace").strip()
-            product = "php" if command.startswith("php") else command
-            if product in seen and not CONTAINER_CGROUP.search((pid / "cgroup").read_text()):
+            product = _host_product(pid)
+            if product and not _in_probed_container(pid, container_ids):
                 seen[product] = True
         except (FileNotFoundError, ProcessLookupError):
             continue  # the process ended meanwhile
@@ -725,15 +754,16 @@ def collect_inventory(
             "docker",
             "ps",
             "--format",
-            '{{.Names}}\t{{.Image}}\t{{.Label "com.docker.compose.project"}}',
+            '{{.Names}}\t{{.Image}}\t{{.Label "com.docker.compose.project"}}\t{{.ID}}',
         ],
         text=True,
         timeout=15,
     ).splitlines()
-    rows = []
+    rows, container_ids = [], []
     for line in lines:
-        parts = (line.split("\t") + ["", ""])[:3]
+        parts = (line.split("\t") + ["", "", ""])[:4]
         rows.append((parts[0], parts[1], parts[2]))
+        container_ids.append(parts[3])
     names = [row[0] for row in rows]
     tunnels = _tunnel_projects(rows)
     projects = {name: project for name, _ref, project in rows}
@@ -763,7 +793,7 @@ def collect_inventory(
             assets.extend(found_assets)
             gaps.extend(found_gaps)
             php_excluded.extend(found_excluded)
-    gaps.extend(_host_runtime_gaps())
+    gaps.extend(_host_runtime_gaps(container_ids))
     nginx_assets = [a for a in assets if a.get("product") == "nginx"]
     proxies = _running_proxies(rows) if any(a.get("coolify") for a in nginx_assets) else []
     for asset in nginx_assets:
@@ -779,8 +809,8 @@ def collect_inventory(
             "php from image PHP_VERSION env or php on PATH, only where image metadata "
             "signals PHP (env, entrypoint/cmd, labels, apache hint, config include); "
             "Coolify recreate image via labels; "
-            "nginx and php-fpm processes of the host (version not read) and embedded "
-            "unverified runtimes remain coverage gaps"
+            "nginx and PHP processes outside these containers (host, Podman, Kubernetes, LXC; "
+            "version not read) and embedded unverified runtimes remain coverage gaps"
         ),
     }
 

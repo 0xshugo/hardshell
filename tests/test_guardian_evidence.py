@@ -1,6 +1,7 @@
 """A check counts as done only with evidence: real scanners, fake tools, up to `send --dry-run`.
 
-The fake output follows the public source of trivy and grype. It is not a recording.
+``fixtures/scanner_outputs.json`` holds real output of trivy and grype (public container images,
+2026-12), cut down to the fields that are read and at most two packages and findings.
 """
 
 from __future__ import annotations
@@ -18,13 +19,14 @@ from typer.testing import CliRunner
 
 from hardshell import early_warning, guardian
 from hardshell.cli import app
-from hardshell.scanners import lynis, system
+from hardshell.scanners import grype, lynis, system, trivy
 from tests.test_guardian import machine, server  # noqa: F401
 
 # The system scanner reports two good settings of the fake host as "info".
 NOTHING = dict.fromkeys(guardian.SEVERITIES) | {"info": 2}
 ZEROS = dict.fromkeys(guardian.SEVERITIES, 0) | {"info": 2}
 IMAGE = "sha256:" + "a" * 64
+REAL = json.loads((Path(__file__).parent / "fixtures/scanner_outputs.json").read_text())
 
 
 def trivy_report(family="debian", name="13.1"):
@@ -57,6 +59,7 @@ def grype_report():
         "descriptor": {
             "name": "grype",
             "version": "0.106.0",
+            "configuration": deepcopy(REAL["grype_configuration"]["0.106.0"]),
             "db": {"status": {"built": datetime.now(UTC).isoformat(), "valid": True}},
         },
     }
@@ -231,6 +234,20 @@ TRIVY = {
     "no packages": drop("Results", 0, "Packages"),
     "packages empty": put([], "Results", 0, "Packages"),
     "packages of another type": put({"Name": "x"}, "Results", 0, "Packages"),
+    "package null": put([None], "Results", 0, "Packages"),
+    "package without a name": put([{}], "Results", 0, "Packages"),
+    "vulnerabilities of another type": put({"a": 1}, "Results", 0, "Vulnerabilities"),
+    "vulnerability null": put([None], "Results", 0, "Vulnerabilities"),
+    "vulnerability without a name": put([{}], "Results", 0, "Vulnerabilities"),
+    "Debian testing": put("forky/sid", "Metadata", "OS", "Name"),
+    "Kali": put("kali-rolling", "Metadata", "OS", "Name"),
+    "Debian release that does not exist": put("99", "Metadata", "OS", "Name"),
+    "Ubuntu release that does not exist": put(
+        {"Family": "ubuntu", "Name": "99.10"}, "Metadata", "OS"
+    ),
+    "Ubuntu without its month": put({"Family": "ubuntu", "Name": "24"}, "Metadata", "OS"),
+    "unknown OS": put({"Family": "exampleos", "Name": "1"}, "Metadata", "OS"),
+    "end of support that trivy did not report": put("11.11", "Metadata", "OS", "Name"),
 }
 GRYPE = {
     "no distro": drop("distro"),
@@ -246,33 +263,58 @@ GRYPE = {
     "match from another source": put(
         "github:language:python", "matches", 0, "vulnerability", "namespace"
     ),
+    "match for another release": put(
+        "debian:distro:debian:12", "matches", 0, "vulnerability", "namespace"
+    ),
+    "match for another distribution": put(
+        "ubuntu:distro:ubuntu:13", "matches", 0, "vulnerability", "namespace"
+    ),
+    "release that does not exist": put("99", "distro", "version"),
+    "end of support that grype did not report": put("11", "distro", "version"),
+    "no settings": drop("descriptor", "configuration"),
+    "settings of another type": put("?", "descriptor", "configuration"),
+    "only fixed": put(True, "descriptor", "configuration", "only-fixed"),
+    "excluded path": put(["/usr/**"], "descriptor", "configuration", "exclude"),
+    "ignored vulnerability": put(
+        [{"vulnerability": "CVE-2026-0001"}], "descriptor", "configuration", "ignore"
+    ),
+    "no search by CPE": put(False, "descriptor", "configuration", "match", "stock", "using-cpes"),
+    "unknown setting": put({"hide": "x"}, "descriptor", "configuration", "new"),
+    "another database": put(
+        "https://db.example", "descriptor", "configuration", "db", "update-url"
+    ),
     "database validity missing": drop("descriptor", "db", "status", "valid"),
     "database age missing": drop("descriptor", "db", "status", "built"),
 }
 
 
+# These stop the scan (exit code 2): a finding may be lost, so the report is not used at all.
+UNREADABLE = {"vulnerabilities of another type", "vulnerability null"}
+
+
 @pytest.mark.parametrize(
-    ("scanner", "change"),
+    ("scanner", "change", "exit_code"),
     [
-        pytest.param(scanner, change, id=f"{scanner}: {name}")
+        pytest.param(scanner, change, 2 if name in UNREADABLE else 0, id=f"{scanner}: {name}")
         for scanner, changes in (("trivy", TRIVY), ("grype", GRYPE))
         for name, change in changes.items()
     ],
 )
-def test_without_one_piece_of_evidence_nothing_is_verified(host, shown, scanner, change):
+def test_without_one_piece_of_evidence_nothing_is_verified(host, shown, scanner, change, exit_code):
     report = deepcopy(getattr(host, scanner))
     change(report)
     setattr(host, scanner, report)
-    payload = shown(f"system,{scanner}")
+    payload = shown(f"system,{scanner}", exit_code)
     assert_unverified(payload, scanner)
 
 
-@pytest.mark.parametrize("change", TRIVY.values(), ids=TRIVY)
-def test_an_image_without_evidence_is_not_a_finished_check(host, shown, change):
-    change(host.image)
-    payload = shown("system,trivy,trivy-image")
+@pytest.mark.parametrize("name", TRIVY)
+def test_an_image_without_evidence_is_not_a_finished_check(host, shown, name):
+    TRIVY[name](host.image)
+    payload = shown("system,trivy,trivy-image", 2 if name in UNREADABLE else 0)
     assert payload["overall_status"] == "partial_verified"
-    assert payload["scan"]["counts"] == NOTHING
+    counted = {"other": 1} if name == "vulnerability without a name" else {}
+    assert payload["scan"]["counts"] == NOTHING | counted
     assert payload["scan"]["completed_scanners"] == ["system", "trivy"]
     assert payload["scan"]["failed_scanners"] == ["trivy-image"]
 
@@ -283,6 +325,74 @@ def test_images_alone_say_nothing_about_the_host(shown):
     assert payload["scan"]["counts"] == NOTHING
     assert payload["scan"]["kev_checked"] is False
     assert payload["overall_status"] == "partial_verified"
+
+
+# ── Settings that trivy reads by itself ──────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "name", ["trivy.yaml", ".trivyignore", ".trivyignore.yaml", "TRIVY_SEVERITY", "TRIVY_NEW"]
+)
+def test_settings_that_can_hide_results_are_not_a_finished_check(
+    host, shown, monkeypatch, tmp_path, name
+):
+    if name.startswith("TRIVY_"):
+        monkeypatch.setenv(name, "x")
+    else:
+        (tmp_path / name).touch()
+    payload = shown("system,trivy,trivy-image")
+    assert_unverified(payload, "trivy")
+    assert "trivy-image" in payload["scan"]["failed_scanners"]
+
+
+def test_settings_that_hide_nothing_are_fine(shown, monkeypatch):
+    monkeypatch.setenv("TRIVY_CACHE_DIR", "/var/cache/trivy")
+    assert shown("system,trivy")["overall_status"] == "verified"
+
+
+# ── Real output ──────────────────────────────────────────────────────────────
+
+SETTINGS = "scanner_settings_may_hide_results"
+REAL_GAPS = {
+    "trivy": {
+        "debian-testing": "os_support_unknown",
+        "debian-sid": "os_support_unknown",
+        "kali": "os_support_unknown",
+        "fedora44": "os_packages_not_checked",
+    },
+    "grype": {
+        "debian-testing": "os_not_detected",
+        "debian-sid": "os_not_detected",
+        "kali": "os_support_unknown",
+        "hide-distro": "os_out_of_support",
+        "hide-env": SETTINGS,
+        "hide-exclude": SETTINGS,
+        "hide-grype.yaml": SETTINGS,
+        "hide-onlyfixed": SETTINGS,
+    },
+}
+
+
+def real_gap(tool, case):
+    version, where = case.split(" ")
+    if where.endswith("-eol"):
+        return "os_out_of_support"
+    if version == "0.105.0":
+        return "os_support_unknown"  # this grype does not report end of support
+    return REAL_GAPS[tool].get(where)
+
+
+@pytest.mark.parametrize("case", REAL["trivy"])
+def test_real_trivy_output(case):
+    assert trivy.os_packages_gap(REAL["trivy"][case]) == real_gap("trivy", case)
+
+
+@pytest.mark.parametrize("case", REAL["grype"])
+def test_real_grype_output(case):
+    output = dict(REAL["grype"][case])
+    configuration = REAL["grype_configuration"][output.pop("configuration")]
+    output["descriptor"] = {"version": output.pop("version"), "configuration": configuration}
+    assert grype.os_packages_gap(output) == real_gap("grype", case)
 
 
 # ── Unknown severity ─────────────────────────────────────────────────────────
@@ -373,7 +483,11 @@ def test_lynis_counts_only_with_a_finished_report_of_this_run(host, shown, write
     assert payload["scan"]["counts"]["critical"] is None
 
 
-# ── Web servers that run on the host itself ──────────────────────────────────
+# ── Web servers that run outside the probed containers ───────────────────────
+
+SHOWN = "0123456789ab"  # as `docker ps` prints it
+FULL = SHOWN + "c" * 52
+BOTH = ["nginx_runtime_unverified", "php_runtime_unverified"]
 
 
 def start(proc, pid, name, cgroup="0::/system.slice/web.service"):
@@ -383,21 +497,71 @@ def start(proc, pid, name, cgroup="0::/system.slice/web.service"):
 
 
 def reasons():
-    return [gap["reason"] for gap in early_warning._host_runtime_gaps()]
+    return [gap["reason"] for gap in early_warning._host_runtime_gaps([SHOWN, ""])]
 
 
-def test_host_runtime_gaps(host_without_web_server, monkeypatch, tmp_path):
-    proc = host_without_web_server
-    both = ["nginx_runtime_unverified", "php_runtime_unverified"]
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("nginx", BOTH[:1]),
+        ("nginx-debug", BOTH[:1]),
+        ("php-fpm8.4", BOTH[1:]),
+        ("lsphp", BOTH[1:]),
+        ("frankenphp", BOTH[1:]),
+        ("sshd", []),
+    ],
+)
+def test_host_runtime_gaps(host_without_web_server, name, expected):
     assert reasons() == []
-    start(proc, 7, "nginx", "0::/system.slice/docker-abc.scope")
-    assert reasons() == []  # belongs to a container, which is probed on its own
-    start(proc, 8, "nginx")
-    assert reasons() == both[:1]
-    start(proc, 9, "php-fpm8.4")
-    assert reasons() == both
+    start(host_without_web_server, 8, name)
+    assert reasons() == expected
+
+
+def test_no_process_list_is_a_gap(monkeypatch, tmp_path):
     monkeypatch.setattr(early_warning, "HOST_PROC", tmp_path / "missing")
-    assert reasons() == both
+    assert reasons() == BOTH
+
+
+@pytest.mark.parametrize(
+    ("cgroup", "expected"),
+    [
+        (f"0::/system.slice/docker-{FULL}.scope", []),
+        (f"0::/docker/{FULL}", []),
+        (f"12:pids:/docker/{FULL}\n0::/system.slice/containerd.service", []),
+        (f"0::/system.slice/docker-{'d' * 64}.scope", BOTH[:1]),
+        (f"0::/system.slice/docker-{FULL}.scope/docker/{'d' * 64}", BOTH[:1]),
+        (f"0::/machine.slice/libpod-{'d' * 64}.scope/container", BOTH[:1]),
+        (f"0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-{'d' * 64}.scope", BOTH[:1]),
+        ("0::/lxc.payload.web/system.slice/nginx.service", BOTH[:1]),
+    ],
+    ids=["systemd", "cgroupfs", "v1", "hidden", "nested", "podman", "kubernetes", "lxc"],
+)
+def test_only_the_containers_that_docker_showed_are_left_out(
+    host_without_web_server, cgroup, expected
+):
+    start(host_without_web_server, 7, "nginx", cgroup)
+    assert reasons() == expected
+
+
+@pytest.mark.parametrize("name", ["apache2", "httpd"])
+def test_php_inside_apache(host_without_web_server, name):
+    start(host_without_web_server, 7, name)
+    maps = host_without_web_server / "7" / "maps"
+    maps.write_text("7f00-7f01 r-xp 00000000 08:01 1 /usr/lib/apache2/modules/mod_ssl.so\n")
+    assert reasons() == []
+    maps.write_text("7f00-7f01 r-xp 00000000 08:01 1 /usr/lib/apache2/modules/libphp8.3.so\n")
+    assert reasons() == BOTH[1:]
+    maps.chmod(0)
+    assert reasons() == BOTH[1:]
+
+
+def test_containers_are_told_apart_by_their_id(host_without_web_server):
+    start(host_without_web_server, 7, "nginx", f"0::/system.slice/docker-{FULL}.scope")
+    probed = patch.object(early_warning, "_probe_container", return_value=([], [], []))
+    for line, expected in ((f"web\tnginx:1\t\t{SHOWN}\n", []), ("web\tnginx:1\t\n", BOTH[:1])):
+        with probed, patch("subprocess.check_output", return_value=line):
+            gaps = early_warning.collect_inventory()["gaps"]
+        assert [gap["reason"] for gap in gaps] == expected
 
 
 def test_an_unreadable_process_or_a_container_view_is_a_gap(host_without_web_server, monkeypatch):

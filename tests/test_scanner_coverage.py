@@ -110,6 +110,7 @@ async def test_grype_coverage(target, gap):
         "distro": {"name": "debian", "version": "13"},
         "descriptor": {
             "version": "0.106.0",
+            "configuration": {"only-fixed": False},
             "db": {"status": {"built": built, "valid": True}},
         },
     }

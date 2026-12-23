@@ -58,10 +58,10 @@ def _report(target: str, pkg_path: str | None = None, severity: str = "CRITICAL"
     return json.dumps(
         {
             "ArtifactName": "x",
-            "Metadata": {"OS": {"Family": "alpine", "Name": "3.20.3"}},
+            "Metadata": {"OS": {"Family": "alpine", "Name": "3.23.8"}},
             "Results": [
                 {
-                    "Target": "image (alpine 3.20)",
+                    "Target": "image (alpine 3.23)",
                     "Class": "os-pkgs",
                     "Type": "alpine",
                     "Packages": [{"Name": "musl"}],

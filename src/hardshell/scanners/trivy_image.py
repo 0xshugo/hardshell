@@ -30,6 +30,7 @@ from hardshell.scanners.trivy import (
     load_report,
     os_packages_gap,
     result_findings,
+    settings_gap,
 )
 
 DOCKER_TIMEOUT_SECONDS = 60
@@ -213,6 +214,7 @@ class TrivyImageScanner:
     async def scan(self, config: ScanConfig) -> list[Finding]:
         self.evidence = None
         images, unlisted = await self._list_images()
+        settings = settings_gap()
 
         started = time.monotonic()
         deadline = started + config.trivy_image_budget_seconds
@@ -266,7 +268,7 @@ class TrivyImageScanner:
                 findings.extend(found)
                 scanned.append(img.display_ref)
                 # The findings stay either way, but only proof makes the image a checked one.
-                if gap := os_packages_gap(report):
+                if gap := os_packages_gap(report) or settings:
                     incomplete.append(
                         {"image_ref": img.display_ref, "image_id": img.image_id, "reason": gap}
                     )

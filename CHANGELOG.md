@@ -30,10 +30,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   host and a vulnerability without a CVE number (GHSA only) count as not checked. The default
   free scan is unchanged.
 - **`coverage` in `scanner_evidence`** (2026-12-23): a scanner says `complete` only with evidence
-  that it looked. Everything else is `partial` with the reason: an OS that is unknown, out of
-  support or without checked packages (`trivy`, `trivy-image`, `grype`), a system setting that
-  could not be read (`system`), a report that is old or cut off (`lynis`). nginx or PHP running
-  on the host itself, which early warning does not inspect, is now listed in `coverage_gaps`.
+  that it looked. Everything else is `partial` with the reason: an OS release that is not on the
+  list of releases whose advisories were seen to match (Debian testing and Kali finish without an
+  error and match nothing), out of support or without checked packages (`trivy`, `trivy-image`,
+  `grype`), scanner settings that can hide findings (`trivy.yaml`, `.trivyignore`, `TRIVY_*`,
+  grype's own), a system setting that could not be read (`system`), a report that is old or cut
+  off (`lynis`). nginx or PHP running outside the containers that `docker ps` lists, which early
+  warning does not inspect, is now listed in `coverage_gaps`: on the host, in Podman, Kubernetes
+  or LXC, PHP inside Apache, FrankenPHP.
   Exit codes of `scan` and `watch` are unchanged by these.
 - **opsd verb `install-wheel`** (2026-12-23, Tier 0 PR, owner review: it widens what opsd can
   do as root): rebuilds `/opt/hardshell-executor/venv` from the production tree at HEAD, only

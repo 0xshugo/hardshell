@@ -17,6 +17,7 @@ from pathlib import Path
 
 from hardshell.config import ScanConfig
 from hardshell.models import SEVERITY_UNKNOWN, Finding, Severity
+from hardshell.scanners.os_support import release, support_gap
 from hardshell.scanners.trivy import failure_evidence
 
 SEVERITY_MAP = {
@@ -29,7 +30,39 @@ SEVERITY_MAP = {
 
 # First release that says in the report when the distribution is past its end of support.
 EOL_ALERTS_SINCE = (0, 106, 0)
-OS_PACKAGE_TYPES = frozenset({"deb", "rpm", "apk", "alpm", "portage"})
+OS_PACKAGE_TYPES = frozenset({"deb", "rpm", "apk"})
+# Rocky and Alma packages are matched against the advisories of Red Hat.
+ADVISORIES = {"rocky": "redhat", "alma": "redhat"}
+
+# Grype writes the settings it ran with into the report. These cannot remove a match ...
+HARMLESS_SETTINGS = re.compile(
+    r"output|file|pretty|output-template-file|check-for-app-update|timestamp|show-suppressed"
+    r"|fail-on-severity|name|by-cve|alerts\.enable-eol-distro-warnings"
+    r"|(?:SortBy|externalSources|registry|dev|db)\..+"
+)
+# ... these must have the value grype has without any setting (0.105.0 to 0.124.0) ...
+DEFAULT_SETTINGS: dict[str, tuple[object, ...]] = {
+    "db.update-url": ("https://grype.anchore.io/databases",),
+    "search.scope": ("squashed",),
+    "search.indexed-archives": (True,),
+    "match.jvm.using-cpes": (True,),
+    "match.stock.using-cpes": (True,),
+    "match.golang.always-use-cpe-for-stdlib": (True, False),
+    "match.dpkg.missing-epoch-strategy": ("zero",),
+    "match.rpm.missing-epoch-strategy": ("auto",),
+    "fix-channel.redhat-eus.apply": ("auto",),
+    "fix-channel.redhat-eus.versions": (">= 8.0",),
+    "fix-channel.ubuntu-esm.apply": ("auto",),
+    "distro-identifier.rapidfort.apply": ("auto",),
+}
+# ... and everything else (distro, exclude, only-fixed, vex-documents, ...) must be unset. Grype
+# itself always ignores kernel header packages: they are matched through the kernel package.
+DEFAULT_IGNORED_PACKAGES = {
+    ("rpm", "kernel-headers", "kernel"),
+    ("deb", "linux(-.*)?-headers-.*", "linux.*"),
+    ("deb", "linux-libc-dev", "linux"),
+    ("deb", "linux-kbuild-.*", "linux.*"),
+}
 
 
 def _parse_stamp(value: object) -> datetime | None:
@@ -65,8 +98,51 @@ def _reports_eol(report: dict) -> bool:
     return found is not None and tuple(map(int, found.groups())) >= EOL_ALERTS_SINCE
 
 
-def _is_os_package_match(match: object) -> bool:
-    """A match of an OS package against the advisories of its distribution."""
+def _flatten(settings: dict, prefix: str = "") -> dict[str, object]:
+    flat: dict[str, object] = {}
+    for key, value in settings.items():
+        if isinstance(value, dict):
+            flat.update(_flatten(value, f"{prefix}{key}."))
+        else:
+            flat[f"{prefix}{key}"] = value
+    return flat
+
+
+def _is_default_ignore_rule(rule: object) -> bool:
+    if not isinstance(rule, dict) or not isinstance(rule.get("package"), dict):
+        return False
+    package = {key: value for key, value in rule["package"].items() if value}
+    rest = {key: value for key, value in rule.items() if value and key != "package"}
+    return (
+        rest == {"match-type": "exact-indirect-match"}
+        and package.keys() == {"type", "name", "upstream-name"}
+        and tuple(map(str, (package["type"], package["name"], package["upstream-name"])))
+        in DEFAULT_IGNORED_PACKAGES
+    )
+
+
+def settings_gap(report: dict) -> str | None:
+    """Whether a config file or a ``GRYPE_*`` variable may have removed matches."""
+    descriptor = report.get("descriptor")
+    settings = descriptor.get("configuration") if isinstance(descriptor, dict) else None
+    if not isinstance(settings, dict) or not settings:
+        return "scanner_settings_may_hide_results"
+    for key, value in _flatten(settings).items():
+        if key == "ignore":
+            default = value is None or (
+                isinstance(value, list) and all(map(_is_default_ignore_rule, value))
+            )
+        elif key in DEFAULT_SETTINGS:
+            default = value in DEFAULT_SETTINGS[key]
+        else:
+            default = not value or HARMLESS_SETTINGS.fullmatch(key) is not None
+        if not default:
+            return "scanner_settings_may_hide_results"
+    return None
+
+
+def _is_os_package_match(match: object, namespace: str) -> bool:
+    """A match of an OS package against the advisories of the distribution of this host."""
     if not isinstance(match, dict):
         return False
     artifact, vulnerability = match.get("artifact"), match.get("vulnerability")
@@ -74,7 +150,7 @@ def _is_os_package_match(match: object) -> bool:
         isinstance(artifact, dict)
         and str(artifact.get("type")) in OS_PACKAGE_TYPES
         and isinstance(vulnerability, dict)
-        and ":distro:" in str(vulnerability.get("namespace"))
+        and vulnerability.get("namespace") == namespace
     )
 
 
@@ -82,8 +158,9 @@ def os_packages_gap(report: dict) -> str | None:
     """Why the report does not prove that the OS packages were checked; ``None`` when it does.
 
     Grype lists no package that had no match, and it exits 0 also when it did not recognise the
-    distribution or has no advisories for it. The proof is a supported distribution plus at least
-    one match (ignored ones count) of an OS package against that distribution's advisories.
+    distribution or has no advisories for it. The proof is a distribution release known to be
+    checked plus at least one match (ignored ones count) of an OS package against the advisories
+    of exactly that release.
     """
     distro = report.get("distro")
     if not isinstance(distro, dict) or not all(
@@ -94,9 +171,16 @@ def os_packages_gap(report: dict) -> str | None:
         return "os_support_unknown"
     if report.get("alertsByPackage") not in (None, [], {}):
         return "os_out_of_support"
+    if gap := support_gap(distro["name"], distro["version"]):
+        return gap
+    if gap := settings_gap(report):
+        return gap
+    name, version = release(distro["name"], distro["version"])
+    advisories = ADVISORIES.get(name, name)
+    namespace = f"{advisories}:distro:{advisories}:{version}"
     ignored = report.get("ignoredMatches")
     matches = report["matches"] + (ignored if isinstance(ignored, list) else [])
-    if not any(_is_os_package_match(match) for match in matches):
+    if not any(_is_os_package_match(match, namespace) for match in matches):
         return "os_packages_not_checked"
     return None
 

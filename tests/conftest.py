@@ -1,10 +1,11 @@
 """Shared fixtures: no test may reach the network."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import pytest
 
 from hardshell import early_warning
+from hardshell.scanners import os_support
 
 
 @pytest.fixture(autouse=True)
@@ -28,3 +29,9 @@ def host_without_web_server(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(early_warning, "HOST_PROC", proc)
     monkeypatch.setattr(early_warning, "CONTAINER_MARKERS", ())
     return proc
+
+
+@pytest.fixture(autouse=True)
+def day_of_the_support_dates(monkeypatch):
+    """The end-of-support table is compared with a fixed day, so these tests do not expire."""
+    monkeypatch.setattr(os_support, "_today", lambda: date(2026, 12, 23))
