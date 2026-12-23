@@ -1,0 +1,14 @@
+# Guardian (paid): every 12 hours. Reports older than 24 hours are not sent, so after one
+# failed run the sending pauses at most until the next run is done.
+[Unit]
+Description=HardShell: scan for the posture summary every 12 hours
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/guardian.md
+
+[Timer]
+OnCalendar=*-*-* 03,15:20:00
+RandomizedDelaySec=10min
+Persistent=true
+Unit=hardshell-guardian-scan.service
+
+[Install]
+WantedBy=timers.target

@@ -17,30 +17,33 @@ KEV_REFRESH = timedelta(hours=6)  # a cached catalog younger than this is not fe
 KEV_MAX_BYTES = 16 * 1024 * 1024
 
 
-async def enrich_kev(findings: list[Finding]) -> None:
-    """Mark findings that appear in the CISA KEV catalog."""
+async def enrich_kev(findings: list[Finding]) -> bool:
+    """Mark findings that appear in the CISA KEV catalog.
+
+    Returns whether the matching was done: ``True`` also when there was no CVE to match,
+    ``False`` when no valid catalog could be fetched (the findings are then left as they are).
+    """
     cve_findings = [f for f in findings if f.is_cve]
     if not cve_findings:
-        return
+        return True
 
     try:
         kev_cves = await _fetch_kev_cves()
-    except (httpx.HTTPError, KeyError, ValueError):
-        return  # Graceful degradation
+    except (httpx.HTTPError, ValueError):
+        return False  # Graceful degradation
 
     for finding in cve_findings:
         if finding.id in kev_cves:
             finding.in_cisa_kev = True
             finding.has_public_exploit = True  # KEV implies active exploitation
+    return True
 
 
 async def _fetch_kev_cves() -> set[str]:
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.get(KEV_URL)
         resp.raise_for_status()
-        data = resp.json()
-
-    return {v["cveID"] for v in data.get("vulnerabilities", [])}
+        return set(_parse_catalog(resp.json()))
 
 
 def _parse_catalog(data) -> dict[str, str]:

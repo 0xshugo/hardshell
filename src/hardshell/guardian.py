@@ -2,7 +2,8 @@
 
 What leaves the machine is never the scan report. ``build_payload`` builds new data from
 counts, fixed-vocabulary words, normalised times and digests; a word this file does not know
-is sent as ``other``. The full list of what is sent is in docs/guardian.md.
+is sent as ``other``, and a 0 nobody verified is sent as ``null``. The full list of what is
+sent is in docs/guardian.md.
 
 The destination is a constant on purpose: there is no option, setting or environment variable
 that changes it.
@@ -98,6 +99,8 @@ _NODE_ID = re.compile(r"[A-Za-z0-9_.:-]{4,128}")
 _SLUG = re.compile(r"[a-z0-9][a-z0-9-]{2,62}")
 _LICENSE_KEY = re.compile(r"HS-[A-Z0-9]{2,8}(?:-[A-Z0-9]{4}){4}")
 _TOKEN = re.compile(r"[\x21-\x7e]{16,8192}")
+# The stored files and what an interrupted write leaves behind.
+_OWN_FILE = re.compile(r"key|token|state\.json|\.(?:key|token|state\.json)\.[0-9a-f]{16}")
 _NOT_SHOWN = "(not shown)"
 
 # Fixed texts only: nothing the server answers is ever printed.
@@ -204,6 +207,11 @@ def _dicts(value: object, option: str) -> list[dict]:
     return value
 
 
+def _verified(count: int, sure: bool) -> int | None:
+    """A 0 is sent only when it was verified; otherwise it is ``null`` (not verified)."""
+    return count if count or sure else None
+
+
 def _scan_section(data: dict, now: int) -> tuple[dict, bool]:
     option = "--scan"
     counts = dict.fromkeys(SEVERITIES, 0)
@@ -216,31 +224,43 @@ def _scan_section(data: dict, now: int) -> tuple[dict, bool]:
     if not isinstance(scanners, dict):
         raise _broken(option)
     failed = sorted({_known(name, SCANNERS) for name, state in scanners.items() if state != "ok"})
-    complete = data.get("status") == "complete" and bool(scanners) and not failed
+    if not scanners or data.get("status") not in ("complete", "partial"):
+        status = "unverified"
+    elif failed or data["status"] == "partial":
+        status = "partial"
+    else:
+        status = "complete"
+    clean = status == "complete" and OTHER not in counts
+    kev_checked = data.get("kev_checked") is True
     section = {
         "scanned_at": _report_time(data.get("timestamp"), option, now),
-        "counts": counts,
-        "kev_open": kev_open,
+        "status": status,
+        "counts": {name: _verified(count, clean) for name, count in counts.items()},
+        "kev_checked": kev_checked,
+        "kev_open": _verified(kev_open, clean and kev_checked),
         "failed_scanners": failed,
     }
-    return section, complete and OTHER not in counts
+    return section, clean and kev_checked
 
 
-def _early_warning_section(data: dict, now: int) -> tuple[dict, bool, bool]:
+def _early_warning_section(data: dict, now: int) -> tuple[dict, bool]:
     option = "--early-warning"
     _report_time(data.get("generated_at"), option, now)
-    cases = {
+    cases = Counter(
         _known(case.get("status"), CASE_STATUSES) for case in _dicts(data.get("cases"), option)
-    }
+    )
     # A failed inventory leaves these two lists out and says so in feed_gaps.
     gaps = _dicts(data.get("feed_gaps"), option) + _dicts(data.get("coverage_gaps", []), option)
     runtimes = _dicts(data.get("observed_runtimes", []), option)
     reasons = Counter(_known(gap.get("reason"), GAP_REASONS) for gap in gaps)
+    clean = not gaps and set(cases) <= {"not_affected"}
     section = {
+        "actionable": _verified(cases["actionable"], clean),
+        "coverage_gaps_total": len(gaps),
         "coverage_gaps_by_reason": dict(sorted(reasons.items())),
         "observed_products": sorted({_known(item.get("product"), PRODUCTS) for item in runtimes}),
     }
-    return section, "actionable" in cases, not gaps and cases <= {"not_affected"}
+    return section, clean
 
 
 def _receipts_section(directory: Path) -> dict | None:
@@ -265,8 +285,12 @@ def _receipts_section(directory: Path) -> dict | None:
 def build_payload(scan: dict, early_warning: dict, receipts_dir: Path, now: int) -> dict:
     """Build the posture summary from scratch; no string of the inputs is copied."""
     scan_section, scan_clean = _scan_section(scan, now)
-    warning_section, actionable, warning_clean = _early_warning_section(early_warning, now)
-    if scan_section["counts"]["critical"] or scan_section["kev_open"] or actionable:
+    warning_section, warning_clean = _early_warning_section(early_warning, now)
+    if (
+        scan_section["counts"]["critical"]
+        or scan_section["kev_open"]
+        or warning_section["actionable"]
+    ):
         overall = "attention_required"
     elif scan_clean and warning_clean:
         overall = "verified"
@@ -325,11 +349,13 @@ class Store:
             return None
         except OSError:
             raise _unsafe_file(name) from None
-        with os.fdopen(fd, "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if not _is_private_file(info):
+        try:
+            if not _is_private_file(os.fstat(fd)):  # also a directory, which fdopen refuses
                 raise _unsafe_file(name)
-            raw = handle.read(MAX_RESPONSE_BYTES)
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                raw = handle.read(MAX_RESPONSE_BYTES)
+        finally:
+            os.close(fd)
         try:
             return raw.decode("ascii")
         except UnicodeDecodeError:
@@ -404,6 +430,30 @@ class Store:
             if _count(last):
                 state.last_success = last
         return state
+
+    def purge(self) -> bool:
+        """Delete everything this client writes, damaged or not. True if there was anything.
+
+        Unlinking never follows a link, and other files in the directory are left alone.
+        """
+        found, stuck = False, None
+        try:
+            for name in sorted(os.listdir(self._dir)):
+                if not _OWN_FILE.fullmatch(name):
+                    continue
+                found = True
+                try:
+                    os.unlink(name, dir_fd=self._dir)
+                except OSError:
+                    stuck = name
+            os.fsync(self._dir)
+        except OSError:
+            raise GuardianError(f"cannot read or write {STATE_DIR}", EXIT_ACTION) from None
+        if stuck is not None:
+            raise GuardianError(
+                f"{STATE_DIR / stuck} could not be deleted; delete it by hand", EXIT_ACTION
+            )
+        return found
 
 
 def _is_private_file(info: os.stat_result) -> bool:
@@ -637,13 +687,23 @@ def _load_payload(scan_path: Path, early_warning_path: Path, receipts_dir: Path)
     )
 
 
+def _receipt_notes(payload: dict, wanted: bool) -> list[str]:
+    if wanted and "remediation_receipts" not in payload:
+        return ["the --remediation-dir folder could not be read; receipts are not included"]
+    return []
+
+
 def dry_run(
-    scan_path: Path, early_warning_path: Path, receipts_dir: Path, slug: str | None
+    scan_path: Path,
+    early_warning_path: Path,
+    receipts_dir: Path,
+    slug: str | None,
+    receipts_wanted: bool = False,
 ) -> tuple[dict, list[str]]:
     """Everything ``send`` would send, without using the network."""
     _check_slug(slug)
     payload = _load_payload(scan_path, early_warning_path, receipts_dir)
-    node_id, notes = None, []
+    node_id, notes = None, _receipt_notes(payload, receipts_wanted)
     try:
         with open_store() as store:
             node_id = store.registration().node_id
@@ -665,11 +725,16 @@ def dry_run(
 
 
 def send(
-    scan_path: Path, early_warning_path: Path, receipts_dir: Path, slug: str | None
+    scan_path: Path,
+    early_warning_path: Path,
+    receipts_dir: Path,
+    slug: str | None,
+    receipts_wanted: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Send once. Returns (output lines, notes)."""
     _check_slug(slug)
     payload = _load_payload(scan_path, early_warning_path, receipts_dir)
+    notes = _receipt_notes(payload, receipts_wanted)
     with open_store() as store:
         registration, note = _fresh_registration(store)
         state = store.state(registration.node_id)
@@ -684,7 +749,7 @@ def send(
         state.last_success = _now()
         store.save_state(state)
     lines = [f"Sent at {_format_time(state.last_success)}.", _page_line(state.slug)]
-    return lines, [note] if note else []
+    return lines, [*notes, note] if note else notes
 
 
 def _page_line(slug: str | None) -> str:
@@ -712,3 +777,29 @@ def status() -> list[str]:
             + (" (more than 61 minutes ago; the trust page shows it as stale)" if late else "")
         )
     return [*lines, _page_line(state.slug)]
+
+
+def deactivate() -> list[str]:
+    """Delete what this machine stores. The server is not contacted, so say what it keeps."""
+    registration = state = None
+    with open_store() as store:
+        # Only for the message: a damaged file must not stop the deletion.
+        try:
+            registration = store.registration()
+            state = store.state(registration.node_id)
+        except GuardianError:
+            pass
+        found = store.purge()
+    if not found:
+        return [f"Nothing was stored in {STATE_DIR}."]
+    until = f" until {_format_time(registration.expires_at)}" if registration else ""
+    page = f" ({OFFICIAL_ORIGIN}/trust/{state.slug})" if state and state.slug else ""
+    return [
+        "Deleted from this machine: the licence key, the registration and the send record.",
+        "This machine can no longer send. The server was not contacted and still has:",
+        "- this machine's name, which counts towards the number of machines of the licence",
+        f"- the registration it issued, which stays valid{until}",
+        f"- the last summary, and the trust page if you published one{page}: it is shown as "
+        "stale, not removed",
+        "This does not cancel the licence or its payment.",
+    ]

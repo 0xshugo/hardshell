@@ -1851,6 +1851,14 @@ def guardian_send(
     slug: Annotated[
         str | None, typer.Option("--slug", help="Public name; publishes the trust page")
     ] = None,
+    remediation_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--remediation-dir",
+            help="Folder with remediation receipts (default: build/remediation); only their "
+            "number and digests are sent",
+        ),
+    ] = None,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Print everything that would be sent, send nothing")
     ] = False,
@@ -1858,12 +1866,14 @@ def guardian_send(
     """Send the posture summary once (exit 1: retry later, 2: action needed, 3: bad report)."""
     from hardshell import guardian
 
-    receipts = Path(os.environ.get("HARDSHELL_HOME") or Path.cwd()) / "build" / "remediation"
+    root = Path(os.environ.get("HARDSHELL_HOME") or Path.cwd())
+    receipts = remediation_dir or root / "build" / "remediation"
+    inputs = (scan, early_warning, receipts, slug, remediation_dir is not None)
     if dry_run:
-        shown, notes = _run_guardian(lambda: guardian.dry_run(scan, early_warning, receipts, slug))
+        shown, notes = _run_guardian(lambda: guardian.dry_run(*inputs))
         typer.echo(json.dumps(shown, indent=2, ensure_ascii=False))
     else:
-        lines, notes = _run_guardian(lambda: guardian.send(scan, early_warning, receipts, slug))
+        lines, notes = _run_guardian(lambda: guardian.send(*inputs))
         typer.echo("\n".join(lines))
     for note in notes:
         typer.echo(f"guardian: note: {note}", err=True)
@@ -1875,6 +1885,14 @@ def guardian_status() -> None:
     from hardshell import guardian
 
     typer.echo("\n".join(_run_guardian(guardian.status)))
+
+
+@guardian_app.command("deactivate")
+def guardian_deactivate() -> None:
+    """Delete the key and registration stored on this machine; the server is not contacted."""
+    from hardshell import guardian
+
+    typer.echo("\n".join(_run_guardian(guardian.deactivate)))
 
 
 # ── Internal async implementations ──────────────────────────────────────────
@@ -1934,12 +1952,13 @@ async def _run_scan(cfg: ScanConfig) -> None:
 
     all_findings = _apply_allowlist(all_findings, cfg)
 
+    kev_checked = False
     if cfg.enrich:
         console.print("\n[cyan]▶ Enriching with CTI data...[/cyan]")
         from hardshell.intel.epss import enrich_epss
         from hardshell.intel.kev import enrich_kev
 
-        await enrich_kev(all_findings)
+        kev_checked = await enrich_kev(all_findings)
         await enrich_epss(all_findings)
 
     from hardshell.analysis.scorer import score_findings
@@ -1955,6 +1974,7 @@ async def _run_scan(cfg: ScanConfig) -> None:
         status="complete" if all(v == "ok" for v in scanner_status.values()) else "partial",
         scanner_status=scanner_status,
         scanner_evidence=scanner_evidence,
+        kev_checked=kev_checked,
     )
 
     if cfg.analyze:

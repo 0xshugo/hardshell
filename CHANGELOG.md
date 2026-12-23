@@ -8,15 +8,23 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- **`hardshell guardian activate / send / status`** (2026-12-23): the client of the paid version.
+- **`hardshell guardian activate / send / status / deactivate`** (2026-12-23): the client of the paid version.
   It registers a machine, sends a posture summary and publishes a trust page. The scan report
   itself is never sent: the summary is built from counts, fixed-vocabulary words, normalised
   times and digests, and an unknown word becomes `other`. `send --dry-run` prints everything that
   would be sent without using the network. The licence key is read from a private file or standard
   input, never from an argument; the destination is fixed and redirects are refused. Exit codes:
-  1 temporary, 2 action needed, 3 report missing, broken or older than 24 hours. Example
-  `hardshell-guardian.service` / `.timer` (every 15 minutes; not yet run on a real server) and
-  `docs/guardian.md`. No new dependency; the free commands are unchanged.
+  1 temporary, 2 action needed, 3 report missing, broken or older than 24 hours. A zero is sent
+  only when it was verified: after an incomplete scan, or without matching against CISA KEV, it is
+  sent as `null` ("not verified"). `--remediation-dir` names the receipts folder. `deactivate`
+  deletes the key and registration from the machine and lists what the server keeps. Example units
+  `hardshell-guardian.*` (send every 15 minutes) and `hardshell-guardian-scan.*` (scan with
+  `--enrich` every 12 hours), not yet run on a real server, and `docs/guardian.md`. No new
+  dependency.
+- **`kev_checked` in the scan report** (2026-12-23): `true` when `--enrich` really matched the
+  findings against a valid CISA KEV catalog, so "none exploited" and "not checked" can be told
+  apart. An empty or malformed catalog now counts as not checked. The rest of the report and the
+  free commands are unchanged.
 
 - **opsd verb `install-wheel`** (2026-12-23, Tier 0 PR, owner review: it widens what opsd can
   do as root): rebuilds `/opt/hardshell-executor/venv` from the production tree at HEAD, only

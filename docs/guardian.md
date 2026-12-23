@@ -20,11 +20,14 @@ hardshell scan --enrich --format json --output scan.json
 hardshell watch --output early-warning.json
 ```
 
-`--enrich` を付けないと、悪用が確認された脆弱性（CISA KEV）を照合しません。その場合、
-送られる「悪用が確認された件数」は0になります。有料版では `--enrich` を付けてください。
+**点検は12時間ごとに、`--enrich` を付けて行うのが標準です。**
 
-24時間より古い結果は送りません。1日1回の点検では、少し遅れただけで送信が止まります。
-12時間ごとの点検をおすすめします。
+- `--enrich` は、悪用が確認された脆弱性の一覧（CISA KEV）と照合します。付けないときや、一覧を
+  取れなかったときは、「悪用が確認された件数」を0ではなく「未確認」として送ります。
+- 24時間より古い結果は送りません。12時間ごとなら、点検が1回失敗しても、
+  送信が止まるのは次の点検が終わるまでの短い間です。
+- `hardshell scan` は、使えない点検ツールがあると終了コード2で終わります。結果は保存され、
+  「一部だけ点検できた」として送ります。
 
 ## 1. 保存場所を作る
 
@@ -78,16 +81,23 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian send \
 
 ## 5. 定期送信
 
-`operations/systemd/hardshell-guardian.service` と `hardshell-guardian.timer` が例です。
-`ExecStartPre` の2つの元ファイルと `ExecStart` の場所を、自分の環境に合わせて直してください。
-点検そのものは行わないので、点検のほうも別に定期実行してください。
+`operations/systemd/` に例が2組あります。
+
+| 例 | 内容 |
+|---|---|
+| `hardshell-guardian-scan.service` / `.timer` | 12時間ごとに点検し、結果を `/var/lib/hardshell/` に書く（root で動く） |
+| `hardshell-guardian.service` / `.timer` | 15分ごとに、その結果の要約を送る |
+
+自分で定期的に点検しているなら、1組目は要りません。その場合は `hardshell-guardian.service` の
+`ExecStartPre` の2つの元ファイルを、自分の環境に合わせて直してください。
 
 ```bash
-sudo cp operations/systemd/hardshell-guardian.{service,timer} /etc/systemd/system/
+sudo cp operations/systemd/hardshell-guardian{,-scan}.{service,timer} /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl start hardshell-guardian.service   # まず1回
-sudo systemctl enable --now hardshell-guardian.timer
-systemctl list-timers hardshell-guardian.timer
+sudo systemctl start hardshell-guardian-scan.service   # まず点検を1回
+sudo systemctl start hardshell-guardian.service        # 続けて送信を1回
+sudo systemctl enable --now hardshell-guardian-scan.timer hardshell-guardian.timer
+systemctl list-timers 'hardshell-guardian*'
 ```
 
 > この systemd の例は、実際の Linux サーバーでの動作を**未確認**です。
@@ -110,26 +120,36 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian status
 
 | 項目 | 内容 |
 |---|---|
-| 点検 | 重大度別の件数、悪用が確認された件数、総合判定、点検時刻、失敗した点検ツール名 |
-| 早期警戒 | 点検できなかった理由ごとの件数、見つかった製品名（`nginx`、`php`） |
+| 総合判定 | 下の3つの語のどれか |
+| 点検 | 点検時刻、点検の状態、重大度別の件数、悪用情報と照合したかどうか、悪用が確認された件数、失敗した点検ツール名 |
+| 早期警戒 | 対応が要る件数、点検できなかった件数の合計と理由ごとの件数、見つかった製品名（`nginx`、`php`） |
 | 対処記録 | 件数と、直近25件のファイルのSHA-256。記録のフォルダを読めないときは送りません |
 | 自分で決めた名前 | 登録したマシンの名前、公開名 |
 | 送信のためのもの | 送信間隔、認証用の文字列。登録と更新のときだけライセンスキー |
 | 形式の情報 | 要約の形式の名前と版、要約のSHA-256 |
 
-- 理由・ツール名・製品名は、決まった語だけを送ります。知らない語は `other` に置き換えます。
+- 送るのは、数、真偽、時刻、SHA-256、決まった語だけです（自分で決めた名前と認証用のものを除く）。
+  理由・ツール名・製品名・重大度の知らない語は `other` に置き換えます。
+- **確かめていない0は送りません。** 点検が途中までのときや、照合していないときの0は、
+  「未確認」（`null`）として送ります。1件以上見つかっていれば、その件数を送ります。このときの
+  意味は「少なくともこの件数」です。
+- 点検の状態は、`complete`（全部終わった）、`partial`（一部が失敗したか使えなかった）、
+  `unverified`（記録からは分からない）のどれかです。
+- 設定の `allowlist` で除いた項目は点検結果に残らないので、件数にも入りません。
 - 脆弱性の番号や説明、ファイルの場所、パッケージ名、コンテナ名、ホスト名は送りません。
 - 通信なので、送信元のIPアドレスは接続先に伝わります。
-- 対処記録は `$HARDSHELL_HOME/build/remediation`（`HARDSHELL_HOME` がなければ実行した場所の
-  `build/remediation`）から読みます。systemd の例のままでは読まないので、送りません。
+- 対処記録のフォルダは `--remediation-dir <フォルダ>` で指定します。指定しないときは
+  `$HARDSHELL_HOME/build/remediation`（`HARDSHELL_HOME` がなければ実行した場所の
+  `build/remediation`）を読みます。systemd の例は指定していないので、対処記録を送りません。
+  送るときは `ExecStart` に足し、`hardshell-guardian` が読めるフォルダにしてください。
 
 総合判定は次の3つです。
 
 | 値 | 意味 |
 |---|---|
 | `attention_required` | 重大（critical）、悪用が確認されたもの、対応が必要な警戒のどれかがある |
-| `partial_verified` | 上はないが、点検できなかった部分や、判断できていない警戒がある |
-| `verified` | 上のどれもなく、点検が全部終わっている |
+| `partial_verified` | 上はないが、点検できなかった部分や、判断できていない警戒がある。悪用情報と照合していないときも、これになる |
+| `verified` | 上のどれもなく、点検と、悪用情報との照合が全部終わっている |
 
 `verified` でも、high 以下の件数は0とは限りません。件数も一緒に見てください。
 
@@ -156,8 +176,17 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian status
 ## やめるとき
 
 ```bash
-sudo systemctl disable --now hardshell-guardian.timer
+sudo systemctl disable --now hardshell-guardian.timer hardshell-guardian-scan.timer
+sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian deactivate
 ```
 
-送信を止めると、証明ページは61分後に途絶の表示になります。キーも消すときは、中を確かめてから
-`/etc/hardshell/guardian/` を消してください。
+`deactivate` は、このマシンに保存したキー、認証用の文字列、送信の記録を消します。通信はしません。
+同じフォルダにある、ほかのファイルには触れません。登録に使った元のキーのファイルは、自分で消してください。
+
+サーバー側には次のものが残ります。
+
+- このマシンの登録（契約の台数に数えられます）
+- 発行済みの登録の有効性（表示される期限まで）
+- 最後に送った要約と、公開していれば証明ページ（消えずに、61分後に途絶の表示になります）
+
+契約や支払いの解約は、このコマンドではできません。

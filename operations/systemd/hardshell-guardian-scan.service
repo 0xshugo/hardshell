@@ -1,0 +1,25 @@
+# Guardian (paid): the two reports that hardshell-guardian.service sends. Example; see
+# docs/guardian.md. Not needed when your own jobs already write them every 12 hours.
+[Unit]
+Description=HardShell: scan and early warning for the posture summary
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/guardian.md
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# root, like a scan run by hand with sudo: the checks read system files and Docker.
+User=root
+UMask=0077
+StateDirectory=hardshell
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/hardshell
+Environment=HARDSHELL_HOME=/var/lib/hardshell
+TimeoutStartSec=1h
+Nice=10
+CPUQuota=50%
+
+# Exit code 2 means "report written, but a part could not be checked". The summary says so.
+SuccessExitStatus=2
+ExecStart=/opt/hardshell/venv/bin/hardshell scan --enrich --format json --output /var/lib/hardshell/scan.json
+ExecStart=/opt/hardshell/venv/bin/hardshell watch --output /var/lib/hardshell/early-warning.json

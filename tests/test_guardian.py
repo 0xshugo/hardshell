@@ -117,6 +117,7 @@ def clean_scan(now=START):
         "findings": [],
         "status": "complete",
         "scanner_status": {"system": "ok", "trivy": "ok"},
+        "kev_checked": True,
     }
 
 
@@ -228,6 +229,7 @@ def full_reports():
         status="complete",
         scanner_status={"trivy": "failed"},
         scanner_evidence={"trivy": {"detail": "x"}},
+        kev_checked=True,
     )
     warning = clean_warning() | {
         "scope": "s",
@@ -260,9 +262,12 @@ def test_marker_in_every_field_never_leaves_the_machine(registered, caplog):
     outside += [request.content.decode(), str(request.headers), registered.saved()]
     assert MARK.lower() not in repr(outside).lower()
     payload = json.loads(request.content)["posture_summary"]["payload"]
-    assert payload["scan"]["counts"] == dict.fromkeys(guardian.SEVERITIES, 0) | {"other": 1}
+    assert payload["scan"]["status"] == "unverified"
+    assert payload["scan"]["counts"] == dict.fromkeys(guardian.SEVERITIES) | {"other": 1}
     assert payload["scan"]["failed_scanners"] == ["other", "trivy"]
     assert payload["early_warning"] == {
+        "actionable": None,
+        "coverage_gaps_total": 2,
         "coverage_gaps_by_reason": {"other": 2},
         "observed_products": ["other"],
     }
@@ -309,11 +314,15 @@ def test_payload_has_only_the_documented_fields(registered):
         "overall_status": "attention_required",
         "scan": {
             "scanned_at": "2030-03-17T17:46:40Z",
-            "counts": {"critical": 0, "high": 1, "medium": 0, "low": 0, "info": 0},
+            "status": "partial",
+            "counts": {"critical": None, "high": 1, "medium": None, "low": None, "info": None},
+            "kev_checked": True,
             "kev_open": 1,
             "failed_scanners": ["trivy"],
         },
         "early_warning": {
+            "actionable": 1,
+            "coverage_gaps_total": 2,
             "coverage_gaps_by_reason": {"image_changed": 1, "inventory_failed": 1},
             "observed_products": ["php"],
         },
@@ -358,6 +367,7 @@ def test_dry_run_works_before_registration(machine):
         ({"findings": [{"severity": "new-word"}]}, {}, "partial_verified"),
         ({"status": "partial"}, {}, "partial_verified"),
         ({"scanner_status": {}}, {}, "partial_verified"),
+        ({"kev_checked": False}, {}, "partial_verified"),
         ({"scanner_status": {"trivy": "failed"}}, {}, "partial_verified"),
         ({}, {"feed_gaps": [{"reason": "acquisition_failed"}]}, "partial_verified"),
         ({}, {"coverage_gaps": [{"reason": "image_changed"}]}, "partial_verified"),
@@ -377,7 +387,126 @@ def test_early_warning_without_inventory_is_sent_as_a_gap(registered):
     assert registered.send().exit_code == 0
     [body] = registered.server.bodies()
     section = body["posture_summary"]["payload"]["early_warning"]
-    assert section == {"coverage_gaps_by_reason": {"inventory_failed": 1}, "observed_products": []}
+    assert section == {
+        "actionable": None,
+        "coverage_gaps_total": 1,
+        "coverage_gaps_by_reason": {"inventory_failed": 1},
+        "observed_products": [],
+    }
+
+
+def sent_payload(machine, scan=None, warning=None):
+    machine.server.requests.clear()
+    machine.report(clean_scan() | (scan or {}), clean_warning() | (warning or {}))
+    assert machine.send().exit_code == 0
+    [body] = machine.server.bodies()
+    return body["posture_summary"]["payload"]
+
+
+def test_a_clean_and_matched_scan_sends_real_zeros(registered):
+    payload = sent_payload(registered)
+    assert payload["scan"]["status"] == "complete"
+    assert payload["scan"]["counts"] == dict.fromkeys(guardian.SEVERITIES, 0)
+    assert (payload["scan"]["kev_checked"], payload["scan"]["kev_open"]) == (True, 0)
+    assert payload["early_warning"]["actionable"] == 0
+    assert payload["early_warning"]["coverage_gaps_total"] == 0
+
+
+@pytest.mark.parametrize("value", [False, None, "true", 1, "missing"])
+def test_exploited_count_is_unverified_without_matching(registered, value):
+    """Also a report from an older version, which has no such field."""
+    scan = clean_scan() | {"kev_checked": value}
+    if value == "missing":
+        del scan["kev_checked"]
+    registered.report(scan)
+    assert registered.send().exit_code == 0
+    [body] = registered.server.bodies()
+    section = body["posture_summary"]["payload"]["scan"]
+    assert (section["kev_checked"], section["kev_open"]) == (False, None)
+    assert section["counts"]["critical"] == 0  # the scan itself was complete
+
+
+@pytest.mark.parametrize(
+    ("change", "status"),
+    [
+        ({"scanner_status": {"trivy": "failed"}}, "partial"),
+        ({"scanner_status": {"trivy": "ok", "lynis": "unavailable"}}, "partial"),
+        ({"status": "partial"}, "partial"),
+        ({"status": "done"}, "unverified"),
+        ({"status": None}, "unverified"),
+        ({"scanner_status": {}}, "unverified"),
+    ],
+)
+def test_incomplete_scan_sends_no_zero_but_keeps_what_it_found(registered, change, status):
+    found = {"findings": [{"severity": "high", "in_cisa_kev": True}, {"severity": "high"}]}
+    for findings, high, kev in (({}, None, None), (found, 2, 1)):
+        section = sent_payload(registered, change | findings)["scan"]
+        assert section["status"] == status
+        assert section["counts"] == dict.fromkeys(guardian.SEVERITIES) | {"high": high}
+        assert section["kev_open"] == kev
+
+
+@pytest.mark.parametrize(
+    ("warning", "actionable", "gaps"),
+    [
+        ({"cases": [{"status": "actionable"}, {"status": "actionable"}]}, 2, 0),
+        ({"cases": [{"status": "not_affected"}]}, 0, 0),
+        ({"cases": [{"status": "needs_evidence"}]}, None, 0),
+        ({"cases": [{"status": "new-word"}]}, None, 0),
+        ({"feed_gaps": [{"reason": "acquisition_failed"}, {"reason": "new"}]}, None, 2),
+        (
+            {"cases": [{"status": "actionable"}], "coverage_gaps": [{"reason": "image_changed"}]},
+            1,
+            1,
+        ),
+    ],
+)
+def test_early_warning_counts(registered, warning, actionable, gaps):
+    section = sent_payload(registered, None, warning)["early_warning"]
+    assert (section["actionable"], section["coverage_gaps_total"]) == (actionable, gaps)
+    assert sum(section["coverage_gaps_by_reason"].values()) == gaps
+
+
+@pytest.mark.parametrize("fetched", [True, False])
+async def test_report_of_the_real_scan_says_whether_matching_was_done(
+    registered, monkeypatch, fetched
+):
+    import hardshell.scanners
+    from hardshell.cli import _run_scan
+    from hardshell.config import ScanConfig
+    from hardshell.intel import epss, kev
+    from hardshell.models import Finding, Severity
+
+    class Scanner:
+        name = "trivy"
+
+        async def scan(self, _cfg):
+            common = {"scanner": "trivy", "title": "t", "affected": "a"}
+            return [Finding(id="CVE-2026-1111", severity=Severity.MEDIUM, **common)]
+
+    async def catalog():
+        if not fetched:
+            raise httpx.ConnectError("no network")
+        return {"CVE-2026-1111"}
+
+    async def no_epss(_findings):
+        return None
+
+    monkeypatch.setattr(hardshell.scanners, "list_available_scanners", lambda: ["trivy"])
+    monkeypatch.setattr(hardshell.scanners, "get_scanner", lambda _name: Scanner())
+    monkeypatch.setattr(kev, "_fetch_kev_cves", catalog)
+    monkeypatch.setattr(epss, "enrich_epss", no_epss)
+    for enrich in (True, False):
+        cfg = ScanConfig(
+            scanners=["trivy"], enrich=enrich, format="json", output=str(registered.scan)
+        )
+        await _run_scan(cfg)
+        report = json.loads(registered.scan.read_text())
+        monkeypatch.setattr(guardian, "_now", lambda: int(datetime.now(UTC).timestamp()))
+        section, _ = guardian._scan_section(report, guardian._now())
+        done = enrich and fetched
+        assert (section["kev_checked"], section["kev_open"]) == (done, 1 if done else None)
+        assert section["counts"]["medium"] == 1
 
 
 def test_receipts_count_all_and_send_the_last_25_digests(registered):
@@ -393,6 +522,31 @@ def test_receipts_count_all_and_send_the_last_25_digests(registered):
     assert section["count"] == 30
     assert len(section["digests"]) == 25
     assert section["digests"][-1]["receipt_sha256"] == hashlib.sha256(b'{"n": 29}').hexdigest()
+
+
+def test_receipts_folder_can_be_given(registered, tmp_path):
+    folder = tmp_path / MARK
+    folder.mkdir()
+    (folder / "one.json").write_text("{}")
+    result = registered.send("--remediation-dir", folder)
+    assert result.exit_code == 0 and "note" not in result.output
+    [body] = registered.server.bodies()
+    digest = hashlib.sha256(b"{}").hexdigest()
+    expected = {"count": 1, "digests": [{"receipt_sha256": digest}]}
+    assert body["posture_summary"]["payload"]["remediation_receipts"] == expected
+    assert MARK not in registered.server.requests[0].content.decode() + result.output
+
+
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+def test_unreadable_receipts_folder_is_left_out_and_said(registered, tmp_path, extra):
+    result = registered.send("--remediation-dir", tmp_path / MARK, *extra)
+    assert result.exit_code == 0
+    assert "--remediation-dir folder could not be read" in result.stderr
+    assert MARK not in result.output
+    assert "remediation_receipts" not in result.stdout
+    assert all(b"remediation_receipts" not in r.content for r in registered.server.requests)
+    # Without the option a missing default folder is normal and not worth a note.
+    assert "remediation" not in registered.send(*extra).stderr
 
 
 def test_vocabulary_follows_the_code():
@@ -822,6 +976,75 @@ def test_from_registration_to_cancellation(machine):
     assert server.page("my-server") == "stale"
 
 
+# ── Deactivate ───────────────────────────────────────────────────────────────
+
+
+def test_deactivate_deletes_everything_and_says_what_the_server_keeps(registered, caplog):
+    caplog.set_level(logging.DEBUG)
+    registered.send("--slug", "my-server")
+    token = (registered.state / "token").read_text()
+    registered.server.requests.clear()
+    result = registered.run("deactivate")
+    assert result.exit_code == 0
+    assert list(registered.state.iterdir()) == []
+    assert registered.server.requests == []
+    shown = result.output + caplog.text
+    assert KEY not in shown and token not in shown
+    assert not any(part in shown for part in token.split(".") if len(part) > 8)
+    for part in ("not contacted", "/trust/my-server", "stays valid until", "not cancel"):
+        assert part in result.output
+    assert guardian._format_time(START + 14 * DAY) in result.output
+
+    assert registered.send().exit_code == 2
+    again = registered.run("deactivate")
+    assert again.exit_code == 0 and "Nothing was stored" in again.output
+    assert registered.activate().exit_code == 0
+
+
+@pytest.mark.parametrize("name", ["key", "token", "state.json"])
+@pytest.mark.parametrize("problem", ["missing", "damaged", "open", "link"])
+def test_deactivate_works_on_damaged_storage(registered, tmp_path, name, problem):
+    path = registered.state / name
+    target = tmp_path / "target"
+    target.write_text(MARK)
+    if problem == "damaged":
+        path.write_text(MARK)
+    elif problem == "open":
+        path.chmod(0o644)
+    else:
+        path.unlink()
+        if problem == "link":
+            path.symlink_to(target)
+    result = registered.run("deactivate")
+    assert result.exit_code == 0
+    assert list(registered.state.iterdir()) == []
+    assert target.read_text() == MARK
+    assert MARK not in result.output
+
+
+def test_deactivate_removes_leftovers_and_only_its_own_files(registered):
+    for name in (".key." + "a" * 16, ".token." + "0" * 16, ".state.json." + "f" * 16):
+        (registered.state / name).write_text(KEY)
+    others = {"notes.txt", ".key.short", "key.bak"}
+    for name in others:
+        (registered.state / name).write_text("mine")
+    assert registered.run("deactivate").exit_code == 0
+    assert {path.name for path in registered.state.iterdir()} == others
+
+
+def test_deactivate_reports_a_file_it_could_not_delete(registered):
+    (registered.state / "token").unlink()
+    (registered.state / "token").mkdir()
+    result = registered.run("deactivate")
+    assert result.exit_code == 2
+    assert "token could not be deleted" in result.output
+    assert "Deleted" not in result.output
+    assert not (registered.state / "key").exists()
+
+
+# ── The rest of the repository ───────────────────────────────────────────────
+
+
 def test_guardian_is_loaded_only_by_its_own_commands():
     """The free commands must work the same with or without this module."""
     users = [
@@ -842,3 +1065,14 @@ def test_systemd_example_matches_the_client():
     assert "ReadWritePaths=/etc/hardshell/guardian" in service
     assert "HS-" not in service and "Environment=" not in service
     assert "OnUnitActiveSec=15min" in timer
+
+
+def test_scan_example_runs_every_12_hours_with_matching():
+    service = (ROOT / "operations/systemd/hardshell-guardian-scan.service").read_text()
+    timer = (ROOT / "operations/systemd/hardshell-guardian-scan.timer").read_text()
+    sender = (ROOT / "operations/systemd/hardshell-guardian.service").read_text()
+    assert "hardshell scan --enrich --format json" in service
+    assert "OnCalendar=*-*-* 03,15:20:00" in timer
+    for report in ("scan.json", "early-warning.json"):
+        assert f"--output /var/lib/hardshell/{report}" in service
+        assert f" /var/lib/hardshell/{report} " in sender

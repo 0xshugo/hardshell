@@ -193,6 +193,10 @@ class ScanResult(BaseModel):
     status: str = "legacy_unverified"
     scanner_status: dict[str, str] = Field(default_factory=dict)
     scanner_evidence: dict[str, dict[str, object]] = Field(default_factory=dict)
+    kev_checked: bool = Field(
+        default=False,
+        description="Every CVE finding was matched against a valid CISA KEV catalog (--enrich)",
+    )
 
     def sorted_findings(self) -> list[Finding]:
         """Return findings sorted by risk_score descending."""
