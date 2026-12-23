@@ -256,7 +256,7 @@ def test_find_reports_roots_whose_walk_timed_out(
 async def test_scan_fails_when_the_inventory_is_incomplete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def partial(roots, timeout, timed_out=None, dropped=None):
+    def partial(roots, timeout, timed_out=None, dropped=None, not_searched=None):
         if timed_out is not None:
             timed_out.extend(roots)
         return []
@@ -483,3 +483,79 @@ async def test_an_incomplete_scan_is_partial_and_keeps_its_findings(
     assert [f["id"] for f in report["findings"]] == ["RUNTIME-NODE-EOL"]
     assert report["summary"]["total"] == 1
     assert list(report["scanner_evidence"]["runtime-eol"]["not_fully_read"]) == ["truncated"]
+
+
+MOUNT = "36 25 8:1 / {} rw,relatime shared:1 - {} /dev/x rw\n"
+
+
+@pytest.mark.parametrize(
+    ("mounts", "roots", "left_out"),
+    [
+        ([("/", "ext4")], ["/"], []),
+        ([("/", "ext4")], ["/opt"], ["/"]),
+        ([("/", "ext4")], [], ["/"]),
+        ([("/", "ext4"), ("/home", "ext4")], ["/"], ["/home"]),
+        ([("/", "ext4"), ("/srv/my\\040data", "xfs")], ["/"], ["/srv/my data"]),
+        ([("/", "ext4"), ("/home", "ext4")], ["/", "/home"], []),
+        ([("/", "ext4"), ("/home", "btrfs"), ("/home/a", "btrfs")], ["/", "/home"], ["/home/a"]),
+        ([("/", "ext4"), ("/boot", "ext4"), ("/boot/efi", "vfat")], ["/"], []),
+        ([("/", "ext4"), ("/var/lib/docker", "ext4"), ("/run", "tmpfs")], ["/"], []),
+        ([("/", "ext4"), ("/var/lib/docker-old", "ext4")], ["/"], ["/var/lib/docker-old"]),
+        ([("/", "ext4"), ("/same", "ext4")], ["/"], []),
+    ],
+)
+def test_other_file_systems_and_narrow_roots_are_left_out_parts(
+    mounts, roots, left_out, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = tmp_path / "mountinfo"
+    table.write_text("".join(MOUNT.format(*mount) for mount in mounts))
+    monkeypatch.setattr(rt, "MOUNTINFO", table)
+    monkeypatch.setattr(rt.os.path, "realpath", lambda path: path)
+    monkeypatch.setattr(
+        rt.os,
+        "stat",
+        lambda path: SimpleNamespace(st_dev=0 if path in ("/", "/same") else hash(path) or 1),
+    )
+    assert rt.host_parts_left_out(roots) == left_out
+
+
+@pytest.mark.parametrize(
+    ("stderr", "code", "missed"),
+    [
+        (b"", 0, False),
+        (b"find: '/proc/1/x': No such file or directory\n", 1, False),
+        (b"find: '/home/a': Permission denied\n", 1, True),
+        (b"find: '/home/a': Input/output error\n", 1, True),
+        (b"", 2, True),
+    ],
+)
+def test_a_walk_that_could_not_read_everything_is_noted(
+    stderr, code, missed, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    done = subprocess.CompletedProcess([], code, stdout=b"", stderr=stderr)
+    monkeypatch.setattr(rt.subprocess, "run", lambda *args, **kwargs: done)
+    not_searched: list[str] = []
+    find_node_binaries([str(tmp_path)], 1, not_searched=not_searched)
+    assert not_searched == ([str(tmp_path)] if missed else [])
+
+
+@pytest.mark.parametrize("left_out", [[], ["/home"]])
+async def test_only_a_search_of_the_whole_host_is_complete(
+    left_out, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rt, "host_parts_left_out", lambda roots: list(left_out))
+    cfg = _config(tmp_path)
+    (tmp_path / "root").mkdir()
+    scanner = RuntimeEolScanner()
+    assert await scanner.scan(cfg, today=TODAY) == []
+    assert scanner.evidence["coverage"] == ("partial" if left_out else "complete")
+
+
+async def test_a_root_that_is_not_there_is_not_a_complete_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rt, "host_parts_left_out", lambda roots: [])
+    scanner = RuntimeEolScanner()
+    assert await scanner.scan(_config(tmp_path), today=TODAY) == []
+    assert scanner.evidence["coverage"] == "partial"
+    assert scanner.evidence["not_searched"] == [str(tmp_path / "root")]
