@@ -41,8 +41,14 @@ Third-party Python packages can register adapters through the `hardshell.adapter
 
 ## Install
 
+Install from this repository. This project is not on PyPI: the package named `hardshell` there is a
+different product by another author, so `pip install hardshell` does not install this tool.
+
 ```bash
-# With pip
+git clone https://github.com/0xshugo/hardshell.git
+cd hardshell
+
+# With pip (Python 3.12 or later, in a virtual environment)
 pip install .
 
 # With uv (application only)

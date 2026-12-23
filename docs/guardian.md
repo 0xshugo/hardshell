@@ -53,6 +53,23 @@ Trivy 0.77.0 で調べると、次の件数でした。どれも修正版がま�
 - 24時間以内の点検結果2つ
 - 総合判定を `verified` にしたいときは Docker（理由は次の「`verified` になる条件」）
 
+`hardshell` は、この GitHub のリポジトリから入れます。Ubuntu 24.04 の例です。
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git python3-venv
+git clone https://github.com/0xshugo/hardshell.git
+cd hardshell
+sudo python3 -m venv /opt/hardshell/venv
+sudo /opt/hardshell/venv/bin/pip install .
+/opt/hardshell/venv/bin/hardshell guardian --help
+```
+
+**`pip install hardshell` では入りません。** PyPI にある `hardshell` は、別の作者による別の製品です。
+このツールは PyPI に登録していません。
+
+以下のコマンドは、この `hardshell` フォルダの中で実行します。
+
 点検結果には、見つかった弱点の一覧が入ります。同じサーバーのほかの利用者に読まれないように、
 **root だけが読めるフォルダ**を先に作り、その中に書きます。
 
