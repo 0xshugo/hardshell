@@ -411,6 +411,12 @@ def sent_payload(machine, scan=None, warning=None):
     return body["posture_summary"]["payload"]
 
 
+def test_the_proof_that_php_is_absent_stays_in_the_local_report(registered):
+    before = sent_payload(registered)["early_warning"]
+    after = sent_payload(registered, None, {"php_confirmed_absent": True})["early_warning"]
+    assert after == before
+
+
 def test_a_clean_and_matched_scan_sends_real_zeros(registered):
     payload = sent_payload(registered)
     assert payload["scan"]["status"] == "complete"

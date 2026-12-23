@@ -85,3 +85,56 @@ async def test_a_vulnerability_without_a_cve_id_was_not_matched(
     known = [_finding("CVE-2026-1111")] if with_cve else []
     assert await kev.enrich_kev([*known, other]) is matched
     assert all(f.in_cisa_kev for f in known)  # what can be matched still is
+
+
+# ── Ids that are not a CVE: the CVE ids that grype relates to them ───────────
+
+
+def _related(cves, scanner="grype", name="GHSA-aaaa-bbbb-cccc"):
+    found = _finding(name)
+    found.scanner = scanner
+    found.metadata["related_cves"] = cves
+    return found
+
+
+LISTED = {"vulnerabilities": [{"cveID": "CVE-2026-1111"}]}
+
+
+@pytest.mark.parametrize(
+    ("cves", "listed"),
+    [
+        (["CVE-2026-1111"], True),
+        (["CVE-2026-2222", "CVE-2026-1111"], True),
+        (["CVE-2026-2222"], False),
+    ],
+)
+async def test_a_related_cve_is_matched(answer, cves, listed):
+    answer(httpx.Response(200, json=LISTED))
+    finding = _related(cves)
+    assert await kev.enrich_kev([finding]) is True
+    assert (finding.in_cisa_kev, finding.has_public_exploit) == (listed, listed)
+
+
+async def test_a_related_cve_without_a_catalog_is_not_matched(answer):
+    answer(httpx.Response(503))
+    assert await kev.enrich_kev([_related(["CVE-2026-1111"])]) is False
+
+
+@pytest.mark.parametrize(
+    "finding",
+    [
+        _related([]),
+        _related(None),
+        _related("CVE-2026-1111"),
+        _related([None]),
+        _related(["CVE-2026-1111", "GHSA-aaaa-bbbb-cccc"]),
+        _related(["CVE-2026-1"]),
+        _related(["CVE-2026-1111"], scanner="trivy"),
+    ],
+    ids=["none", "missing", "text", "no text", "mixed", "malformed", "not from grype"],
+)
+async def test_without_a_related_cve_it_was_not_matched(answer, finding):
+    answer(httpx.Response(200, json=LISTED))
+    other = _finding("CVE-2026-1111")
+    assert await kev.enrich_kev([finding, other]) is False
+    assert (finding.in_cisa_kev, other.in_cisa_kev) == (False, True)

@@ -191,6 +191,10 @@ HOST_VULNERABILITY_SCANNERS = frozenset({"trivy", "grype"})
 # as info, but it may be critical, so it leaves "0 critical" unverified.
 SEVERITY_UNKNOWN = "severity_unknown"
 
+# ``Finding.metadata`` key: the CVE ids that grype itself relates to a finding whose own id is not
+# one (GHSA, GO, ...). CISA KEV lists CVE ids only, so these are what can be matched against it.
+RELATED_CVES = "related_cves"
+
 
 def scanner_outcomes(status: object, evidence: object = None) -> tuple[set[str], set[str]]:
     """``(completed, incomplete)`` scanner names of a scan report.

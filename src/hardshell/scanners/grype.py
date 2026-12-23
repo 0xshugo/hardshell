@@ -16,7 +16,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from hardshell.config import ScanConfig
-from hardshell.models import SEVERITY_UNKNOWN, Finding, Severity
+from hardshell.intel.kev import CVE_ID
+from hardshell.models import RELATED_CVES, SEVERITY_UNKNOWN, Finding, Severity
 from hardshell.scanners.os_support import release, support_gap
 from hardshell.scanners.trivy import failure_evidence
 
@@ -191,6 +192,22 @@ def _db_proven_valid(report: dict) -> bool:
     return status.get("valid") is True
 
 
+def _related_cves(match: dict) -> list[str]:
+    """The CVE ids in ``relatedVulnerabilities``.
+
+    Empty when one row cannot be read: the finding then counts as not matched against KEV,
+    instead of as matched with an id missing.
+    """
+    rows = match.get("relatedVulnerabilities")
+    if not isinstance(rows, list):
+        return []
+    ids = [row.get("id") if isinstance(row, dict) else None for row in rows]
+    if not all(isinstance(name, str) and name for name in ids):
+        return []
+    cves = {name for name in ids if name.upper().startswith("CVE")}
+    return sorted(cves) if all(CVE_ID.fullmatch(name) for name in cves) else []
+
+
 class GrypeScanner:
     name = "grype"
 
@@ -291,6 +308,9 @@ class GrypeScanner:
             location = None
             if locations and isinstance(locations[0], dict):
                 location = locations[0].get("path")
+            metadata = {} if sev else {SEVERITY_UNKNOWN: True}
+            if not CVE_ID.fullmatch(str(cve_id)) and (related := _related_cves(match)):
+                metadata[RELATED_CVES] = related
             findings.append(
                 Finding(
                     id=cve_id,
@@ -302,7 +322,7 @@ class GrypeScanner:
                     current_version=artifact.get("version"),
                     fixed_version=", ".join(fixed_versions) if fixed_versions else None,
                     location=location,
-                    metadata={} if sev else {SEVERITY_UNKNOWN: True},
+                    metadata=metadata,
                 )
             )
 

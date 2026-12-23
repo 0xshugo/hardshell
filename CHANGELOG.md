@@ -28,8 +28,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 - **`kev_checked` in the scan report** (2026-12-23): `true` when `--enrich` really matched the
   findings against a valid CISA KEV catalog, so "none exploited" and "not checked" can be told
   apart. An empty or malformed catalog, a scan in which neither `trivy` nor `grype` finished the
-  host and a vulnerability without a CVE number (GHSA only) count as not checked. The default
-  free scan is unchanged.
+  host and a vulnerability without a CVE number count as not checked. A `grype` finding under
+  another id (GHSA, GO) is matched, and marked, by the CVE ids that grype relates to it; without
+  one it counts as not checked. The default free scan is unchanged.
 - **`coverage` in `scanner_evidence`** (2026-12-23): a scanner says `complete` only with evidence
   that it looked. Everything else is `partial` with the reason: an OS release that is not on the
   list of releases whose advisories were seen to match (Debian testing and Kali finish without an
@@ -56,6 +57,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **`hardshell watch` does not wait for news of PHP on a server without PHP** (2026-12-23): when
+  the sources of PHP are incomplete, it reads the names of all files on the host (with the images
+  and stopped containers of Docker) and in every running container. Only when all of it was read
+  and no PHP was found are the gaps of the PHP sources left out, so that `watch` can exit 0; the
+  report then says `php_confirmed_absent`. Anything that could not be read leaves them as before.
 - **A scanner that did not look no longer reads as "nothing found"** (2026-12-23):
   `hardshell scan --scanner all` now lists scanners that are not installed as `unavailable`, and
   `nuclei` without a target fails; both make the scan partial (exit 2). `scanner_evidence` gains

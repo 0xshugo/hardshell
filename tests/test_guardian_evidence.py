@@ -420,6 +420,47 @@ def test_grype_unknown_severity_is_not_sent_as_zero_critical(host, shown, severi
 # ── Settings of the host ─────────────────────────────────────────────────────
 
 
+RELATED = {row["match"]["vulnerability"]["id"]: row["match"] for row in REAL["grype_related"]}
+WITH_CVE = {
+    name: cves
+    for name, match in RELATED.items()
+    if (cves := [r["id"] for r in match["relatedVulnerabilities"] if r["id"].startswith("CVE-")])
+}
+
+
+def test_the_real_grype_matches_cover_both_kinds():
+    assert len(WITH_CVE) == 4
+    assert len(RELATED) - len(WITH_CVE) == 4
+
+
+@pytest.mark.parametrize("name", RELATED)
+@pytest.mark.parametrize("listed", [True, False], ids=["listed", "not listed"])
+def test_real_grype_match_without_its_own_cve_id(host, shown, monkeypatch, name, listed):
+    cves = WITH_CVE.get(name)
+    catalog = {"CVE-2020-0001", *(cves if listed and cves else [])}
+    monkeypatch.setattr("hardshell.intel.kev._fetch_kev_cves", AsyncMock(return_value=catalog))
+    host.grype["matches"].append(RELATED[name])
+    scan = shown("system,grype")["scan"]
+    if cves is None:  # never 0, never "matched"
+        assert (scan["kev_checked"], scan["kev_open"]) == (False, None)
+    else:
+        assert (scan["kev_checked"], scan["kev_open"]) == (True, int(listed))
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [None, {}, "CVE-2026-1111", [None], [{}], [{"id": 7}], [{"id": "CVE-2026-1"}]],
+    ids=["null", "object", "text", "null row", "no id", "number", "malformed"],
+)
+def test_a_related_list_that_cannot_be_read_is_not_a_match(host, shown, rows):
+    good = RELATED["GO-2026-4341"]
+    if isinstance(rows, list):
+        rows = good["relatedVulnerabilities"] + rows
+    host.grype["matches"].append(good | {"relatedVulnerabilities": rows})
+    scan = shown("system,grype")["scan"]
+    assert (scan["kev_checked"], scan["kev_open"]) == (False, None)
+
+
 def no_ss(host):
     host.tools.remove("ss")
 

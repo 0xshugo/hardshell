@@ -1605,12 +1605,14 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
 
     from hardshell.early_warning import build_report, collect_inventory
     from hardshell.intel.vendor import fetch_nginx, fetch_php
+    from hardshell.php_absence import php_is_absent
 
     state = _guardian_root() / "build" / "state"
     advisories = []
     gaps = []
     source_requests = []
     observed_stamps = []
+    php_observed_at = None
     try:
         php_intel = await fetch_php(cache_dir=state / "vendor")
         for item in php_intel.get("advisories", []):
@@ -1619,10 +1621,12 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
             advisories.append(row)
         gaps.extend(php_intel.get("gaps", []))
         source_requests.extend(php_intel.get("source_requests", []))
-        if php_intel.get("observed_at"):
-            observed_stamps.append(php_intel["observed_at"])
+        php_observed_at = php_intel.get("observed_at")
     except Exception:
         gaps.append({"source": "php.net", "reason": "acquisition_failed"})
+    php_gaps = list(gaps)
+    if php_observed_at:
+        observed_stamps.append(php_observed_at)
     try:
         nginx_intel = await fetch_nginx(cache_dir=state / "vendor")
         for item in nginx_intel.get("advisories", []):
@@ -1647,6 +1651,7 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
         "gaps": gaps,
         "source_requests": source_requests,
     }
+    php_absent = False
     try:
         if inventory_path:
             if inventory_path.stat().st_size > 2 * 1024 * 1024:
@@ -1655,6 +1660,12 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
         else:
             php_policy, config_gap = _watch_php_policy(config_path)
             inventory = await asyncio.to_thread(collect_inventory, php_policy=php_policy)
+            # News of PHP that is missing matters only when there may be a PHP to warn about.
+            if php_gaps and await asyncio.to_thread(php_is_absent, inventory):
+                php_absent = True
+                intel["gaps"] = gaps[len(php_gaps) :]
+                nginx_stamps = observed_stamps[1:] if php_observed_at else observed_stamps
+                intel["observed_at"] = min(nginx_stamps) if nginx_stamps else None
             if config_gap:
                 inventory["gaps"] = [*inventory.get("gaps", []), config_gap]
         now = datetime.now(UTC)
@@ -1671,6 +1682,8 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
             advisory_first_seen=first_seen,
             kev=kev,
         )
+        if php_absent:
+            result["php_confirmed_absent"] = True
     except Exception:
         result = {
             "schema_version": 1,
