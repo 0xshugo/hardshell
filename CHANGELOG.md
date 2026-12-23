@@ -21,9 +21,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   did finish. The default scan is `system` only and therefore never "verified". One command at a time uses the state directory, so a
   running `send` cannot write back what `deactivate` or `activate` replaced. `--remediation-dir`
   names the receipts folder. `deactivate` deletes the key and registration from the machine and
-  lists what the server keeps. Example units `hardshell-guardian.*` (send every 15 minutes) and
+  lists what the server keeps. Example units `hardshell-guardian.*` (send every 15 minutes),
   `hardshell-guardian-scan.*` (scan with `--scanner system,trivy --enrich` every 12 hours; needs
-  Trivy), not yet run on a real server, and `docs/guardian.md`. No new dependency.
+  Trivy) and `hardshell-guardian-watch.*` (early warning every hour, because one source allows
+  four requests an hour), not yet run on a real server, and `docs/guardian.md`. No new dependency.
 - **`kev_checked` in the scan report** (2026-12-23): `true` when `--enrich` really matched the
   findings against a valid CISA KEV catalog, so "none exploited" and "not checked" can be told
   apart. An empty or malformed catalog, a scan in which neither `trivy` nor `grype` finished the

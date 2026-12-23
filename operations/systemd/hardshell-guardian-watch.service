@@ -1,0 +1,23 @@
+# Guardian (paid): the early warning report that hardshell-guardian.service sends. Example; see
+# docs/guardian.md. Not needed when your own job already writes it every hour.
+[Unit]
+Description=HardShell: early warning for the posture summary
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/guardian.md
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# root: it asks Docker which containers run and looks at the processes of the host.
+User=root
+UMask=0077
+StateDirectory=hardshell
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/hardshell
+Environment=HARDSHELL_HOME=/var/lib/hardshell
+TimeoutStartSec=15min
+Nice=10
+CPUQuota=50%
+
+# Exit code 2 counts as success only with a new file, as in hardshell-guardian-scan.service.
+ExecStart=/bin/sh -c 'rm -f warning.new.json; /opt/hardshell/venv/bin/hardshell watch --output warning.new.json; code=$$?; if [ "$$code" -eq 2 ] && [ -s warning.new.json ]; then code=0; fi; [ "$$code" -eq 0 ] && { mv -f warning.new.json early-warning.json || code=1; }; exit "$$code"'

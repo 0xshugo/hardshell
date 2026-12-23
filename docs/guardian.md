@@ -83,10 +83,15 @@ sudo /opt/hardshell/venv/bin/hardshell watch --output /var/lib/hardshell/early-w
   `hardshell watch` はその版を確かめないので、点検できなかった件数に数えます。
 - **`lynis` の結果が今回のものでない、または途中で終わっている**。
 
-**点検は12時間ごとに、`--enrich` を付けて行うのが標準です。**
+**点検（`hardshell scan`）は12時間ごとに `--enrich` を付けて、`hardshell watch` は1時間ごとに
+行うのが標準です。**
 
 - `--enrich` は、悪用が確認された脆弱性の一覧（CISA KEV）と照合します。付けないときや、一覧を
   取れなかったときは、「悪用が確認された件数」を0ではなく「未確認」として送ります。
+- `hardshell watch` は、配布元のサイトに負担をかけないように、1か所への問い合わせを1時間に4回までに
+  しています。そのため**最初の1回は、PHP の情報がそろわず、終了コード2で終わります**
+  （`verified` にはなりません）。1時間後の次の回でそろいます。情報を取り直す日ごとの1回も、
+  同じようになることがあります。12時間ごとに動かすと、ほとんどの回でそろいません。
 - 24時間より古い結果は送りません。12時間ごとなら、点検が1回失敗しても、
   送信が止まるのは次の点検が終わるまでの短い間です。
 - 終了コード2には2つの意味があります。
@@ -158,25 +163,27 @@ sudo rm /var/lib/hardshell-guardian/scan.json /var/lib/hardshell-guardian/early-
 
 ## 5. 定期送信
 
-`operations/systemd/` に例が2組あります。
+`operations/systemd/` に例が3組あります。
 
 | 例 | 内容 |
 |---|---|
-| `hardshell-guardian-scan.service` / `.timer` | 12時間ごとに点検し、結果を `/var/lib/hardshell/` に書く（root で動く。使うのは `system` と `trivy`） |
+| `hardshell-guardian-scan.service` / `.timer` | 12時間ごとに `scan` を実行し、結果を `/var/lib/hardshell/` に書く（root で動く。使うのは `system` と `trivy`） |
+| `hardshell-guardian-watch.service` / `.timer` | 1時間ごとに `watch` を実行し、結果を同じ場所に書く（root で動く） |
 | `hardshell-guardian.service` / `.timer` | 15分ごとに、その結果の要約を送る |
 
-自分で定期的に点検しているなら、1組目は要りません。その場合は `hardshell-guardian.service` の
+自分で定期的に点検しているなら、1組目と2組目は要りません。その場合は `hardshell-guardian.service` の
 `ExecStartPre` の2つの元ファイルを、自分の環境に合わせて直してください。
 
 1組目は Trivy を先に入れてから使ってください。入っていなくても止まりませんが、脆弱性は
 「未確認」になります。ほかのツールを使うときは、`ExecStart` の `--scanner` を直してください。
 
 ```bash
-sudo cp operations/systemd/hardshell-guardian{,-scan}.{service,timer} /etc/systemd/system/
+sudo cp operations/systemd/hardshell-guardian{,-scan,-watch}.{service,timer} /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl start hardshell-guardian-scan.service   # まず点検を1回
+sudo systemctl start hardshell-guardian-watch.service  # 早期警戒も1回
 sudo systemctl start hardshell-guardian.service        # 続けて送信を1回
-sudo systemctl enable --now hardshell-guardian-scan.timer hardshell-guardian.timer
+sudo systemctl enable --now hardshell-guardian{,-scan,-watch}.timer
 systemctl list-timers 'hardshell-guardian*'
 ```
 
@@ -266,8 +273,8 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian status
 ## やめるとき
 
 ```bash
-sudo systemctl disable --now hardshell-guardian.timer hardshell-guardian-scan.timer
-sudo systemctl stop hardshell-guardian.service hardshell-guardian-scan.service
+sudo systemctl disable --now hardshell-guardian{,-scan,-watch}.timer
+sudo systemctl stop hardshell-guardian{,-scan,-watch}.service
 sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian deactivate
 ```
 

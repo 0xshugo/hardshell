@@ -1349,23 +1349,31 @@ def test_scan_example_runs_every_12_hours_with_matching():
         assert "hardshell scan --scanner system,trivy --enrich --format json" in text
     assert "OnCalendar=*-*-* 03,15:20:00" in timer
     assert "WorkingDirectory=/var/lib/hardshell" in service
-    for report in ("scan.json", "early-warning.json"):
-        assert f".new.json {report} " in service
+    watch = (ROOT / "operations/systemd/hardshell-guardian-watch.service").read_text()
+    assert "WorkingDirectory=/var/lib/hardshell" in watch
+    for unit, report in ((service, "scan.json"), (watch, "early-warning.json")):
+        assert f".new.json {report} " in unit
         assert f" /var/lib/hardshell/{report} " in sender
 
 
-@pytest.mark.parametrize("step, report", [(0, "scan.json"), (1, "early-warning.json")])
+def test_watch_example_runs_every_hour():
+    """A source allows four requests an hour, so rarer runs leave most reports incomplete."""
+    timer = (ROOT / "operations/systemd/hardshell-guardian-watch.timer").read_text()
+    assert "OnCalendar=hourly" in timer
+
+
+@pytest.mark.parametrize("unit, report", [("scan", "scan.json"), ("watch", "early-warning.json")])
 @pytest.mark.parametrize(
     "code, writes, passed",
     [(0, True, True), (2, True, True), (2, False, False), (1, False, False), (1, True, False)],
 )
 def test_scan_example_accepts_exit_2_only_with_a_new_report(
-    tmp_path, step, report, code, writes, passed
+    tmp_path, unit, report, code, writes, passed
 ):
     """The shell lines of the unit, run with a stand-in for hardshell (systemd is not used)."""
-    service = (ROOT / "operations/systemd/hardshell-guardian-scan.service").read_text()
+    service = (ROOT / f"operations/systemd/hardshell-guardian-{unit}.service").read_text()
     assert "SuccessExitStatus" not in service
-    line = re.findall(r"^ExecStart=/bin/sh -c '([^']+)'$", service, re.MULTILINE)[step]
+    (line,) = re.findall(r"^ExecStart=/bin/sh -c '([^']+)'$", service, re.MULTILINE)
     fake = tmp_path / "hardshell"
     fake.write_text(
         '#!/bin/sh\nwhile [ "$1" != --output ]; do shift; done\n'

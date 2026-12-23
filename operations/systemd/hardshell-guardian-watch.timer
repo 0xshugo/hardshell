@@ -1,0 +1,14 @@
+# Guardian (paid): every hour. Early warning asks each vendor site for at most four pages an
+# hour, so the first run cannot finish; with 12 hours between runs, most runs would not.
+[Unit]
+Description=HardShell: early warning for the posture summary every hour
+Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/guardian.md
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+Unit=hardshell-guardian-watch.service
+
+[Install]
+WantedBy=timers.target

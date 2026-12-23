@@ -1,7 +1,7 @@
-# Guardian (paid): the two reports that hardshell-guardian.service sends. Example; see
-# docs/guardian.md. Not needed when your own jobs already write them every 12 hours.
+# Guardian (paid): the scan report that hardshell-guardian.service sends. Example; see
+# docs/guardian.md. Not needed when your own job already writes it every 12 hours.
 [Unit]
-Description=HardShell: scan and early warning for the posture summary
+Description=HardShell: scan for the posture summary
 Documentation=https://github.com/0xshugo/hardshell/blob/main/docs/guardian.md
 Wants=network-online.target
 After=network-online.target docker.service
@@ -27,4 +27,3 @@ CPUQuota=50%
 # arguments". Only the first writes a report, so 2 counts as success only with a new file. The
 # last good report stays in place until then.
 ExecStart=/bin/sh -c 'rm -f scan.new.json; /opt/hardshell/venv/bin/hardshell scan --scanner system,trivy --enrich --format json --output scan.new.json; code=$$?; if [ "$$code" -eq 2 ] && [ -s scan.new.json ]; then code=0; fi; [ "$$code" -eq 0 ] && { mv -f scan.new.json scan.json || code=1; }; exit "$$code"'
-ExecStart=/bin/sh -c 'rm -f warning.new.json; /opt/hardshell/venv/bin/hardshell watch --output warning.new.json; code=$$?; if [ "$$code" -eq 2 ] && [ -s warning.new.json ]; then code=0; fi; [ "$$code" -eq 0 ] && { mv -f warning.new.json early-warning.json || code=1; }; exit "$$code"'
