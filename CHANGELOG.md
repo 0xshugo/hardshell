@@ -48,6 +48,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **`posture-export` read two fields of the scan report under the wrong name** (2026-12-23):
+  the number of exploited vulnerabilities (`kev_open`) was always 0 and failed scanners were never
+  named, so a summary could say `verified` with either present. It now reads `in_cisa_kev` and the
+  plain `scanner_status` words that `scan --format json` writes; the older form still works.
+
 - **rsi score report no longer scores retired provider `jev`** (2026-12-22): `ai_readiness_share` kept listing `jev` after PR #148 removed it, so `last_24h.jev` / `last_7d.jev` showed up as unscored gaps every day. Only `llm` is scored now.
 
 - **`review_due` / `job_failed` notices carry a real event id** (2026-12-22): job timers queue with no `event_id` and the sink filled in `0000000000000000`, so the receiver got an id `hardshell events show` could not find. The event core now creates the event row (`source: job`) before sending and a notice with no row is rejected, not sent.
