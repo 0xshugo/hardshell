@@ -11,21 +11,27 @@ from __future__ import annotations
 import re
 from datetime import UTC, date, datetime
 
-# Last day with public security updates, as in trivy 0.77.0 (Debian 13: end of its LTS).
+# Last day of the free public security updates, as published by each project (read 2026-12-23).
+# Paid or registered extensions do not count: Ubuntu Pro (ESM), the Ubuntu Legacy add-on and
+# Debian ELTS are left out, Debian LTS is free and public and is included. Where two official pages
+# differ by days, the earlier one is used.
+# Debian: debian.org/releases, wiki.debian.org/LTS. Ubuntu: ubuntu.com/about/release-cycle, the
+# release notes and distro-info-data. Alpine: alpinelinux.org/releases. Rocky:
+# docs.rockylinux.org (release and version guide). AlmaLinux: wiki.almalinux.org/release-notes.
 # ``None``: no date here, the scanner's own end-of-support alert decides.
 _SUPPORTED_UNTIL: dict[str, dict[str, date | None]] = {
     "debian": {
         "10": date(2024, 6, 30),
-        "11": date(2026, 8, 14),
-        "12": date(2028, 6, 10),
+        "11": date(2026, 8, 31),
+        "12": date(2028, 6, 30),
         "13": date(2030, 6, 30),
     },
     "ubuntu": {
-        "20.04": date(2025, 5, 31),
-        "22.04": date(2027, 4, 23),
-        "24.04": date(2034, 3, 31),
-        "25.10": date(2026, 7, 1),
-        "26.04": date(2031, 5, 31),
+        "20.04": date(2025, 5, 29),
+        "22.04": date(2027, 5, 31),
+        "24.04": date(2029, 5, 31),
+        "25.10": date(2026, 7, 9),
+        "26.04": date(2031, 5, 29),
         "26.10": date(2027, 7, 15),
     },
     "alpine": {
@@ -36,7 +42,7 @@ _SUPPORTED_UNTIL: dict[str, dict[str, date | None]] = {
         "3.24": date(2028, 6, 1),
     },
     "rocky": {"8": date(2029, 5, 31), "9": date(2032, 5, 31), "10": date(2035, 5, 31)},
-    "alma": {"8": date(2029, 3, 1), "9": date(2032, 5, 31), "10": date(2035, 5, 31)},
+    "alma": {"8": date(2029, 5, 31), "9": date(2032, 5, 31), "10": date(2035, 5, 31)},
     "fedora": {"44": None},
 }
 _ALIASES = {"rockylinux": "rocky", "almalinux": "alma"}
