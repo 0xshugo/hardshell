@@ -769,7 +769,9 @@ def test_a_misplaced_key_is_not_repeated_by_any_command(registered, caplog, comm
 
 def test_guardian_help_still_works(machine):
     assert machine.run("--help").exit_code == 0
-    assert "--node-id" in machine.run("activate", "--help").output
+    # GitHub Actions gets coloured help, which splits the option name with colour codes
+    shown = re.sub(r"\x1b\[[0-9;]*m", "", machine.run("activate", "--help").output)
+    assert "--node-id" in shown
     assert "deactivate" in machine.run().output
 
 
