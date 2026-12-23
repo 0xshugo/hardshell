@@ -271,7 +271,9 @@ class TrivyImageScanner:
             "images_failed": len(failures),
             "containers_total": sum(len(i.containers) for i in images),
             "elapsed_seconds": round(time.monotonic() - started, 1),
-            "coverage": "complete" if len(scanned) == len(images) else "partial",
+            "coverage": (
+                "none" if not images else "complete" if len(scanned) == len(images) else "partial"
+            ),
             # Positive proof an image was scanned: early-warning reads "CVE absent for
             # this image" as distro-fixed only for IDs listed here (or with findings).
             "scanned_image_ids": sorted(scanned_ids),

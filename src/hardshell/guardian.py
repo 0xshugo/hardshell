@@ -11,6 +11,7 @@ that changes it.
 
 from __future__ import annotations
 
+import fcntl
 import getpass
 import hashlib
 import json
@@ -19,6 +20,7 @@ import re
 import secrets
 import stat
 import sys
+import threading
 import time
 from collections import Counter
 from contextlib import contextmanager
@@ -27,6 +29,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
+
+from hardshell.models import VULNERABILITY_SCANNERS, scanner_outcomes
 
 OFFICIAL_HOST = "hardshell.aoifuture.com"
 OFFICIAL_ORIGIN = f"https://{OFFICIAL_HOST}"
@@ -39,6 +43,7 @@ SERVICE_USER = "hardshell-guardian"
 INTERVAL_SECONDS = 1800
 STALE_AFTER_SECONDS = INTERVAL_SECONDS * 2 + 60
 TIMEOUT_SECONDS = 10.0
+LOCK_WAIT_SECONDS = 30.0  # longer than the two requests of one send
 MAX_RESPONSE_BYTES = 64 * 1024
 MAX_REPORT_BYTES = 32 * 1024 * 1024
 MAX_REPORT_AGE_SECONDS = 24 * 3600
@@ -223,21 +228,26 @@ def _scan_section(data: dict, now: int) -> tuple[dict, bool]:
     scanners = data.get("scanner_status")
     if not isinstance(scanners, dict):
         raise _broken(option)
-    failed = sorted({_known(name, SCANNERS) for name, state in scanners.items() if state != "ok"})
-    if not scanners or data.get("status") not in ("complete", "partial"):
+    done, missed = scanner_outcomes(scanners, data.get("scanner_evidence"))
+    failed = sorted({_known(name, SCANNERS) for name in missed})
+    completed = sorted({_known(name, SCANNERS) for name in done} - set(failed))
+    if not (completed or failed) or data.get("status") not in ("complete", "partial"):
         status = "unverified"
     elif failed or data["status"] == "partial":
         status = "partial"
     else:
         status = "complete"
-    clean = status == "complete" and OTHER not in counts
-    kev_checked = data.get("kev_checked") is True
+    # A scan without a vulnerability scanner found no vulnerabilities because it did not look.
+    looked = not VULNERABILITY_SCANNERS.isdisjoint(completed)
+    clean = status == "complete" and looked and OTHER not in counts
+    kev_checked = data.get("kev_checked") is True and looked
     section = {
         "scanned_at": _report_time(data.get("timestamp"), option, now),
         "status": status,
         "counts": {name: _verified(count, clean) for name, count in counts.items()},
         "kev_checked": kev_checked,
         "kev_open": _verified(kev_open, clean and kev_checked),
+        "completed_scanners": completed,
         "failed_scanners": failed,
     }
     return section, clean and kev_checked
@@ -473,8 +483,27 @@ def _unsafe_file(name: str) -> GuardianError:
     )
 
 
+def _lock(fd: int) -> None:
+    """One command at a time per directory, so that a running send cannot write back what
+    deactivate or another activate has just replaced. The lock ends with the process."""
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            return fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise GuardianError(
+                    "another guardian command is still running; nothing was changed, try again",
+                    EXIT_RETRY,
+                ) from None
+        except OSError:
+            raise GuardianError(f"cannot lock {STATE_DIR}", EXIT_ACTION) from None
+        time.sleep(0.05)
+
+
 @contextmanager
 def open_store():
+    """The checked state directory, locked for the whole read, request and write."""
     try:
         fd = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
@@ -497,6 +526,7 @@ def open_store():
             raise GuardianError(
                 f"{STATE_DIR} is open to other users; set its mode to 0700", EXIT_ACTION
             )
+        _lock(fd)
         yield Store(fd)
     finally:
         os.close(fd)
@@ -549,9 +579,7 @@ def _check_destination(url: httpx.URL) -> None:
         raise GuardianError("refused to send to an unofficial destination", EXIT_ACTION)
 
 
-def _post(path: str, body: dict) -> dict:
-    """POST once. Returns the JSON object of a 200 answer or raises GuardianError."""
-    deadline = time.monotonic() + TIMEOUT_SECONDS
+def _exchange(path: str, body: dict) -> tuple[int, bytes]:
     raw = b""
     try:
         with httpx.Client(
@@ -565,19 +593,46 @@ def _post(path: str, body: dict) -> dict:
             _check_destination(request.url)
             response = client.send(request, stream=True)
             try:
-                status = response.status_code
                 for chunk in response.iter_raw():
                     raw += chunk
-                    if len(raw) > MAX_RESPONSE_BYTES or time.monotonic() > deadline:
-                        raise GuardianError(
-                            "the server's answer was too long or too slow", EXIT_RETRY
-                        )
+                    if len(raw) > MAX_RESPONSE_BYTES:
+                        raise _bad_answer()
+                return response.status_code, raw
             finally:
                 response.close()
     except httpx.HTTPError:
         raise GuardianError(
             "cannot reach the server; the next run tries again", EXIT_RETRY
         ) from None
+
+
+def _bad_answer() -> GuardianError:
+    return GuardianError("the server's answer was too long or too slow", EXIT_RETRY)
+
+
+def _post(path: str, body: dict) -> dict:
+    """POST once. Returns the JSON object of a 200 answer or raises GuardianError.
+
+    httpx restarts its timeout with every received byte, also inside the headers. So the
+    request runs in a thread that is given up after TIMEOUT_SECONDS in total; the thread only
+    talks to the server and ends with the process.
+    """
+    outcome: list = []
+
+    def work() -> None:
+        try:
+            outcome.append(_exchange(path, body))
+        except Exception as error:
+            outcome.append(error)
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(TIMEOUT_SECONDS)
+    if not outcome:
+        raise _bad_answer()
+    if isinstance(outcome[0], Exception):
+        raise outcome[0]
+    status, raw = outcome[0]
     try:
         answer = json.loads(raw)
     except (ValueError, RecursionError):
@@ -631,8 +686,11 @@ def activate(node_id: str, key_source: str) -> list[str]:
         )
     if _LICENSE_KEY.fullmatch(node_id):
         raise GuardianError("--node-id is a name you choose, not the licence key", EXIT_ACTION)
+    with open_store():
+        pass  # a wrong setup is reported before the key is asked for
+    key = read_license_key(key_source)  # unlocked: somebody may be typing
     with open_store() as store:
-        registration = _register(ACTIVATE_PATH, read_license_key(key_source), node_id)
+        registration = _register(ACTIVATE_PATH, key, node_id)
         store.save_registration(registration)
         store.save_state(store.state(node_id))
     return [

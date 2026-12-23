@@ -8,8 +8,13 @@ import json
 import logging
 import os
 import re
+import socket
+import subprocess
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -316,8 +321,9 @@ def test_payload_has_only_the_documented_fields(registered):
             "scanned_at": "2030-03-17T17:46:40Z",
             "status": "partial",
             "counts": {"critical": None, "high": 1, "medium": None, "low": None, "info": None},
-            "kev_checked": True,
+            "kev_checked": False,
             "kev_open": 1,
+            "completed_scanners": [],
             "failed_scanners": ["trivy"],
         },
         "early_warning": {
@@ -410,6 +416,122 @@ def test_a_clean_and_matched_scan_sends_real_zeros(registered):
     assert (payload["scan"]["kev_checked"], payload["scan"]["kev_open"]) == (True, 0)
     assert payload["early_warning"]["actionable"] == 0
     assert payload["early_warning"]["coverage_gaps_total"] == 0
+
+
+def scan_for_real(machine, *args, installed=("system",), findings=(), exit_code=0):
+    """Run `hardshell scan` with fake scanners and leave its report for `send`."""
+
+    def scanner(name):
+        found = [f for f in findings if f.scanner == name]
+        return type("Fake", (), {"name": name, "scan": AsyncMock(return_value=found)})()
+
+    machine.server.now = int(time.time())
+    machine.report()
+    with (
+        patch("hardshell.scanners.list_available_scanners", return_value=list(installed)),
+        patch("hardshell.scanners.get_scanner", side_effect=scanner),
+        patch("hardshell.intel.epss.enrich_epss", AsyncMock()),
+    ):
+        result = CliRunner().invoke(
+            app, ["scan", *args, "--enrich", "--format", "json", "--output", str(machine.scan)]
+        )
+    assert result.exit_code == exit_code, result.output
+    assert machine.activate().exit_code == 0
+    machine.server.requests.clear()
+    assert machine.send().exit_code == 0
+    [body] = machine.server.bodies()
+    return body["posture_summary"]["payload"]
+
+
+def finding(name, scanner, severity="critical"):
+    from hardshell.models import Finding
+
+    return Finding(
+        id=name, scanner=scanner, severity=severity, title="t", description="d", affected="a"
+    )
+
+
+def test_the_default_scan_is_never_sent_as_free_of_vulnerabilities(machine, monkeypatch, tmp_path):
+    """Default settings end to end: only `system` runs, which finds no vulnerabilities."""
+    monkeypatch.chdir(tmp_path)
+    payload = scan_for_real(machine)
+    assert payload["overall_status"] == "partial_verified"
+    assert payload["scan"] == {
+        "scanned_at": payload["scan"]["scanned_at"],
+        "status": "complete",
+        "counts": dict.fromkeys(guardian.SEVERITIES),
+        "kev_checked": False,
+        "kev_open": None,
+        "completed_scanners": ["system"],
+        "failed_scanners": [],
+    }
+
+
+def test_the_default_scan_still_sends_what_it_found(machine, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    payload = scan_for_real(machine, findings=[finding("SSH-ROOT", "system")])
+    assert payload["overall_status"] == "attention_required"
+    assert payload["scan"]["counts"] == dict.fromkeys(guardian.SEVERITIES) | {"critical": 1}
+
+
+def test_the_documented_scan_is_verified(machine, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    payload = scan_for_real(
+        machine, "--scanner", "system,trivy", installed=("system", "trivy", "grype")
+    )
+    assert payload["overall_status"] == "verified"
+    assert payload["scan"]["completed_scanners"] == ["system", "trivy"]
+    assert payload["scan"]["counts"] == dict.fromkeys(guardian.SEVERITIES, 0)
+    assert (payload["scan"]["kev_checked"], payload["scan"]["kev_open"]) == (True, 0)
+
+
+def test_a_ghsa_only_vulnerability_is_not_sent_as_matched(machine, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    found = [finding("GHSA-aaaa-bbbb-cccc", "trivy", "low")]
+    payload = scan_for_real(machine, "--scanner", "trivy", installed=("trivy",), findings=found)
+    assert payload["overall_status"] == "partial_verified"
+    assert (payload["scan"]["kev_checked"], payload["scan"]["kev_open"]) == (False, None)
+    assert payload["scan"]["counts"]["low"] == 1
+
+
+@pytest.mark.parametrize("installed", [("system",), ("system", "trivy")])
+def test_scan_all_names_the_scanners_that_are_not_installed(
+    machine, monkeypatch, tmp_path, installed
+):
+    monkeypatch.chdir(tmp_path)
+    payload = scan_for_real(machine, "--scanner", "all", installed=installed, exit_code=2)
+    scan = payload["scan"]
+    assert (payload["overall_status"], scan["status"]) == ("partial_verified", "partial")
+    assert scan["completed_scanners"] == list(installed)
+    assert set(scan["failed_scanners"]) == guardian.SCANNERS - set(installed)
+    assert scan["counts"] == dict.fromkeys(guardian.SEVERITIES)
+
+
+@pytest.mark.parametrize(
+    "status, evidence, completed, failed, word",
+    [
+        ({"trivy-image": "ok"}, {}, ["trivy-image"], [], "complete"),
+        ({"trivy-image": "ok"}, {"trivy-image": {"coverage": "none"}}, [], [], "unverified"),
+        (
+            {"system": "ok", "trivy": "ok"},
+            {"trivy": {"coverage": "partial"}},
+            ["system"],
+            ["trivy"],
+            "partial",
+        ),
+        ({"grype": "ok", "trivy": "failed"}, {}, ["grype"], ["trivy"], "partial"),
+        ({MARK: "ok"}, {}, ["other"], [], "complete"),
+        ({"trivy": "ok"}, {"trivy": {"coverage": MARK}}, [], ["trivy"], "partial"),
+    ],
+)
+def test_completed_scanners(registered, status, evidence, completed, failed, word):
+    payload = sent_payload(registered, {"scanner_status": status, "scanner_evidence": evidence})
+    scan = payload["scan"]
+    assert (scan["completed_scanners"], scan["failed_scanners"]) == (completed, failed)
+    assert scan["status"] == word
+    sure = completed == ["trivy-image"]
+    assert scan["counts"]["critical"] == (0 if sure else None)
+    assert payload["overall_status"] == ("verified" if sure else "partial_verified")
 
 
 @pytest.mark.parametrize("value", [False, None, "true", 1, "missing"])
@@ -613,6 +735,23 @@ def test_key_as_an_argument_is_refused_and_not_repeated(machine, args):
     assert machine.server.requests == []
 
 
+@pytest.mark.parametrize("command", [None, "activate", "send", "status", "deactivate"])
+@pytest.mark.parametrize("extra", [[KEY], ["--key", KEY], [f"--key={KEY}"], [f"--{KEY}"]])
+def test_a_misplaced_key_is_not_repeated_by_any_command(registered, caplog, command, extra):
+    result = registered.run(*([command] if command else []), *extra)
+    assert result.exit_code == 2
+    assert KEY not in result.output + caplog.text + repr(result.exception)
+    assert "wrong arguments (not repeated here)" in result.stderr
+    assert registered.server.requests == []
+    assert (registered.state / "key").exists()
+
+
+def test_guardian_help_still_works(machine):
+    assert machine.run("--help").exit_code == 0
+    assert "--node-id" in machine.run("activate", "--help").output
+    assert "deactivate" in machine.run().output
+
+
 @pytest.mark.parametrize("content", ["", "nonsense\n", KEY + "\nsecond line"])
 def test_a_text_that_is_not_a_key_is_not_sent(machine, content):
     result = machine.run("activate", "--node-id", "web-01", "--key-file", "-", stdin=content)
@@ -812,6 +951,130 @@ def test_the_request_has_a_10_second_timeout(registered, monkeypatch):
     monkeypatch.setattr(guardian.httpx, "Client", client)
     registered.send()
     assert (seen["timeout"], seen["follow_redirects"], seen["trust_env"]) == (10.0, False, False)
+
+
+def dripping_server():
+    """A real local server that never finishes its headers but never goes quiet either."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        connection, _ = listener.accept()
+        with connection:
+            connection.sendall(b"HTTP/1.1 200 OK\r\n")
+            try:
+                for number in range(100):
+                    connection.sendall(b"X-%d: y\r\n" % number)
+                    time.sleep(0.05)
+            except OSError:
+                pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    return listener
+
+
+def test_the_deadline_also_holds_while_headers_arrive(registered, monkeypatch):
+    class Local(httpx.HTTPTransport):
+        def handle_request(self, request):
+            local = httpx.Request(
+                "POST", f"http://127.0.0.1:{port}/", content=b"", extensions=request.extensions
+            )
+            return super().handle_request(local)
+
+    with dripping_server() as listener:
+        port = listener.getsockname()[1]
+        monkeypatch.setattr(guardian, "_transport", Local())
+        monkeypatch.setattr(guardian, "TIMEOUT_SECONDS", 0.5)
+        started = time.monotonic()
+        result = registered.send()
+        assert time.monotonic() - started < 2
+    assert result.exit_code == 1
+    assert "too slow" in result.output
+
+
+class Overlap:
+    """A send that is held inside its renewal request while another command starts."""
+
+    def __init__(self, machine):
+        self.machine = machine
+        self.server = machine.server
+        self.reached, self.go_on = threading.Event(), threading.Event()
+        self.server.now += 7 * DAY  # renewal is due, so the send writes the registration
+        machine.report()
+        self.normal = FakeServer.__call__
+        self.errors = []
+
+    def held(self, request):
+        if request.url.path == guardian.REFRESH_PATH:
+            self.reached.set()
+            assert self.go_on.wait(5)
+        return self.normal(self.server, request)
+
+    def thread(self, call, *args):
+        def work():
+            try:
+                call(*args)
+            except guardian.GuardianError as error:
+                self.errors.append(error)
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        return thread
+
+    def run(self, call, *args):
+        guardian._transport.server = self.held
+        sending = self.thread(
+            guardian.send, self.machine.scan, self.machine.warning, self.machine.home, None
+        )
+        assert self.reached.wait(5)
+        other = self.thread(call, *args)
+        other.join(0.3)
+        assert other.is_alive()  # it waits for the send
+        self.go_on.set()
+        sending.join(5)
+        other.join(5)
+        assert not sending.is_alive() and not other.is_alive()
+        assert self.errors == []
+
+
+def test_deactivate_during_a_send_leaves_nothing_behind(registered):
+    Overlap(registered).run(guardian.deactivate)
+    assert list(registered.state.iterdir()) == []
+
+
+def test_activate_with_another_key_during_a_send_keeps_the_new_one(registered, monkeypatch):
+    other_key = "HS-SOLO-WXYZ-WXYZ-WXYZ-WXYZ"
+    overlap = Overlap(registered)
+    accept = overlap.normal
+
+    def normal(server, request):
+        body = json.loads(request.content)
+        if body.get("license_key") == other_key:
+            body["license_key"] = KEY
+            request = httpx.Request("POST", request.url, json=body)
+        return accept(server, request)
+
+    overlap.normal = normal
+    registered.key_file.write_text(other_key + "\n")
+    overlap.run(guardian.activate, "web-02", str(registered.key_file))
+    assert (registered.state / "key").read_text().strip() == other_key
+    assert ".web-02." in (registered.state / "token").read_text()
+    assert registered.saved()["node_id"] == "web-02"
+
+
+@pytest.mark.parametrize("command", ["activate", "send", "deactivate"])
+def test_a_command_that_waits_too_long_changes_nothing(registered, monkeypatch, command):
+    monkeypatch.setattr(guardian, "LOCK_WAIT_SECONDS", 0.1)
+    before = {p.name: p.read_bytes() for p in registered.state.iterdir()}
+    with guardian.open_store():
+        result = {
+            "activate": registered.activate,
+            "send": registered.send,
+            "deactivate": lambda: registered.run("deactivate"),
+        }[command]()
+    assert result.exit_code == 1
+    assert "still running; nothing was changed" in result.output
+    assert {p.name: p.read_bytes() for p in registered.state.iterdir()} == before
+    assert registered.server.requests == []
 
 
 def test_renewal_happens_when_due(registered):
@@ -1071,8 +1334,39 @@ def test_scan_example_runs_every_12_hours_with_matching():
     service = (ROOT / "operations/systemd/hardshell-guardian-scan.service").read_text()
     timer = (ROOT / "operations/systemd/hardshell-guardian-scan.timer").read_text()
     sender = (ROOT / "operations/systemd/hardshell-guardian.service").read_text()
-    assert "hardshell scan --enrich --format json" in service
+    guide = (ROOT / "docs/guardian.md").read_text()
+    for text in (service, guide):
+        assert "hardshell scan --scanner system,trivy --enrich --format json" in text
     assert "OnCalendar=*-*-* 03,15:20:00" in timer
+    assert "WorkingDirectory=/var/lib/hardshell" in service
     for report in ("scan.json", "early-warning.json"):
-        assert f"--output /var/lib/hardshell/{report}" in service
+        assert f".new.json {report} " in service
         assert f" /var/lib/hardshell/{report} " in sender
+
+
+@pytest.mark.parametrize("step, report", [(0, "scan.json"), (1, "early-warning.json")])
+@pytest.mark.parametrize(
+    "code, writes, passed",
+    [(0, True, True), (2, True, True), (2, False, False), (1, False, False), (1, True, False)],
+)
+def test_scan_example_accepts_exit_2_only_with_a_new_report(
+    tmp_path, step, report, code, writes, passed
+):
+    """The shell lines of the unit, run with a stand-in for hardshell (systemd is not used)."""
+    service = (ROOT / "operations/systemd/hardshell-guardian-scan.service").read_text()
+    assert "SuccessExitStatus" not in service
+    line = re.findall(r"^ExecStart=/bin/sh -c '([^']+)'$", service, re.MULTILINE)[step]
+    fake = tmp_path / "hardshell"
+    fake.write_text(
+        '#!/bin/sh\nwhile [ "$1" != --output ]; do shift; done\n'
+        + ('echo new > "$2"\n' if writes else "")
+        + f"exit {code}\n"
+    )
+    fake.chmod(0o755)
+    (tmp_path / report).write_text("old\n")
+    (tmp_path / "scan.new.json").write_text("left over\n")
+    (tmp_path / "warning.new.json").write_text("left over\n")
+    script = line.replace("$$", "$").replace("/opt/hardshell/venv/bin/hardshell", str(fake))
+    done = subprocess.run(["/bin/sh", "-c", script], cwd=tmp_path, check=False)
+    assert (done.returncode == 0) is passed
+    assert (tmp_path / report).read_text() == ("new\n" if passed else "old\n")

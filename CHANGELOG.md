@@ -15,16 +15,20 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   would be sent without using the network. The licence key is read from a private file or standard
   input, never from an argument; the destination is fixed and redirects are refused. Exit codes:
   1 temporary, 2 action needed, 3 report missing, broken or older than 24 hours. A zero is sent
-  only when it was verified: after an incomplete scan, or without matching against CISA KEV, it is
-  sent as `null` ("not verified"). `--remediation-dir` names the receipts folder. `deactivate`
-  deletes the key and registration from the machine and lists what the server keeps. Example units
-  `hardshell-guardian.*` (send every 15 minutes) and `hardshell-guardian-scan.*` (scan with
-  `--enrich` every 12 hours), not yet run on a real server, and `docs/guardian.md`. No new
-  dependency.
+  only when it was verified: when no vulnerability scanner (`trivy`, `grype`, `trivy-image`)
+  finished, after an incomplete scan, or without matching against CISA KEV, it is sent as `null`
+  ("not verified"), and `completed_scanners` names what did finish. The default scan is `system`
+  only and therefore never "verified". One command at a time uses the state directory, so a
+  running `send` cannot write back what `deactivate` or `activate` replaced. `--remediation-dir`
+  names the receipts folder. `deactivate` deletes the key and registration from the machine and
+  lists what the server keeps. Example units `hardshell-guardian.*` (send every 15 minutes) and
+  `hardshell-guardian-scan.*` (scan with `--scanner system,trivy --enrich` every 12 hours; needs
+  Trivy), not yet run on a real server, and `docs/guardian.md`. No new dependency.
 - **`kev_checked` in the scan report** (2026-12-23): `true` when `--enrich` really matched the
   findings against a valid CISA KEV catalog, so "none exploited" and "not checked" can be told
-  apart. An empty or malformed catalog now counts as not checked. The rest of the report and the
-  free commands are unchanged.
+  apart. An empty or malformed catalog, a scan without a finished vulnerability scanner and a
+  vulnerability without a CVE number (GHSA only) count as not checked. The default free scan is
+  unchanged.
 
 - **opsd verb `install-wheel`** (2026-12-23, Tier 0 PR, owner review: it widens what opsd can
   do as root): rebuilds `/opt/hardshell-executor/venv` from the production tree at HEAD, only
@@ -39,6 +43,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   `--deps-dir` and writes `/opt/hardshell-executor/installed-wheel.json`; `version.json` gains
   `executor_wheel` and the metric `hardshell_executor_wheel_code_drift` feeds the new alert
   `HardshellExecutorWheelDrift` (venv code behind the tree for 24h).
+
+### Changed
+
+- **A scanner that did not look no longer reads as "nothing found"** (2026-12-23):
+  `hardshell scan --scanner all` now lists scanners that are not installed as `unavailable`, and
+  `nuclei` without a target fails; both make the scan partial (exit 2). `scanner_evidence` gains
+  `coverage` (`complete`, `partial`, `none`) for `trivy`, `trivy-image`, `grype`, `nuclei`, `ssl`
+  and `runtime-eol`, for example when Trivy does not recognise the operating system. The default
+  scan (`system`) is unchanged.
 
 ### Removed
 

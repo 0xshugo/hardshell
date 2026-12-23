@@ -92,7 +92,15 @@ class GrypeScanner:
             if db is not None:
                 self.evidence["db"] = db
             raise
-        self.evidence = {"db": db, "matches": len(findings)}
+        self.evidence = {"db": db, "matches": len(findings), "coverage": "complete"}
+        gap = "target_is_not_the_host" if config.trivy_target != "/" else None
+        try:
+            # With findings the report is kept, but an old DB cannot say what is missing.
+            self._check_db(db, [], config.grype_db_max_age_hours)
+        except RuntimeError as exc:
+            gap = str(exc)
+        if gap:
+            self.evidence.update(coverage="partial", coverage_gap=gap)
         return findings
 
     def _build_cmd(self, target: str) -> list[str]:

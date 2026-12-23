@@ -59,4 +59,29 @@ async def test_no_valid_catalog_is_not_a_match_with_nothing(answer, response):
 async def test_nothing_to_match_needs_no_download(answer):
     answer(httpx.ConnectError("must not be used"))
     assert await kev.enrich_kev([]) is True
-    assert await kev.enrich_kev([_finding("SSH-ROOT")]) is True
+    setting = _finding("SSH-ROOT")
+    setting.scanner = "system"
+    assert await kev.enrich_kev([setting]) is True
+
+
+@pytest.mark.parametrize(
+    "scanner, name, matched",
+    [
+        ("trivy", "GHSA-aaaa-bbbb-cccc", False),
+        ("grype", "GHSA-aaaa-bbbb-cccc", False),
+        ("trivy-image", "DLA-1234-1", False),
+        ("nuclei", "NUCLEI-CVE-2021-44228", False),
+        ("nuclei", "NUCLEI-tech-detect", True),
+        ("trivy", "TEMP-0841856-B18BAF", True),  # Debian: no CVE id was assigned
+    ],
+)
+@pytest.mark.parametrize("with_cve", [True, False])
+async def test_a_vulnerability_without_a_cve_id_was_not_matched(
+    answer, scanner, name, matched, with_cve
+):
+    answer(httpx.Response(200, json={"vulnerabilities": [{"cveID": "CVE-2026-1111"}]}))
+    other = _finding(name)
+    other.scanner = scanner
+    known = [_finding("CVE-2026-1111")] if with_cve else []
+    assert await kev.enrich_kev([*known, other]) is matched
+    assert all(f.in_cisa_kev for f in known)  # what can be matched still is

@@ -467,6 +467,7 @@ class RuntimeEolScanner:
         if not data.has_index and not data.has_eol:
             # Fail open: without release data nothing can be judged, and the scan goes on.
             evidence["skipped"] = "release_data_unavailable"
+            evidence["coverage"] = "partial"
         else:
             deadline = time.monotonic() + READ_BUDGET_SECONDS
             for path in binaries:
@@ -481,6 +482,8 @@ class RuntimeEolScanner:
                 if finding := judge(path, version, data, today):
                     findings.append(finding)
             evidence["findings"] = len(findings)
+            if unknown or not (data.has_index and data.has_eol):
+                evidence["coverage"] = "partial"
         if not_read:
             evidence["not_fully_read"] = not_read
         if timed_out or dropped or not_read:

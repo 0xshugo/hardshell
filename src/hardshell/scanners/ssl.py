@@ -57,16 +57,27 @@ class SslScanner:
     async def scan(self, config: ScanConfig) -> list[Finding]:
         cert_paths = self._discover_certs(config)
         findings: list[Finding] = []
+        missing = sum(not Path(p).exists() for p in config.ssl_cert_paths)
+        unreadable = 0
 
         for cert_path in cert_paths:
             result = await asyncio.to_thread(_days_until_expiry, cert_path)
             if result is None:
+                unreadable += 1
                 continue
             domain, days = result
             finding = self._make_finding(domain, days, cert_path)
             if finding:
                 findings.append(finding)
 
+        self.evidence = {
+            "certs_found": len(cert_paths),
+            "configured_missing": missing,
+            "unreadable": unreadable,
+            "coverage": (
+                "partial" if missing or unreadable else "complete" if cert_paths else "none"
+            ),
+        }
         return findings
 
     def _discover_certs(self, config: ScanConfig) -> list[Path]:

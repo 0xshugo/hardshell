@@ -180,6 +180,31 @@ class ScanSummary(BaseModel):
         )
 
 
+# Scanners that look for known vulnerabilities. Without one of them, "0 vulnerabilities" and
+# "0 exploited" say nothing: the default scan (``system``) checks settings only.
+VULNERABILITY_SCANNERS = frozenset({"trivy", "trivy-image", "grype"})
+
+
+def scanner_outcomes(status: object, evidence: object = None) -> tuple[set[str], set[str]]:
+    """``(completed, incomplete)`` scanner names of a scan report.
+
+    A scanner that ran without an error may still have covered only part of its target. It says
+    so in ``scanner_evidence[name]["coverage"]``: ``partial`` counts as incomplete, ``none``
+    (there was nothing to check) as neither, and ``complete`` or no word as completed.
+    """
+    completed: set[str] = set()
+    incomplete: set[str] = set()
+    evidence = evidence if isinstance(evidence, dict) else {}
+    for name, state in status.items() if isinstance(status, dict) else ():
+        own = evidence.get(name)
+        coverage = own.get("coverage", "complete") if isinstance(own, dict) else "complete"
+        if state != "ok" or coverage not in ("complete", "none"):
+            incomplete.add(name)
+        elif coverage == "complete":
+            completed.add(name)
+    return completed, incomplete
+
+
 class ScanResult(BaseModel):
     """Complete result of a hardshell scan run."""
 
@@ -195,7 +220,10 @@ class ScanResult(BaseModel):
     scanner_evidence: dict[str, dict[str, object]] = Field(default_factory=dict)
     kev_checked: bool = Field(
         default=False,
-        description="Every CVE finding was matched against a valid CISA KEV catalog (--enrich)",
+        description=(
+            "A vulnerability scanner completed, and every vulnerability it found has a CVE id "
+            "that was matched against a valid CISA KEV catalog (--enrich)"
+        ),
     )
 
     def sorted_findings(self) -> list[Finding]:

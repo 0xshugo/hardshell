@@ -73,8 +73,9 @@ hardshell scan --scanner system
 # Multiple scanners
 hardshell scan --scanner system,trivy
 
-# With CTI enrichment (EPSS + CISA KEV)
-hardshell scan --enrich
+# With CTI enrichment (EPSS + CISA KEV). The default scanner is `system`, which checks settings
+# and finds no vulnerabilities; name a vulnerability scanner (trivy, grype, trivy-image) as well
+hardshell scan --scanner system,trivy --enrich
 
 # With LLM analysis (requires claude CLI)
 hardshell scan --analyze
@@ -283,7 +284,10 @@ API異常、曖昧さ、非該当というモデル回答でも既存候補を�
 
 スキャン結果には `status` と `scanner_status` を追加しています。
 Trivyの異常終了・不正/空レポート、要求したscannerの欠落は `partial` と終了コード2で報告し、
-検出0件の成功として扱いません。古いレポートの既定状態は `legacy_unverified` です。
+検出0件の成功として扱いません。`--scanner all` は全scannerの要求なので、未導入のものを
+`unavailable` として記録し `partial` にします（既定の `system` だけのスキャンは変わりません）。
+対象のない `nuclei` は失敗です。scannerが対象の一部しか見られなかったとき、対象がなかったときは
+`scanner_evidence` の `coverage`（`partial` / `none`）に残します。古いレポートの既定状態は `legacy_unverified` です。
 
 ### 取得負荷と費用の制限
 

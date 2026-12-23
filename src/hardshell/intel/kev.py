@@ -9,10 +9,13 @@ from pathlib import Path
 
 import httpx
 
-from hardshell.models import Finding
+from hardshell.models import VULNERABILITY_SCANNERS, Finding
 
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 CVE_ID = re.compile(r"CVE-\d{4}-\d{4,19}")
+# Debian's placeholder for an issue that has no CVE id. The catalog lists CVE ids only, so such
+# an issue cannot be in it. (A GHSA id is different: it often has a CVE id we do not know.)
+NO_CVE_ASSIGNED = re.compile(r"TEMP-\d+-[0-9A-F]+")
 KEV_REFRESH = timedelta(hours=6)  # a cached catalog younger than this is not fetched again
 KEV_MAX_BYTES = 16 * 1024 * 1024
 
@@ -20,12 +23,14 @@ KEV_MAX_BYTES = 16 * 1024 * 1024
 async def enrich_kev(findings: list[Finding]) -> bool:
     """Mark findings that appear in the CISA KEV catalog.
 
-    Returns whether the matching was done: ``True`` also when there was no CVE to match,
-    ``False`` when no valid catalog could be fetched (the findings are then left as they are).
+    Returns whether every vulnerability was matched: ``True`` also when there was none,
+    ``False`` when no valid catalog could be fetched (the findings are then left as they are)
+    or when a vulnerability has no CVE id to match (only a GHSA id, for example).
     """
+    all_matchable = not any(_unmatchable(f) for f in findings)
     cve_findings = [f for f in findings if f.is_cve]
     if not cve_findings:
-        return True
+        return all_matchable
 
     try:
         kev_cves = await _fetch_kev_cves()
@@ -36,7 +41,16 @@ async def enrich_kev(findings: list[Finding]) -> bool:
         if finding.id in kev_cves:
             finding.in_cisa_kev = True
             finding.has_public_exploit = True  # KEV implies active exploitation
-    return True
+    return all_matchable
+
+
+def _unmatchable(finding: Finding) -> bool:
+    if CVE_ID.fullmatch(finding.id) or NO_CVE_ASSIGNED.fullmatch(finding.id):
+        return False
+    # Other scanners report settings, not vulnerabilities, unless the id names one
+    # (nuclei: ``NUCLEI-CVE-2021-44228``).
+    named = finding.id.upper()
+    return finding.scanner in VULNERABILITY_SCANNERS or "CVE-" in named or "GHSA-" in named
 
 
 async def _fetch_kev_cves() -> set[str]:

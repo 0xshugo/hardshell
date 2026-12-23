@@ -19,7 +19,12 @@ TimeoutStartSec=1h
 Nice=10
 CPUQuota=50%
 
-# Exit code 2 means "report written, but a part could not be checked". The summary says so.
-SuccessExitStatus=2
-ExecStart=/opt/hardshell/venv/bin/hardshell scan --enrich --format json --output /var/lib/hardshell/scan.json
-ExecStart=/opt/hardshell/venv/bin/hardshell watch --output /var/lib/hardshell/early-warning.json
+# Scanners: system checks settings only. trivy looks for known vulnerabilities and has to be
+# installed separately (docs/guardian.md); without it, or another vulnerability scanner, the
+# summary says "not verified" instead of 0. Add trivy-image if you run containers.
+#
+# Exit code 2 means "report written, but a part could not be checked", and also "wrong
+# arguments". Only the first writes a report, so 2 counts as success only with a new file. The
+# last good report stays in place until then.
+ExecStart=/bin/sh -c 'rm -f scan.new.json; /opt/hardshell/venv/bin/hardshell scan --scanner system,trivy --enrich --format json --output scan.new.json; code=$$?; if [ "$$code" -eq 2 ] && [ -s scan.new.json ]; then code=0; fi; [ "$$code" -eq 0 ] && { mv -f scan.new.json scan.json || code=1; }; exit "$$code"'
+ExecStart=/bin/sh -c 'rm -f warning.new.json; /opt/hardshell/venv/bin/hardshell watch --output warning.new.json; code=$$?; if [ "$$code" -eq 2 ] && [ -s warning.new.json ]; then code=0; fi; [ "$$code" -eq 0 ] && { mv -f warning.new.json early-warning.json || code=1; }; exit "$$code"'

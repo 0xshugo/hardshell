@@ -12,10 +12,11 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from typer.core import TyperGroup
 
 from hardshell import PROCESS_STARTED, __version__
 from hardshell.config import ScanConfig, load_config
-from hardshell.models import ScanResult, ScanSummary
+from hardshell.models import VULNERABILITY_SCANNERS, ScanResult, ScanSummary, scanner_outcomes
 
 app = typer.Typer(
     name="hardshell",
@@ -59,8 +60,36 @@ opsd_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(opsd_app, name="opsd")
+
+
+class _QuietGroup(TyperGroup):
+    """Wrong arguments are not repeated on the screen: one of them may be the licence key."""
+
+    def make_context(self, *args, **kwargs):
+        return self._quietly(super().make_context, *args, **kwargs)
+
+    def invoke(self, ctx):
+        return self._quietly(super().invoke, ctx)
+
+    @staticmethod
+    def _quietly(call, *args, **kwargs):
+        try:
+            return call(*args, **kwargs)
+        except typer.BadParameter.__base__ as error:  # click's UsageError, under any typer
+            if type(error).__name__ == "NoArgsIsHelpError":
+                raise
+        # Outside the handler, so that the original error is not chained to this one.
+        typer.echo(
+            "guardian: wrong arguments (not repeated here); "
+            "see hardshell guardian --help, or --help after the command",
+            err=True,
+        )
+        raise typer.Exit(2)
+
+
 guardian_app = typer.Typer(
     name="guardian",
+    cls=_QuietGroup,
     help="Guardian (paid): register, send a posture summary, trust page (docs/guardian.md).",
     no_args_is_help=True,
 )
@@ -1818,11 +1847,8 @@ def _run_guardian(action):
     raise typer.Exit(code)
 
 
-@guardian_app.command(
-    "activate", context_settings={"allow_extra_args": True, "ignore_unknown_options": True}
-)
+@guardian_app.command("activate")
 def guardian_activate(
-    ctx: typer.Context,
     node_id: Annotated[str, typer.Option("--node-id", help="A name you choose for this machine")],
     key_file: Annotated[
         str, typer.Option("--key-file", help="File with the licence key (mode 0600), or - (stdin)")
@@ -1831,15 +1857,7 @@ def guardian_activate(
     """Register this machine with a licence key read from a file or standard input."""
     from hardshell import guardian
 
-    def action():
-        if ctx.args:
-            # Not repeated: the extra word may be the key.
-            raise guardian.GuardianError(
-                "activate takes only --node-id and --key-file", guardian.EXIT_ACTION
-            )
-        return guardian.activate(node_id, key_file)
-
-    typer.echo("\n".join(_run_guardian(action)))
+    typer.echo("\n".join(_run_guardian(lambda: guardian.activate(node_id, key_file))))
 
 
 @guardian_app.command("send")
@@ -1899,7 +1917,7 @@ def guardian_deactivate() -> None:
 
 
 async def _run_scan(cfg: ScanConfig) -> None:
-    from hardshell.scanners import get_scanner, list_available_scanners
+    from hardshell.scanners import SCANNER_CLASSES, get_scanner, list_available_scanners
     from hardshell.scanners.base import ScanIncompleteError
 
     available = list_available_scanners()
@@ -1909,6 +1927,10 @@ async def _run_scan(cfg: ScanConfig) -> None:
     for name in cfg.scanners:
         if name == "all":
             scanners_to_run = [get_scanner(n) for n in available]
+            # Not installed is not "nothing found": say which ones were left out.
+            for missing in (n for n in SCANNER_CLASSES if n not in available):
+                scanner_status[missing] = "unavailable"
+                console.print(f"[yellow]Scanner '{missing}' not available, skipping[/yellow]")
             break
         if name in available:
             scanners_to_run.append(get_scanner(name))
@@ -1958,7 +1980,9 @@ async def _run_scan(cfg: ScanConfig) -> None:
         from hardshell.intel.epss import enrich_epss
         from hardshell.intel.kev import enrich_kev
 
-        kev_checked = await enrich_kev(all_findings)
+        matched = await enrich_kev(all_findings)
+        completed, _ = scanner_outcomes(scanner_status, scanner_evidence)
+        kev_checked = matched and bool(completed & VULNERABILITY_SCANNERS)
         await enrich_epss(all_findings)
 
     from hardshell.analysis.scorer import score_findings

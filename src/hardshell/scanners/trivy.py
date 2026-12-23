@@ -164,8 +164,8 @@ def failure_evidence(
     }
 
 
-def parse_report(raw: str) -> list[dict]:
-    """Validate a trivy JSON report and return its ``Results`` list."""
+def load_report(raw: str) -> dict:
+    """Validate a trivy JSON report and return it; ``Results`` is a non-empty list."""
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -179,7 +179,30 @@ def parse_report(raw: str) -> list[dict]:
     for result in data["Results"]:
         if not isinstance(result, dict):
             raise RuntimeError("scanner_invalid_report")
-    return data["Results"]
+    return data
+
+
+def parse_report(raw: str) -> list[dict]:
+    """Validate a trivy JSON report and return its ``Results`` list."""
+    return load_report(raw)["Results"]
+
+
+def host_coverage(report: dict, target: str) -> dict[str, object]:
+    """Whether the report covers the whole host, for ``scanner_evidence``.
+
+    Trivy exits 0 also when it looked at one folder only, did not recognise the OS (its packages
+    are then not checked) or knows no current advisories for it (end of support).
+    """
+    metadata = report.get("Metadata")
+    os_info = metadata.get("OS") if isinstance(metadata, dict) else None
+    gap = None
+    if target != "/":
+        gap = "target_is_not_the_host"
+    elif not isinstance(os_info, dict) or not os_info.get("Family"):
+        gap = "os_not_detected"
+    elif os_info.get("EOSL"):
+        gap = "os_out_of_support"
+    return {"coverage": "partial", "coverage_gap": gap} if gap else {"coverage": "complete"}
 
 
 def vuln_location(target: str, vuln: dict) -> str | None:
@@ -284,12 +307,12 @@ class TrivyScanner:
             raise RuntimeError("scanner_nonzero")
 
         try:
-            findings = self._parse(stdout.decode(errors="replace"))
+            report = load_report(stdout.decode(errors="replace"))
+            findings = result_findings(report["Results"], self.name)
         except RuntimeError as exc:
             self.evidence = {**failure_evidence(str(exc), returncode, stdout, stderr), **retry}
             raise
-        if retry:
-            self.evidence = retry
+        self.evidence = {**host_coverage(report, config.trivy_target), **retry}
         return findings
 
     def _parse(self, raw: str) -> list[Finding]:

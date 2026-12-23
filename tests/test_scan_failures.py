@@ -285,7 +285,7 @@ async def test_clean_first_run_records_no_retry_evidence():
     with patcher:
         await scanner.scan(ScanConfig())
     assert len(calls) == 1
-    assert scanner.evidence is None
+    assert scanner.evidence == {"coverage": "partial", "coverage_gap": "os_not_detected"}
 
 
 @pytest.mark.asyncio

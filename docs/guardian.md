@@ -13,12 +13,30 @@
 
 - `hardshell` を入れた Linux サーバー（以下の例では `/opt/hardshell/venv` に入れたものとします）
 - ライセンスキー（`HS-` で始まる文字列）
+- 脆弱性を調べるツール（標準は [Trivy](https://github.com/aquasecurity/trivy)）
 - 24時間以内の点検結果2つ
 
 ```bash
-hardshell scan --enrich --format json --output scan.json
-hardshell watch --output early-warning.json
+sudo /opt/hardshell/venv/bin/hardshell scan --scanner system,trivy --enrich --format json --output scan.json
+sudo /opt/hardshell/venv/bin/hardshell watch --output early-warning.json
 ```
+
+**`hardshell scan` の既定は `system` だけで、脆弱性は調べません。** `system` が見るのは SSH や
+ファイアウォールなどの設定です。脆弱性の件数を確かめるには、次のどれかを `--scanner` に
+書いてください。どれも別に入れる必要があり、`hardshell` は自動では入れません。
+
+| 名前 | 調べるもの | 入れるもの |
+|---|---|---|
+| `trivy`（標準） | サーバー本体のパッケージとライブラリ | Trivy。[公式の手順](https://github.com/aquasecurity/trivy#get-trivy)で入れる |
+| `grype` | 同上 | Grype。[公式の手順](https://github.com/anchore/grype#installation)で入れる |
+| `trivy-image` | Docker で動いているコンテナ（サーバー本体は見ません） | Trivy と Docker |
+
+入ったかどうかは `trivy --version` で分かります。root で点検するので、root から見える場所
+（`/usr/bin` や `/usr/local/bin`）に入れてください。コンテナも使っているなら
+`--scanner system,trivy,trivy-image` とします。
+
+このうち1つも正常に終わっていないときは、脆弱性を調べていないので、重大度別の件数と、悪用が
+確認された件数の0は「未確認」として送り、総合判定は `verified` になりません。
 
 **点検は12時間ごとに、`--enrich` を付けて行うのが標準です。**
 
@@ -26,8 +44,12 @@ hardshell watch --output early-warning.json
   取れなかったときは、「悪用が確認された件数」を0ではなく「未確認」として送ります。
 - 24時間より古い結果は送りません。12時間ごとなら、点検が1回失敗しても、
   送信が止まるのは次の点検が終わるまでの短い間です。
-- `hardshell scan` は、使えない点検ツールがあると終了コード2で終わります。結果は保存され、
-  「一部だけ点検できた」として送ります。
+- 終了コード2には2つの意味があります。
+  - 使えない、または失敗した点検ツールがある: 結果は保存され、「一部だけ点検できた」として
+    送ります。`--scanner all` は全部のツールを指定した扱いなので、入っていないものがあれば
+    これになります。
+  - コマンドの書き方が違う: 点検は始まらず、結果も保存されません。ファイルの時刻を見て、
+    新しい結果ができたか確かめてください。
 
 ## 1. 保存場所を作る
 
@@ -85,11 +107,14 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian send \
 
 | 例 | 内容 |
 |---|---|
-| `hardshell-guardian-scan.service` / `.timer` | 12時間ごとに点検し、結果を `/var/lib/hardshell/` に書く（root で動く） |
+| `hardshell-guardian-scan.service` / `.timer` | 12時間ごとに点検し、結果を `/var/lib/hardshell/` に書く（root で動く。使うのは `system` と `trivy`） |
 | `hardshell-guardian.service` / `.timer` | 15分ごとに、その結果の要約を送る |
 
 自分で定期的に点検しているなら、1組目は要りません。その場合は `hardshell-guardian.service` の
 `ExecStartPre` の2つの元ファイルを、自分の環境に合わせて直してください。
+
+1組目は Trivy を先に入れてから使ってください。入っていなくても止まりませんが、脆弱性は
+「未確認」になります。ほかのツールを使うときは、`ExecStart` の `--scanner` を直してください。
 
 ```bash
 sudo cp operations/systemd/hardshell-guardian{,-scan}.{service,timer} /etc/systemd/system/
@@ -121,7 +146,7 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian status
 | 項目 | 内容 |
 |---|---|
 | 総合判定 | 下の3つの語のどれか |
-| 点検 | 点検時刻、点検の状態、重大度別の件数、悪用情報と照合したかどうか、悪用が確認された件数、失敗した点検ツール名 |
+| 点検 | 点検時刻、点検の状態、重大度別の件数、悪用情報と照合したかどうか、悪用が確認された件数、正常に終わった点検ツール名、失敗した点検ツール名 |
 | 早期警戒 | 対応が要る件数、点検できなかった件数の合計と理由ごとの件数、見つかった製品名（`nginx`、`php`） |
 | 対処記録 | 件数と、直近25件のファイルのSHA-256。記録のフォルダを読めないときは送りません |
 | 自分で決めた名前 | 登録したマシンの名前、公開名 |
@@ -130,11 +155,18 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian status
 
 - 送るのは、数、真偽、時刻、SHA-256、決まった語だけです（自分で決めた名前と認証用のものを除く）。
   理由・ツール名・製品名・重大度の知らない語は `other` に置き換えます。
-- **確かめていない0は送りません。** 点検が途中までのときや、照合していないときの0は、
+- **確かめていない0は送りません。** 脆弱性を調べるツール（`trivy`、`grype`、`trivy-image`）が
+  1つも正常に終わっていないとき、点検が途中までのとき、照合していないときの0は、
   「未確認」（`null`）として送ります。1件以上見つかっていれば、その件数を送ります。このときの
   意味は「少なくともこの件数」です。
-- 点検の状態は、`complete`（全部終わった）、`partial`（一部が失敗したか使えなかった）、
-  `unverified`（記録からは分からない）のどれかです。
+- 「悪用情報と照合した」とするのは、脆弱性を調べるツールが正常に終わり、見つかった脆弱性の全部を
+  照合できたときだけです。GHSA 番号しかないものは、一覧が CVE 番号だけなので照合できません。
+- 点検の状態は、`complete`（指定したツールが全部終わった）、`partial`（一部が失敗したか、
+  使えなかったか、範囲の一部しか調べられなかった）、`unverified`（何かを調べた記録がない）の
+  どれかです。`complete` は、指定しなかったツールのことは言っていません。何を調べた結果かは、
+  正常に終わった点検ツール名で分かります。
+- 調べる対象がなかったツール（コンテナが1つもないときの `trivy-image` など）は、正常に終わったものにも
+  失敗したものにも入れません。
 - 設定の `allowlist` で除いた項目は点検結果に残らないので、件数にも入りません。
 - 脆弱性の番号や説明、ファイルの場所、パッケージ名、コンテナ名、ホスト名は送りません。
 - 通信なので、送信元のIPアドレスは接続先に伝わります。
@@ -148,8 +180,8 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian status
 | 値 | 意味 |
 |---|---|
 | `attention_required` | 重大（critical）、悪用が確認されたもの、対応が必要な警戒のどれかがある |
-| `partial_verified` | 上はないが、点検できなかった部分や、判断できていない警戒がある。悪用情報と照合していないときも、これになる |
-| `verified` | 上のどれもなく、点検と、悪用情報との照合が全部終わっている |
+| `partial_verified` | 上はないが、点検できなかった部分や、判断できていない警戒がある。脆弱性を調べるツールが動いていないときや、悪用情報と照合していないときも、これになる |
+| `verified` | 上のどれもなく、脆弱性を含む点検と、悪用情報との照合が全部終わっている |
 
 `verified` でも、high 以下の件数は0とは限りません。件数も一緒に見てください。
 
@@ -167,9 +199,12 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian status
 | コード | 意味 | 対処 |
 |---|---|---|
 | 0 | 成功 | なし |
-| 1 | 一時的な失敗（通信、混雑、サーバー側の障害、保存先の空き不足） | 次の回が最新の結果を送ります。失敗した分をためて送ることはしません |
-| 2 | 対応が必要（解約・期限切れ、台数の上限、公開名が使用済み、設定や権限） | 表示された文に従ってください |
+| 1 | 一時的な失敗（通信、混雑、サーバー側の障害、保存先の空き不足、ほかの `guardian` コマンドが実行中） | 次の回が最新の結果を送ります。失敗した分をためて送ることはしません |
+| 2 | 対応が必要（解約・期限切れ、台数の上限、公開名が使用済み、設定や権限、コマンドの書き方の誤り） | 表示された文に従ってください |
 | 3 | 点検結果がない、壊れている、24時間より古い | 点検をやり直してください。何も送りません |
+
+コマンドの書き方が違うときは、書いた内容を画面に出しません。キーを誤って書いたときに、記録に
+残さないためです。
 
 登録の更新だけに失敗したときは、今の登録が有効な間は送信を続け、注意を表示します。
 
@@ -177,8 +212,13 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian status
 
 ```bash
 sudo systemctl disable --now hardshell-guardian.timer hardshell-guardian-scan.timer
+sudo systemctl stop hardshell-guardian.service hardshell-guardian-scan.service
 sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian deactivate
 ```
+
+2行目は、いま動いている送信と点検を止めます（1行目は次の回を止めるだけです）。
+手で実行した送信と重なったときは、`deactivate` はその終わりを最大30秒待ってから消します。
+待っても終わらないときは、何も消さずに終了コード1で止まるので、もう一度実行してください。
 
 `deactivate` は、このマシンに保存したキー、認証用の文字列、送信の記録を消します。通信はしません。
 同じフォルダにある、ほかのファイルには触れません。登録に使った元のキーのファイルは、自分で消してください。
