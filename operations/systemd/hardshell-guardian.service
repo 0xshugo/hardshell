@@ -14,7 +14,8 @@ UMask=0077
 TimeoutStartSec=60
 Nice=10
 CPUQuota=20%
-MemoryMax=256M
+# A report may have tens of thousands of findings; the copies below count too.
+MemoryMax=1G
 TasksMax=32
 
 # Adjust these two source paths to where your scan and watch jobs write their reports.

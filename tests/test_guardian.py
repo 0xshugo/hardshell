@@ -1192,6 +1192,61 @@ def test_bad_report_is_not_sent(registered, which, problem):
     assert registered.saved()["last_success"] is None
 
 
+def many_findings(count):
+    return [
+        {
+            "id": f"CVE-2026-{number}",
+            "scanner": "trivy",
+            "severity": "critical" if number == 0 else "low",
+            "title": "t",
+            "description": "d" * 1_200,
+            "affected": "a",
+            "in_cisa_kev": number == 0,
+            "metadata": {"severity_unknown": True} if number == 1 else {},
+        }
+        for number in range(count)
+    ]
+
+
+def test_the_report_of_an_ordinary_server_with_kernel_headers_is_sent(registered):
+    """More than 30,000 findings, about 40 MB: the size seen on an up-to-date Ubuntu 24.04."""
+    findings = many_findings(31_619)
+    registered.scan.write_text(json.dumps(clean_scan() | {"findings": findings}))
+    assert registered.scan.stat().st_size > 40_000_000
+    result = registered.send()
+    assert result.exit_code == 0, result.output
+    [body] = registered.server.bodies()
+    assert body["posture_summary"]["payload"]["scan"]["kev_open"] == 1
+    assert body["posture_summary"]["payload"]["scan"]["counts"]["critical"] == 1
+    assert body["posture_summary"]["payload"]["scan"]["counts"]["low"] == 31_617
+    assert body["posture_summary"]["payload"]["scan"]["counts"]["high"] is None  # one unknown
+
+
+def test_reading_keeps_only_what_is_counted(tmp_path):
+    path = tmp_path / "scan.json"
+    path.write_text(json.dumps(clean_scan() | {"findings": many_findings(2)}))
+    assert guardian._read_report(path, "--scan")["findings"] == [
+        {"severity": "critical", "in_cisa_kev": True, "metadata": {}},
+        {"severity": "low", "in_cisa_kev": False, "metadata": {"severity_unknown": True}},
+    ]
+
+
+@pytest.mark.parametrize("which", ["scan", "warning"])
+def test_a_too_large_report_says_so(registered, monkeypatch, which):
+    path = getattr(registered, which)
+    monkeypatch.setattr(
+        guardian,
+        "MAX_REPORT_BYTES",
+        max(p.stat().st_size for p in (registered.scan, registered.warning)),
+    )
+    path.write_text(path.read_text() + " " * 4_000)
+    result = registered.send()
+    assert result.exit_code == 3
+    assert "too large" in result.output
+    assert str(path) not in result.output
+    assert registered.server.requests == []
+
+
 def test_a_pipe_as_report_does_not_hang(registered):
     registered.scan.unlink()
     os.mkfifo(registered.scan)

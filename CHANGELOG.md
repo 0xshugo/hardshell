@@ -14,7 +14,7 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   times and digests, and an unknown word becomes `other`. `send --dry-run` prints everything that
   would be sent without using the network. The licence key is read from a private file or standard
   input, never from an argument; the destination is fixed and redirects are refused. Exit codes:
-  1 temporary, 2 action needed, 3 report missing, broken or older than 24 hours. A zero is sent
+  1 temporary, 2 action needed, 3 report missing, broken, older than 24 hours or over 128 MB. A zero is sent
   only when it was verified: unless `trivy` or `grype` finished checking the OS packages of the
   host, after an incomplete scan, with a vulnerability of unknown severity, or without matching
   against CISA KEV, it is sent as `null` ("not verified"), and `completed_scanners` names what

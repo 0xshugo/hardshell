@@ -45,7 +45,8 @@ STALE_AFTER_SECONDS = INTERVAL_SECONDS * 2 + 60
 TIMEOUT_SECONDS = 10.0
 LOCK_WAIT_SECONDS = 30.0  # longer than the two requests of one send
 MAX_RESPONSE_BYTES = 64 * 1024
-MAX_REPORT_BYTES = 32 * 1024 * 1024
+# An ordinary Ubuntu server with kernel headers has more than 30,000 findings (about 40 MB).
+MAX_REPORT_BYTES = 128 * 1024 * 1024
 MAX_REPORT_AGE_SECONDS = 24 * 3600
 MAX_CLOCK_SKEW_SECONDS = 300
 TOKEN_MARGIN_SECONDS = 60
@@ -157,6 +158,13 @@ def _known(value: object, vocabulary: frozenset[str]) -> str:
     return value if isinstance(value, str) and value in vocabulary else OTHER
 
 
+def _drop_finding_text(item: dict) -> dict:
+    """Keep only what the summary counts, so that a large report needs little memory."""
+    if not {"id", "scanner", "severity"} <= item.keys():
+        return item
+    return {key: item[key] for key in ("severity", "in_cisa_kev", "metadata") if key in item}
+
+
 def _read_report(path: Path, option: str) -> dict:
     """Read one report. Only a regular file of a sane size; messages never name the path."""
     try:
@@ -166,8 +174,8 @@ def _read_report(path: Path, option: str) -> dict:
                 raise ValueError
             raw = handle.read(MAX_REPORT_BYTES + 1)
         if len(raw) > MAX_REPORT_BYTES:
-            raise ValueError
-        data = json.loads(raw)
+            raise GuardianError(f"the {option} file is too large; nothing was sent", EXIT_REPORT)
+        data = json.loads(raw, object_hook=_drop_finding_text)
         if not isinstance(data, dict):
             raise ValueError
     except (OSError, ValueError, RecursionError):
