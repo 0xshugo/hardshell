@@ -28,6 +28,7 @@ from hardshell.scanners import SCANNER_CLASSES
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = "HS-SOLO-ABCD-EFGH-JKLM-NPQR"
+OTHER_KEY = "HS-SOLO-WXYZ-WXYZ-WXYZ-WXYZ"
 MARK = "ZZmarkerZZ"
 START = 1_900_000_000
 DAY = 86400
@@ -111,9 +112,9 @@ class FakeServer:
         if node not in self.machines:
             return httpx.Response(403, json={"error": "node_not_activated"})
         reserved = self.beats.get(node, {}).get("slug")
-        slug = body.get("public_slug") or reserved
-        if node in self.unpublished:
-            slug = reserved
+        slug = reserved  # only publish changes a name that is there
+        if slug is None and node not in self.unpublished:
+            slug = body.get("public_slug")
         if slug and self.slugs.setdefault(slug, node) != node:
             return httpx.Response(409, json={"error": "slug_already_claimed"})
         self.beats[node] = {
@@ -1567,6 +1568,42 @@ def test_send_follows_a_page_unpublished_elsewhere(public):
     assert public.saved()["unpublished"] is False
 
 
+def test_nothing_reads_as_public_while_the_page_is_unpublished(public):
+    before = public.run("status").output
+    assert PAGE in before and "as of the last answer from the server" in before
+
+    def shown(*results):
+        text = "".join(result.output for result in results)
+        assert "Trust page: unpublished" in text
+        assert PAGE not in text and "a published page" not in text
+
+    # Taken down from another machine: the next send learns it, and status follows.
+    public.server.unpublished.add("web-01")
+    shown(public.send(), public.run("status"))
+    # Taken down here, with and without an old --slug in the timer, also long after the last send.
+    public.server.unpublished.clear()
+    public.send()
+    assert public.run("unpublish").exit_code == 0
+    shown(public.run("status"))
+    shown(public.send())
+    shown(public.send("--slug", "my-server"))
+    state = public.saved()
+    state["last_success"] -= 2 * 3600
+    (public.state / "state.json").write_text(json.dumps(state))
+    late = public.run("status")
+    shown(late)
+    assert "more than 61 minutes ago)" in late.output
+
+
+def test_a_name_without_a_page_is_not_shown_as_a_page(public):
+    public.run("unpublish")
+    public.server.unpublished.clear()  # allowed again elsewhere, after the name was lost
+    public.server.beats["web-01"]["slug"] = None
+    result = public.send()
+    assert "Trust page: none" in result.output and PAGE not in result.output
+    assert "Trust page: none" in public.run("status").output
+
+
 def test_an_older_state_file_means_published(public):
     state = public.saved()
     del state["unpublished"]
@@ -1719,6 +1756,37 @@ def test_an_unclear_check_is_not_called_hidden(public, seen):
     assert public.saved()["unpublished"] is True
 
 
+@pytest.mark.parametrize("command", ["unpublish", "deactivate"])
+@pytest.mark.parametrize("gone_first", [True, False])
+def test_one_address_gone_and_the_other_unreachable_is_unclear(public, command, gone_first):
+    status = {"unpublish": "unpublished", "deactivate": "deactivated"}[command]
+    answer = {"status": status, "reserved_slug": "my-server", "page": "unpublished"}
+    pair = [httpx.Response(404, json={"error": "not_found"}), httpx.ConnectError("x")]
+    if not gone_first:
+        pair.reverse()
+    public.server.answers = [httpx.Response(200, json=answer), *pair, *pair]
+    result = public.run(command)
+    assert result.exit_code == 1
+    assert "accepted the change" in result.stderr and "could not be checked" in result.stderr
+    assert "no longer" not in result.output
+    assert public.server.answers == []  # both addresses were asked, twice
+
+
+@pytest.mark.parametrize(
+    ("problem", "text"),
+    [(KeyboardInterrupt(), "not checked to the end"), (RuntimeError(MARK), "RuntimeError")],
+)
+def test_a_check_that_breaks_off_says_what_is_known(public, monkeypatch, problem, text):
+    def fail(slug):
+        raise problem
+
+    monkeypatch.setattr(guardian, "_page_shown", fail)
+    result = public.run("unpublish")
+    assert result.exit_code == 1
+    assert "accepted the change" in result.stderr and text in result.stderr
+    assert PAGE in result.stderr and MARK not in result.output
+
+
 def test_only_the_html_page_hidden_is_not_enough(public):
     done = httpx.Response(200, json={"status": "unpublished", "reserved_slug": "my-server"})
     gone = httpx.Response(404, json={"error": "not_found"})
@@ -1730,7 +1798,7 @@ def test_a_machine_without_a_page_can_stop_too(registered):
     for command in ("unpublish", "deactivate"):
         result = registered.run(command)
         assert result.exit_code == 0
-        assert "No public name is stored here" in result.output
+        assert "No address was checked" in result.output
     assert stored_files(registered) == {}
 
 
@@ -1746,22 +1814,163 @@ def test_a_full_disk_does_not_hide_what_the_server_did(public, monkeypatch, fail
     assert text in result.stderr
 
 
-@pytest.mark.parametrize("problem", ["empty", "damaged", "open"])
-def test_deactivate_without_a_usable_key_deletes_nothing(public, problem):
-    path = public.state / "registration.json"
-    if problem == "empty":
+def spoil(machine, problem):
+    path = machine.state / "registration.json"
+    if problem == "missing":
         path.unlink()
     elif problem == "damaged":
         path.write_text(MARK)
     else:
         path.chmod(0o644)
+
+
+@pytest.mark.parametrize("command", ["unpublish", "deactivate"])
+@pytest.mark.parametrize("problem", ["missing", "damaged", "open"])
+def test_without_a_usable_registration_the_page_counts_as_public(public, command, problem):
+    spoil(public, problem)
     before = stored_files(public)
-    result = public.run("deactivate")
+    public.server.cancelled = True  # activate would not help any more
+    result = public.run(command)
     assert result.exit_code == 2
-    assert "STILL PUBLIC" in result.output and "--local-only" in result.output
+    assert "NOT DONE" in result.stderr and "STILL PUBLIC" in result.stderr
+    assert "activate" not in result.output.replace("deactivate", "")
+    assert ("--local-only" in result.stderr) is (command == "deactivate")
     assert MARK not in result.output
     assert stored_files(public) == before
     assert public.server.requests == []
+
+    # what the text says to do works, also after the contract has ended
+    assert "guardian deactivate --node-id <machine name> --key-file -" in result.stderr
+    result = public.run("deactivate", "--node-id", "web-01", "--key-file", "-", stdin=KEY)
+    assert result.exit_code == 0, result.output
+    assert public.server.page("my-server") is None
+    assert stored_files(public) == before and "--local-only" in result.output
+
+
+@pytest.mark.parametrize("command", ["unpublish", "deactivate"])
+def test_without_the_state_directory_the_page_counts_as_public(public, monkeypatch, command):
+    monkeypatch.setattr(guardian, "STATE_DIR", public.home / "none")
+    result = public.run(command)
+    assert result.exit_code == 2
+    assert "does not exist; create it" in result.stderr
+    assert "STILL PUBLIC" in result.stderr and "--node-id" in result.stderr
+
+
+STOPS = [["unpublish"], ["deactivate"], ["deactivate", "--node-id", "web-01", "--key-file", "-"]]
+
+
+@pytest.mark.parametrize("command", STOPS)
+def test_waiting_for_another_command_says_the_page_is_public(public, monkeypatch, command):
+    monkeypatch.setattr(guardian, "LOCK_WAIT_SECONDS", 0.1)
+    before = stored_files(public)
+    with guardian.open_store():
+        result = public.run(*command, stdin=KEY)
+    assert result.exit_code == 1
+    assert "still running" in result.stderr and "STILL PUBLIC" in result.stderr
+    assert f"Run hardshell guardian {command[0]} again" in result.stderr
+    assert stored_files(public) == before and public.server.requests == []
+
+
+BREAKS = [(KeyboardInterrupt(), "interrupted"), (RuntimeError(MARK), "RuntimeError")]
+
+
+@pytest.mark.parametrize("command", STOPS)
+@pytest.mark.parametrize("place", ["_lock", "_request"])
+@pytest.mark.parametrize(("problem", "text"), BREAKS)
+def test_breaking_off_says_the_page_is_public(public, monkeypatch, command, place, problem, text):
+    def fail(*_):
+        raise problem
+
+    before = stored_files(public)
+    with monkeypatch.context() as patch:
+        patch.setattr(guardian, place, fail)
+        result = public.run(*command, stdin=KEY)
+    assert result.exit_code == 1
+    assert text in result.stderr and "STILL PUBLIC" in result.stderr
+    assert (PAGE in result.stderr) is (place == "_request")
+    assert MARK not in result.output and KEY not in result.output
+    assert stored_files(public) == before
+    assert public.run(*command, stdin=KEY).exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("command", "place", "advice"),
+    [("unpublish", "save_state", "unpublish again"), ("deactivate", "purge", "--local-only")],
+)
+@pytest.mark.parametrize(("problem", "text"), BREAKS)
+def test_breaking_off_after_the_answer(public, monkeypatch, command, place, advice, problem, text):
+    def fail(*_):
+        raise problem
+
+    with monkeypatch.context() as patch:
+        patch.setattr(guardian.Store, place, fail)
+        result = public.run(command)
+    assert result.exit_code == 1
+    assert "unpublished" in result.stderr and "STILL PUBLIC" not in result.stderr
+    assert text in result.stderr and advice in result.stderr
+    assert MARK not in result.output
+    again = [command, "--local-only"] if command == "deactivate" else [command]
+    assert public.run(*again).exit_code == 0
+    assert public.server.page("my-server") is None
+
+
+def test_a_reissued_key_is_told_how_to_stop(public):
+    public.server.answers = [httpx.Response(403, json={"error": "invalid_license_key"})]
+    result = public.run("unpublish")
+    assert "STILL PUBLIC" in result.stderr and "--node-id" in result.stderr
+
+
+@pytest.mark.parametrize("same_key", [True, False])
+def test_deactivate_by_name_deletes_only_with_the_same_key(public, same_key):
+    path = public.state / "registration.json"
+    if not same_key:  # registered here under another licence, or before the key was reissued
+        path.write_text(path.read_text().replace(KEY, OTHER_KEY))
+    before = stored_files(public)
+    result = public.run("deactivate", "--node-id", "web-01", "--key-file", "-", stdin=KEY)
+    assert result.exit_code == 0, result.output
+    assert KEY not in result.output and OTHER_KEY not in result.output
+    assert "web-01" not in public.server.machines
+    if same_key:
+        assert stored_files(public) == {} and f"Checked: {PAGE}" in result.output
+        return
+    assert stored_files(public) == before
+    assert "with another licence key" in result.output and "still active" in result.output
+    assert "deactivate --local-only" in result.output
+    # the name stored here may be the other licence's: neither asked nor shown
+    assert PAGE not in result.output
+    assert [request.method for request in public.server.requests] == ["POST"]
+
+
+def test_a_refused_removal_by_name_with_another_key_shows_no_foreign_page(public):
+    before = stored_files(public)
+    result = public.run("deactivate", "--node-id", "web-01", "--key-file", "-", stdin=OTHER_KEY)
+    assert result.exit_code == 2
+    assert "STILL PUBLIC" in result.stderr and PAGE not in result.output
+    assert KEY not in result.output and OTHER_KEY not in result.output
+    assert stored_files(public) == before
+
+
+def test_an_old_slug_in_a_timer_does_not_rename(public):
+    assert public.run("publish", "--slug", "new-name").exit_code == 0
+    result = public.send("--slug", "my-server")
+    assert result.exit_code == 0
+    assert "Trust page: https://hardshell.aoifuture.com/trust/new-name" in result.stdout
+    assert "publish --slug" in result.stderr
+    assert public.saved()["slug"] == "new-name"
+    assert "note" not in public.send("--slug", "new-name").stderr
+
+
+def test_a_name_that_is_no_longer_reserved_is_forgotten(public):
+    answer = {"status": "unpublished", "changed": False, "reserved_slug": None}
+    public.server.answers = [httpx.Response(200, json=answer)]
+    result = public.run("unpublish")
+    assert result.exit_code == 0, result.output
+    assert "my-server is no longer reserved" in result.output
+    assert "choose another" in result.output and "publish --slug <public name>" in result.output
+    assert "stays reserved" not in result.output
+    assert "publish --slug <public name>" in result.output
+    assert len(public.server.requests) == 1  # another machine's page may be there: not checked
+    assert public.saved()["slug"] is None and public.saved()["unpublished"] is True
 
 
 def test_deactivate_by_name_after_the_files_are_gone(public):

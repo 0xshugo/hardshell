@@ -1937,7 +1937,10 @@ def _run_guardian_page(action, *, public: bool) -> None:
         typer.echo("Checking the public address (up to 80 seconds) ...")
         typer.echo(_run_guardian(lambda: guardian.check_page(slug, public)))
     elif not public:
-        typer.echo("No public name is stored here. If you published a page, open its address.")
+        typer.echo(
+            "No address was checked: the public name is not known here. "
+            "If you published a page, open its address."
+        )
 
 
 @guardian_app.command("unpublish")

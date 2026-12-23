@@ -15,7 +15,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   the server confirmed it; before, it only deleted the local files, which is now
   `deactivate --local-only`. `--node-id` with `--key-file` does it for a machine whose files are gone.
   When the server cannot be reached or refuses, the key is kept and the output says that the page must
-  be taken as still public. Each command then opens the public address and reports what it saw.
+  be taken as still public, also when the registration file is missing or damaged and when the
+  command is interrupted. Local files are deleted only when both the name and the key match. Only
+  `publish --slug` changes the public name; `send --slug` sets the first one and says so afterwards.
+  Each command then opens the public address and reports what it saw.
 - **`hardshell guardian activate / send / status / deactivate`** (2026-12-23): the client of the paid version.
   It registers a machine, sends a posture summary and publishes a trust page. The scan report
   itself is never sent: the summary is built from counts, fixed-vocabulary words, normalised

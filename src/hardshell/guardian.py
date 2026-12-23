@@ -151,6 +151,15 @@ class GuardianError(Exception):
         self.exit_code = exit_code
 
 
+class NotRegisteredError(GuardianError):
+    """There is no registration here, or its file is damaged."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "this machine is not registered; run hardshell guardian activate", EXIT_ACTION
+        )
+
+
 def _now() -> int:
     return int(time.time())
 
@@ -456,9 +465,7 @@ class Store:
             and _count(data.get("refresh_after"))
             and _count(data.get("expires_at"))
         ):
-            raise GuardianError(
-                "this machine is not registered; run hardshell guardian activate", EXIT_ACTION
-            )
+            raise NotRegisteredError
         return Registration(key, token, node_id, data["refresh_after"], data["expires_at"])
 
     def save_state(self, state: State) -> None:
@@ -762,6 +769,12 @@ _STILL_UNPUBLISHED = (
 )
 
 
+_NAME_KEPT = (
+    "--slug does not change the name of a page that already has one; to change it run "
+    "hardshell guardian publish --slug <public name>, and correct --slug where send is started"
+)
+
+
 def _slug_in(answer: dict, name: str) -> str | None:
     slug = answer.get(name)
     return slug if isinstance(slug, str) and _SLUG.fullmatch(slug) else None
@@ -869,21 +882,33 @@ def send(
             state.unpublished = True
         else:
             state.slug = _slug_in(answer, "public_slug") or sent_slug or state.slug
+            if page == "none":
+                state.slug = None  # a name kept here from before has no page
             if page in ("published", "none"):
                 state.unpublished = False
+            if slug is not None and state.slug != slug:
+                notes.append(_NAME_KEPT)
         state.last_success = _now()
         store.save_state(state)
     lines = [f"Sent at {_format_time(state.last_success)}.", _page_line(state)]
     return lines, [*notes, note] if note else notes
 
 
+def _how_to_publish(slug: str | None) -> str:
+    return "publish" if slug else "publish --slug <public name>"
+
+
 def _page_line(state: State) -> str:
     if state.unpublished:
         name = f"the public name {state.slug} stays reserved; " if state.slug else ""
-        return f"Trust page: unpublished ({name}guardian publish shows it again)"
+        return f"Trust page: unpublished ({name}guardian {_how_to_publish(state.slug)} shows it)"
     if state.slug is None:
         return "Trust page: none (set a public name with send --slug)"
     return f"Trust page: {_page_url(state.slug)}"
+
+
+# status asks nobody, and the page may have been taken down from another machine since.
+_NOT_ASKED = " (as of the last answer from the server; open it to see whether it is public now)"
 
 
 def status() -> list[str]:
@@ -896,15 +921,17 @@ def status() -> list[str]:
         f"Machine: {registration.node_id}",
         f"Registration valid until: {_format_time(registration.expires_at)}{expired}",
     ]
+    has_page = not state.unpublished and state.slug is not None
     if state.last_success is None:
         lines.append("Last successful send: never")
     else:
         late = now - state.last_success > STALE_AFTER_SECONDS
+        stale = "; a published page shows it as stale" if has_page else ""
         lines.append(
             f"Last successful send: {_format_time(state.last_success)}"
-            + (" (more than 61 minutes ago; a published page shows it as stale)" if late else "")
+            + (f" (more than 61 minutes ago{stale})" if late else "")
         )
-    return [*lines, _page_line(state)]
+    return [*lines, _page_line(state) + (_NOT_ASKED if has_page else "")]
 
 
 def _still_public(slug: str | None) -> str:
@@ -912,21 +939,86 @@ def _still_public(slug: str | None) -> str:
     return f"{page} must be taken as STILL PUBLIC."
 
 
-def _stop(path: str, key: str, node_id: str, slug: str | None, command: str) -> dict:
-    """Ask the server to take the page down. Without a clear yes, say that it is still public:
-    a lost answer also means that nobody knows."""
+@dataclass
+class _Progress:
+    """How far a command that takes the page down has come, for the text of a failure."""
+
+    slug: str | None = None
+    registered: bool = False  # the registration stored here is the one in use
+    done: str | None = None  # what the server confirmed
+    hint: str | None = None  # one more thing to know if it fails here
+
+
+_LOCAL_ONLY = "hardshell guardian deactivate --local-only"
+_BY_NAME = (
+    "With the licence key and the machine name it can still be taken down, also after the "
+    "contract has ended; this removes the registration too: hardshell guardian deactivate "
+    "--node-id <machine name> --key-file -"
+)
+
+
+@contextmanager
+def _taking_down(command: str, by_name: bool = False):
+    """Until the server gave a clear yes, every way out (a refusal, a lost answer, a wait for
+    another command, a defect, Ctrl-C) says that the page must be taken as still public."""
+    progress = _Progress()
+    code = EXIT_RETRY
     try:
-        return _post(path, {"license_key": key, "node_id": node_id})
+        yield progress
+        return
     except GuardianError as error:
+        if progress.done:
+            raise
         code, reason = error.exit_code, str(error)
-    if reason == _REFUSALS["node_not_activated"]:
-        reason = "the server has no registration with this licence key and machine name"
-    again = f" Run hardshell guardian {command} again." if code == EXIT_RETRY else ""
-    raise GuardianError(
-        f"NOT DONE: {reason}. {_still_public(slug)} "
-        f"The key and registration on this machine were kept.{again}",
-        code,
-    )
+    except KeyboardInterrupt:
+        reason = "the command was interrupted"
+    except Exception as error:
+        reason = f"unexpected failure ({type(error).__name__})"
+    if progress.done:
+        text = [f"{progress.done}, but {reason}."]
+        if command == "unpublish":
+            text.append("Run hardshell guardian unpublish again.")
+        elif progress.registered:
+            text.append(f"Files may be left here; delete them with: {_LOCAL_ONLY}")
+        raise GuardianError(" ".join(text), code)
+    text = [f"NOT DONE: {reason}.", _still_public(progress.slug)]
+    if progress.registered:
+        text.append("The key and registration on this machine were kept.")
+    else:
+        text.append("Nothing was deleted from this machine.")
+    if code == EXIT_RETRY:
+        text.append(f"Run hardshell guardian {command} again.")
+    elif not by_name and (not progress.registered or reason == _REFUSALS["invalid_license_key"]):
+        text.append(_BY_NAME)
+    if progress.hint:
+        text.append(progress.hint)
+    raise GuardianError(" ".join(text), code)
+
+
+def _own_registration(store: Store) -> Registration:
+    try:
+        return store.registration()
+    except NotRegisteredError:
+        raise GuardianError(
+            "there is no usable registration on this machine, so the server was not asked",
+            EXIT_ACTION,
+        ) from None
+
+
+def _stop(path: str, key: str, node_id: str, status: str) -> dict:
+    """Ask the server to take the page down."""
+    try:
+        answer = _post(path, {"license_key": key, "node_id": node_id})
+    except GuardianError as error:
+        if str(error) != _REFUSALS["node_not_activated"]:
+            raise
+        raise GuardianError(
+            "the server has no registration with this licence key and machine name",
+            error.exit_code,
+        ) from None
+    if answer.get("status") != status:
+        raise GuardianError("the server's answer was not understood", EXIT_RETRY)
+    return answer
 
 
 def _save_after(store: Store, state: State, done: str) -> None:
@@ -939,24 +1031,31 @@ def _save_after(store: Store, state: State, done: str) -> None:
 
 def unpublish() -> tuple[list[str], str | None]:
     """Take the trust page down and keep the registration. Returns (lines, public name)."""
-    with open_store() as store:
-        registration = store.registration()
+    with _taking_down("unpublish") as progress, open_store() as store:
+        registration = _own_registration(store)
+        progress.registered = True
         state = store.state(registration.node_id)
-        answer = _stop(
-            UNPUBLISH_PATH, registration.key, registration.node_id, state.slug, "unpublish"
-        )
-        if answer.get("status") != "unpublished":
-            raise GuardianError(
-                f"the server's answer was not understood. {_still_public(state.slug)}", EXIT_RETRY
-            )
-        state.slug = _slug_in(answer, "reserved_slug") or state.slug
+        progress.slug = state.slug
+        answer = _stop(UNPUBLISH_PATH, registration.key, registration.node_id, "unpublished")
+        progress.done = "the server unpublished the trust page"
+        # Without a reserved name the old address is not this machine's any more: another one may
+        # have a page there, so it is neither kept nor checked.
+        state.slug = _slug_in(answer, "reserved_slug")
         state.unpublished = True
-        _save_after(store, state, "the server unpublished the trust page")
-    name = f" The public name {state.slug} stays reserved for you." if state.slug else ""
+        _save_after(store, state, progress.done)
+    lines = [f"The server unpublished the trust page of {registration.node_id}."]
+    if state.slug:
+        lines[0] += f" The public name {state.slug} stays reserved for you."
+    elif progress.slug:
+        lines.append(
+            f"The public name {progress.slug} is no longer reserved for you; its address may show "
+            "the page of another machine. Give a public name when you publish again; if this one "
+            "is taken, choose another."
+        )
     return [
-        f"The server unpublished the trust page of {registration.node_id}.{name}",
+        *lines,
         "This machine stays registered, and sending goes on without a page.",
-        "To show the page again: hardshell guardian publish",
+        f"To show the page again: hardshell guardian {_how_to_publish(state.slug)}",
     ], state.slug
 
 
@@ -1008,56 +1107,82 @@ def deactivate(
     deleted before the server said yes: without the key nobody could take the page down.
     Returns (lines, public name if known).
     """
-    if (node_id is None) != (key_source is None):
-        raise GuardianError("--node-id and --key-file go together", EXIT_ACTION)
-    key = None
-    if node_id is not None:
-        if not _NODE_ID.fullmatch(node_id) or _LICENSE_KEY.fullmatch(node_id):
-            raise GuardianError("--node-id must be the name of a registered machine", EXIT_ACTION)
-        key = read_license_key(key_source)
-    with open_store() as store:
-        stored = slug = None
+    by_name = node_id is not None or key_source is not None
+    with _taking_down("deactivate", by_name) as progress:
+        key = None
+        if by_name:
+            if node_id is None or key_source is None:
+                raise GuardianError("--node-id and --key-file go together", EXIT_ACTION)
+            if not _NODE_ID.fullmatch(node_id) or _LICENSE_KEY.fullmatch(node_id):
+                raise GuardianError(
+                    "--node-id must be the name of a registered machine", EXIT_ACTION
+                )
+            key = read_license_key(key_source)
+        with open_store() as store:
+            return _deactivate(store, progress, node_id, key)
+
+
+def _deactivate(
+    store: Store, progress: _Progress, node_id: str | None, key: str | None
+) -> tuple[list[str], str | None]:
+    stored = None
+    if node_id is None:
+        progress.hint = (
+            "If deactivate has already succeeded here, there is nothing left to do. "
+            f"To delete files left here: {_LOCAL_ONLY}"
+        )
+        stored = _own_registration(store)
+        progress.hint = None
+        node_id, key = stored.node_id, stored.key
+    else:
         try:
             stored = store.registration()
-            slug = store.state(node_id or stored.node_id).slug
         except GuardianError:
             pass  # damaged files do not stop a removal with a name and a key
-        if node_id is None:
-            if stored is None:
-                raise GuardianError(
-                    "NOT DONE: there is no usable registration on this machine, so the server was "
-                    f"not asked and nothing was deleted. {_still_public(None)} Run deactivate "
-                    "with --node-id and --key-file, or with --local-only to delete only what is "
-                    "stored here",
-                    EXIT_ACTION,
-                )
-            node_id, key = stored.node_id, stored.key
-        answer = _stop(DEACTIVATE_PATH, key, node_id, slug, "deactivate")
-        if answer.get("status") != "deactivated":
-            raise GuardianError(
-                f"the server's answer was not understood. {_still_public(slug)} "
-                "The key and registration on this machine were kept",
-                EXIT_RETRY,
-            )
-        if answer.get("page") != "unpublished":
-            raise GuardianError(
-                f"the server removed the registration of {node_id}, but did not say that the page "
-                f"is gone. {_still_public(slug)} The key on this machine was kept",
-                EXIT_ACTION,
-            )
-        lines = [
-            f"The server removed the registration of {node_id} and unpublished its trust page.",
-            "The place in the licence is free again.",
+    # The same name may be registered under two licences. What is stored here, also the public
+    # name, belongs to this removal only if the key is the same too.
+    same_name = stored is not None and stored.node_id == node_id
+    progress.registered = same_name and stored.key == key
+    if progress.registered:
+        try:
+            progress.slug = store.state(node_id).slug
+        except GuardianError:
+            pass
+    answer = _stop(DEACTIVATE_PATH, key, node_id, "deactivated")
+    progress.done = f"the server removed the registration of {node_id}"
+    if answer.get("page") != "unpublished":
+        progress.done += (
+            f", but did not say that the page is gone. {_still_public(progress.slug)} "
+            "Nothing was deleted from this machine"
+        )
+        raise GuardianError(progress.done, EXIT_ACTION)
+    progress.done += " and unpublished its trust page"
+    lines = [
+        f"The server removed the registration of {node_id} and unpublished its trust page.",
+        "The place in the licence is free again.",
+    ]
+    if progress.registered:
+        try:
+            store.purge()
+        except GuardianError as error:
+            raise GuardianError(f"{lines[0]} But {error}", error.exit_code) from None
+        lines.append(_DELETED)
+    elif same_name:
+        lines += [
+            "Nothing was deleted from this machine: it is registered under the same name, but "
+            "with another licence key.",
+            "If that is the old key of this licence (the key was reissued), delete it here with: "
+            + _LOCAL_ONLY,
+            "If it belongs to another licence, that registration and its page are still active.",
         ]
-        if stored is not None and stored.node_id == node_id:
-            try:
-                store.purge()
-            except GuardianError as error:
-                raise GuardianError(f"{lines[0]} But {error}", error.exit_code) from None
-            lines.append(_DELETED)
-        else:
-            lines.append("Nothing was deleted from this machine: its files are not of that name.")
-    return [*lines, _NOT_CANCELLED], slug
+    elif stored is not None:
+        lines.append("Nothing was deleted from this machine: its files are not of that name.")
+    else:
+        lines.append(
+            "Nothing was deleted from this machine: it has no usable registration. If files are "
+            f"left here, delete them with: {_LOCAL_ONLY}"
+        )
+    return [*lines, _NOT_CANCELLED], progress.slug
 
 
 _DELETED = "Deleted from this machine: the licence key, the registration and the send record."
@@ -1112,17 +1237,23 @@ def _page_shown(slug: str) -> bool | None:
 def check_page(slug: str, public: bool) -> str:
     """Open the page as a stranger would, twice if a cache may still hold the old answer.
     Returns what was seen, or raises GuardianError if it is not what the server said."""
-    shown = _page_shown(slug)
-    if shown is not public:
-        time.sleep(PAGE_CACHE_SECONDS)
-        shown = _page_shown(slug)
     url = _page_url(slug)
-    if shown is public:
-        return f"Checked: {url} " + ("can be opened." if public else "can no longer be opened.")
-    if shown is None:
-        seen = "could not be checked"
+    try:
+        shown = _page_shown(slug)
+        if shown is not public:
+            time.sleep(PAGE_CACHE_SECONDS)
+            shown = _page_shown(slug)
+    except KeyboardInterrupt:
+        seen = "was not checked to the end (interrupted)"
+    except Exception as error:
+        seen = f"could not be checked ({type(error).__name__})"
     else:
-        seen = "can STILL be opened" if shown else "cannot be opened yet"
+        if shown is public:
+            return f"Checked: {url} " + ("can be opened." if public else "can no longer be opened.")
+        if shown is None:
+            seen = "could not be checked"
+        else:
+            seen = "can STILL be opened" if shown else "cannot be opened yet"
     raise GuardianError(
         f"the server accepted the change, but {url} {seen}; open it yourself in a few minutes",
         EXIT_RETRY,
