@@ -45,6 +45,10 @@ PHP_LIBRARY = re.compile(r"php[^/]*\.so(?:\.|$)", re.I)  # libphp, mod_php, uwsg
 PHP_SETTINGS = re.compile(r"php[^/]*\.ini", re.I)
 PHP_LINK = re.compile(r"(?:ls|franken)?php(?:dbg)?[\d.]*(?:-(?:fpm|cgi|cli)[\d.]*)?", re.I)
 PHP_PROGRAM = re.compile(r"(?:(?:ls|franken)?php|swoole-cli)", re.I)
+# Small scripts of bpfcc-tools, which Ubuntu 24.04 servers have from the start. They watch a PHP
+# and hold none. A PHP takes megabytes, so one under these names is still found.
+PHP_TRACER = re.compile(r"php(?:calls|flow|stat)-bpfcc")
+PHP_TRACER_MAX_BYTES = 4096
 
 CONTAINERD_LAYERS = "io.containerd.snapshotter.v1.overlayfs"
 
@@ -174,7 +178,7 @@ def _walk_view(pid: Path, seen: set, deadline: float) -> None:
         status = os.stat(start) if start == root else os.lstat(start)
         if stat.S_ISDIR(status.st_mode):
             _walk(start, status, points, seen, deadline)
-        elif _is_php(os.path.basename(start), status.st_mode):
+        elif _is_php(os.path.basename(start), status):
             raise _NotProvenError("PHP was found")
     # When the process ended during the walk, its files merely looked gone.
     if _view(pid) != view:
@@ -212,17 +216,20 @@ def _walk(start: str, status: os.stat_result, points: set, seen: set, deadline: 
                     continue
                 if is_directory:
                     pending.append((entry.path, (found.st_dev, found.st_ino)))
-                elif _is_php(entry.name, found.st_mode):
+                elif _is_php(entry.name, found):
                     raise _NotProvenError("PHP was found")
         if directory not in leading:
             seen.add(key)
 
 
-def _is_php(name: str, mode: int) -> bool:
+def _is_php(name: str, status: os.stat_result) -> bool:
+    mode = status.st_mode
     if stat.S_ISLNK(mode):
         return bool(PHP_LINK.fullmatch(name) or PHP_LIBRARY.search(name))
     if not stat.S_ISREG(mode):
         return False
     if PHP_LIBRARY.search(name) or PHP_SETTINGS.match(name):
         return True
+    if PHP_TRACER.fullmatch(name) and status.st_size <= PHP_TRACER_MAX_BYTES:
+        return False
     return bool(mode & 0o111 and PHP_PROGRAM.match(name))

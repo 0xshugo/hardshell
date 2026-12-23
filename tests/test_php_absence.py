@@ -123,6 +123,37 @@ def test_files_about_php_are_not_php(server):
     assert php_absence.php_is_absent(inventory())
 
 
+TRACERS = ["phpcalls-bpfcc", "phpflow-bpfcc", "phpstat-bpfcc"]
+
+
+def test_the_php_tracers_of_an_ubuntu_server_are_not_php(server):
+    # bpfcc-tools is part of Ubuntu 24.04 Server: three scripts of about 50 bytes.
+    for name in TRACERS:
+        server.put(server.host, f"usr/sbin/{name}")
+        (server.host / "usr/sbin" / name).write_text("#!/bin/bash\n" + "x" * 42)
+    assert php_absence.php_is_absent(inventory())
+
+
+@pytest.mark.parametrize("name", TRACERS)
+def test_a_program_with_the_name_of_a_tracer_counts(server, name):
+    server.put(server.host, f"usr/sbin/{name}")
+    (server.host / "usr/sbin" / name).write_bytes(b"x" * 5000)
+    assert not php_absence.php_is_absent(inventory())
+
+
+@pytest.mark.parametrize("name", ["phpcalls", "phpstat-bpfcc2", "php-bpfcc", "php8.3-bpfcc"])
+def test_a_name_like_that_of_a_tracer_counts(server, name):
+    server.put(server.host, f"usr/sbin/{name}")
+    assert not php_absence.php_is_absent(inventory())
+
+
+def test_php_beside_the_tracers_counts(server):
+    for name in TRACERS:
+        server.put(server.host, f"usr/sbin/{name}")
+    server.put(server.layers, "x/diff/usr/bin/php")
+    assert not php_absence.php_is_absent(inventory())
+
+
 def test_php_in_a_container_that_docker_does_not_show(server):
     pod = server.host.parent / "pod"
     server.put(pod, "usr/bin/php")
