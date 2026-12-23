@@ -79,3 +79,26 @@ def test_a_missing_process_list_is_still_a_gap(monkeypatch, tmp_path):
         ("host", "nginx_runtime_unverified"),
         ("host", "php_runtime_unverified"),
     ]
+
+
+def test_readable_process_with_no_single_version_is_still_a_gap(
+    host_without_web_server, monkeypatch
+):
+    """A readable binary with no or conflicting version markers is not an unreadable one."""
+    start(host_without_web_server, 7, "php-fpm", IN_WEB)
+    monkeypatch.setattr(
+        early_warning,
+        "_running_products",
+        lambda pid, known: ({"php": None} if pid.name == "7" else {}, True),
+    )
+    assert gaps([asset("php", "8.3.1")], {SHOWN: "web"}) == [("web", "php_runtime_unverified")]
+
+
+def test_denied_program_file_marks_the_process_unreadable(tmp_path):
+    proc = tmp_path / "9"
+    proc.mkdir()
+    (proc / "comm").write_text("nginx\n")
+    (proc / "exe").symlink_to(tmp_path / "missing-program")
+    products, readable = early_warning._running_products(proc, {})
+    assert products == {"nginx": None}
+    assert readable is False

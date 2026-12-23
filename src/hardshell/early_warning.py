@@ -724,6 +724,7 @@ class _Sighting(NamedTuple):
     source: str  # "process", "image" or "config"
     version: str | None = None  # of the running program, for "process"
     details: dict | None = None
+    unreadable: bool = False  # "process": the program could not be opened, so no version
 
 
 def _unlinked_sightings(assets: list[dict], sightings: list[_Sighting]) -> list[dict]:
@@ -745,7 +746,7 @@ def _unlinked_sightings(assets: list[dict], sightings: list[_Sighting]) -> list[
             continue
         if seen.source == "process" and seen.version in versions:
             continue
-        if seen.source == "process" and seen.version is None and versions:
+        if seen.source == "process" and seen.unreadable and versions:
             # The process could not be read (another user's process, a container's), and the
             # container has a verified asset of this product: unreadable, not a gap.
             continue
@@ -805,8 +806,13 @@ def _search_program(program: IO[bytes], pattern: re.Pattern[bytes]) -> set[bytes
     return found
 
 
-def _program_version(path: Path, product: str, known: dict) -> str | None:
-    """The version that a running program holds, read from its file. Nothing is executed."""
+def _program_version(
+    path: Path, product: str, known: dict, denied: list | None = None
+) -> str | None:
+    """The version that a running program holds, read from its file. Nothing is executed.
+
+    ``denied`` gets the path when the file could not be opened (not root, another user's
+    process), as opposed to a file that was read and holds no single version."""
     try:
         # Without O_NONBLOCK, a pipe that took the place of the file would block here.
         with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as program:
@@ -820,6 +826,8 @@ def _program_version(path: Path, product: str, known: dict) -> str | None:
                         known[key] = found.pop().decode()
             return known[key]
     except (OSError, ValueError):
+        if denied is not None:
+            denied.append(path)
         return None
 
 
@@ -843,14 +851,15 @@ def _running_products(pid: Path, known: dict) -> tuple[dict[str, str | None], bo
         maps = ""
     except OSError:
         if command in ("apache2", "httpd"):
-            return {"php": None}, True  # its PHP module cannot be ruled out
+            return {"php": None}, False  # its PHP module cannot be ruled out
         maps, readable = "", False
     if any(name.startswith("runsc") for name in names):
         return dict.fromkeys(WEB_PRODUCTS), readable  # gVisor hides what runs inside
 
     products: dict[str, str | None] = {}
+    denied: list = []
     if any(names_product(name, "nginx") for name in names):
-        products["nginx"] = _program_version(pid / "exe", "nginx", known)
+        products["nginx"] = _program_version(pid / "exe", "nginx", known, denied)
     holders = {}  # the files of this process that may hold a PHP
     if any(names_product(name, "php") for name in names):
         holders[""] = pid / "exe"
@@ -861,11 +870,13 @@ def _running_products(pid: Path, known: dict) -> tuple[dict[str, str | None], bo
             holders[path] = pid / "map_files" / f"{start:x}-{end:x}"
     if holders:
         # A program that loads libphp, and an extension of PHP, hold no version of their own.
-        versions = {_program_version(path, "php", known) for path in holders.values()} - {None}
+        versions = {_program_version(path, "php", known, denied) for path in holders.values()} - {
+            None
+        }
         products["php"] = versions.pop() if len(versions) == 1 else None
     if products and _is_zombie(pid):
         return {}, readable
-    return products, readable
+    return products, readable and not denied
 
 
 def _is_zombie(pid: Path) -> bool:
@@ -912,7 +923,11 @@ def _process_sightings(containers: dict[str, str]) -> list[_Sighting]:
             continue
         shown.add(owner)
         for product, version in products.items():
-            sightings.append(_Sighting(containers.get(owner), product, "process", version))
+            sightings.append(
+                _Sighting(
+                    containers.get(owner), product, "process", version, unreadable=not readable
+                )
+            )
     if not listed:
         sightings += [_Sighting(None, product, "process") for product in WEB_PRODUCTS]
     elif complete:
