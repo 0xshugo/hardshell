@@ -527,7 +527,7 @@ tests:
         summary: host-health 収集器が Docker を読めない（ContainerDown / ContainerUnhealthy が盲目）
         description: '収集器が Docker を読めない間、host_container_expected / host_container_health が出ないため
           ContainerDown と ContainerUnhealthy は盲目になる。収集器ユーザーで `id` と `docker ps` を確認し、
-          `systemctl status hardshell-host-health` と journal の理由を見る。 Runbook: docs/ops/monitoring.md#hosthealthdockerunreadable'
+          `systemctl status hardshell-host-health` と journal の理由を見る。stage の時間切れ（遅いだけ）は ここに入らない（HostHealthStageTimingOut）。 Runbook: docs/ops/monitoring.md#hosthealthdockerunreadable'
 # Auto-sync: one abort between good runs stays quiet; repeated aborts warn after 30 minutes,
 # including the gaps while a run is in progress (no sample).
 - interval: 1m
@@ -555,3 +555,76 @@ tests:
       exp_annotations:
         summary: 'hardshell auto-sync has been aborting for 30 minutes'
         description: 'hardshell-auto-sync.service keeps failing, so merged changes are not being deployed. Read the reason with `tail -n 5 /var/log/aoifuture/hardshell-ops.log`; for ABORT_DIRTY_WORKTREE the changed tracked files are listed by `jq .git_dirty_files /var/lib/hardshell-shared/version.json`. Runbook: docs/ops/monitoring.md#hardshellautosyncaborting'
+# Slow stages, listener data gaps and host OOM kills (2026-12-24).
+- interval: 1m
+  input_series:
+  - series: host_health_step_timed_out{job="host_health",step="docker_snapshot"}
+    values: 0x2 1x20
+  - series: host_health_step_timed_out{job="host_health",step="units"}
+    values: 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0
+  - series: host_health_step_timed_out{job="host_health",step="listeners"}
+    values: 1x22
+  alert_rule_test:
+  - eval_time: 16m
+    alertname: HostHealthStageTimingOut
+    exp_alerts: []
+  - eval_time: 18m
+    alertname: HostHealthStageTimingOut
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: host_health
+        step: docker_snapshot
+      exp_annotations:
+        summary: host-health の docker_snapshot ステージが 15 分間ずっと時間切れ
+        description: 'docker_snapshot が毎回予算（HOST_HEALTH_STAGE_BUDGET）を使い切り、その系列が push されていない （docker_snapshot
+          なら ContainerDown / ContainerUnhealthy が盲目）。host_health_step_duration_seconds{step} と host_load1
+          を見て、遅い呼び出しと CPU 制限（unit の CPUQuota）を確認する。 Runbook: docs/ops/monitoring.md#hosthealthstagetimingout'
+- interval: 1m
+  input_series:
+  - series: host_health_listener_data_missing{job="host_health"}
+    values: 0 1 1 0 1 1 0 0 1 1 1 1 1
+  alert_rule_test:
+  - eval_time: 7m
+    alertname: HostHealthListenerDataMissing
+    exp_alerts: []
+  - eval_time: 9m
+    alertname: HostHealthListenerDataMissing
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: HostHealthListenerDataMissing
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: host_health
+      exp_annotations:
+        summary: host-health が 3 回続けて listener を読めていない（公開ポートの検知が欠けている）
+        description: 'host_public_listener が出ていないので PublicListenerNew / PublicListenerUnexpected は盲目。
+          host_health_listeners_readable（0 = ss 失敗、欠落 = 時間切れ）と host_health_step_timed_out{step="listeners"}
+          で理由を分け、収集器ユーザーで `ss -ltnHp` を確認する。 Runbook: docs/ops/monitoring.md#hosthealthlistenerdatamissing'
+- interval: 1m
+  input_series:
+  - series: host_health_oom_kills_total{job="host_health"}
+    values: 1x10 2x30 0x20
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: HostOOMKill
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: HostOOMKill
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: host_health
+      exp_annotations:
+        summary: the kernel OOM-killed a process on the host in the last 15 minutes
+        description: '/proc/vmstat oom_kill increased. Find the victim and its cgroup with `journalctl
+          -k --since -1h | grep -iE ''oom|killed process''` (Shugo) and check container memory limits
+          and host_memory_available_ratio. OrcaServerOOMKill also fires when it was inside orca-server.service.
+          Runbook: docs/ops/monitoring.md#hostoomkill'
+  - eval_time: 35m
+    alertname: HostOOMKill
+    exp_alerts: []
+  - eval_time: 55m
+    alertname: HostOOMKill
+    exp_alerts: []

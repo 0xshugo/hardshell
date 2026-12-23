@@ -44,14 +44,14 @@ Alertmanager は `severity` ラベルだけでルーティングする。これ�
 |---|---|---|
 | hardshell watch（25 分ごと） | `hardshell_watch_last_run_timestamp`, `hardshell_watch_cases_total{status}`（`actionable` / `potentially_affected` / `needs_evidence` / `not_affected`。`not_affected` はディストリ版 nginx で trivy-image が修正済みと示した case: `weekly-ops.md` の `embedded_distro` 判定）, `hardshell_watch_feed_gaps_total`, `hardshell_watch_coverage_gaps_total`, `hardshell_watch_discord_failures` | `src/hardshell/watch_metrics.py`（job `hardshell_watch`） |
 | スキャン（daily 06:00 / weekly 日曜 07:00） | `hardshell_findings_total{severity}`, `hardshell_kev_count`, `hardshell_epss_high_count`, `hardshell_scanner_findings_total{scanner}`（実行したスキャナは 0 件でも出る。`scanner="trivy"` はホスト rootfs、`scanner="trivy-image"` は稼働コンテナのイメージ、weekly のみ。`grype` は 2026-11-29 から定期スキャンでは回さないので系列も出ない）, `hardshell_trivy_image_images{state="total\|scanned\|skipped\|failed"}`（weekly のみ）, `hardshell_scan_timestamp`, 前回レポートとの差分 `hardshell_new_findings{severity}` / `hardshell_resolved_findings{severity}` / `hardshell_new_kev_findings` / `hardshell_new_clusters{severity}` / `hardshell_delta_baseline_ok`（`reports/delta/<report>.delta.json` から）（すべて `mode` ラベル付き） | `bin/metrics.sh`（job `hardshell`） |
-| orca-server.service | `orca_server_pids_{current,max}`, `orca_server_pids_events_max_total`, `orca_server_memory_{current,anon,max}_bytes`, `orca_server_memory_events_{max,oom_kill}_total`, `host_health_orca_server_cgroup_readable` | `host-health-push.sh`（`/sys/fs/cgroup/system.slice/orca-server.service`） |
-| ホスト | `host_rootfs_used_ratio`, `host_memory_available_ratio`, `host_load1` | `host-health-push.sh`（`df`, `/proc`） |
+| orca-server.service | `orca_server_pids_{current,max}`, `orca_server_pids_events_max_total`, `orca_server_memory_{current,anon,max,high}_bytes`, 内訳 `orca_server_memory_{file,shmem,kernel,sock}_bytes`（`memory.stat`）, `orca_server_memory_events_{high,max,oom,oom_kill,low}_total`, `host_health_orca_server_cgroup_readable` | `host-health-push.sh`（`/sys/fs/cgroup/system.slice/orca-server.service`） |
+| ホスト | `host_rootfs_used_ratio`, `host_memory_available_ratio`, `host_load1`, `host_health_oom_kills_total`（`/proc/vmstat` の `oom_kill`、起動からの累計） | `host-health-push.sh`（`df`, `/proc`） |
 | systemd unit | `systemd_unit_active{unit}`（`hardshell-watch.timer`, `secfeed-monitor.timer`, `orca-server.service`, `docker.service`） | `host-health-push.sh`（`systemctl is-active`。timer は待機中も `active`） |
-| 公開 listener | `host_public_listener{port,proto,addr_scope,process}`（loopback・Tailscale・プライベート以外で listen する TCP ソケットごとに 1）, `host_health_listeners_readable` | `host-health-push.sh`（`ss -ltnHp`、非 root、最大 200 件） |
+| 公開 listener | `host_public_listener{port,proto,addr_scope,process}`（loopback・Tailscale・プライベート以外で listen する TCP ソケットごとに 1）, `host_health_listeners_readable`, `host_health_listener_data_missing`（その push に listener データが無ければ 1） | `host-health-push.sh`（`ss -ltnHp`、非 root、最大 200 件） |
 | 動いているべきコンテナ | `host_container_expected{name}`（restart policy が `no` 以外、または compose / Coolify ラベル付き。停止中も含む） | `host-health-push.sh`（`docker ps -aq` と `docker inspect --format`。read-only） |
 | 計画停止の unit | `systemd_unit_paused{unit}`（`/etc/hardshell/paused-units` の各行） | `host-health-push.sh`（ファイルが無ければ出さない） |
-| コンテナの healthcheck | `host_container_health{name,status}`（稼働中コンテナごとに 1。`status` は `healthy` / `unhealthy` / `starting` / `none`＝healthcheck なし）, `host_health_docker_readable` | `host-health-push.sh`（`docker ps -q` と `docker inspect --format` の read-only 呼び出しのみ。各 10 秒の timeout、最大 200 コンテナ） |
-| 収集器の自己計測 | `host_health_last_start_timestamp_seconds`, `host_health_run_duration_seconds`, `host_health_step_duration_seconds{step}` | `host-health-push.sh`（run の開始時刻・収集時間・ステップ別の秒数） |
+| コンテナの healthcheck | `host_container_health{name,status}`（稼働中コンテナごとに 1。`status` は `healthy` / `unhealthy` / `starting` / `none`＝healthcheck なし）, `host_health_docker_readable` | `host-health-push.sh`（`docker ps -q` と `docker inspect --format` の read-only 呼び出しのみ。各 10 秒の timeout、最大 200 コンテナ。時間切れの run は `host_health_docker_readable` を出さない） |
+| 収集器の自己計測 | `host_health_last_start_timestamp_seconds`, `host_health_run_duration_seconds`, `host_health_step_duration_seconds{step}`, `host_health_step_timed_out{step}` | `host-health-push.sh`（run の開始時刻・収集時間・ステップ別の秒数） |
 | 収集器自身 | `push_time_seconds{job="host_health"}` | Pushgateway が付与 |
 | コンテナ内のプロセスマネージャ（pm2） | `hardshell_app_restarts_total{container,manager,app,pm_id}`（pm2 の `restart_time`。pm2 自体が再起動すると 0 に戻る counter）, `hardshell_app_restarts_probe_ok{container,manager}`, `push_time_seconds{job="hardshell_app_restarts"}` | `app-restarts-push.sh`（60 秒ごと。allowlist のコンテナ＝現状 `postiz-nklfpjy8ssp6du6itxinr4jd` にだけ固定コマンド `pm2 jlist` を exec し、出力は jq で name / pm_id / restart_time だけ抜く。env を含む生出力は保存もログ出力もしない） |
 | コンテナ（制限付き） | `container_memory_working_set_bytes`, `container_spec_memory_limit_bytes`, `container_cpu_usage_seconds_total`, `container_spec_cpu_quota`（CPU 上限のあるコンテナだけが出す）, `container_spec_cpu_period` | cadvisor |
@@ -139,7 +139,9 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | HardshellScheduleStale | `time() - hardshell_job_last_success_timestamp_seconds` が task ごとの `expected_interval * 1.5 + 600` 超 10m（event core と HardShell ジョブタイマー） | warning |
 | HardshellEventNotifyFailing | `hardshell_events_outbox{kind=~"failing\|sink_misconfigured"} > 0` 30m | warning |
 | HostHealthPushStale | `push_time_seconds{job="host_health"}` が 300s 超古い（または系列なし）2m | critical |
-| HostHealthDockerUnreadable | `host_health_docker_readable == 0` 15m（ContainerDown / ContainerUnhealthy が盲目） | warning |
+| HostHealthDockerUnreadable | `host_health_docker_readable == 0` 15m（ContainerDown / ContainerUnhealthy が盲目。時間切れは含まない） | warning |
+| HostHealthStageTimingOut | `host_health_step_timed_out{step!="listeners"} == 1` 15m（ステージが毎回時間切れ） | warning |
+| HostHealthListenerDataMissing | `host_health_listener_data_missing == 1` 2m（3 回続けて listener データなし） | warning |
 | HardshellAutoSyncAborting | `sum_over_time(host_auto_sync_failed[15m]) > 0` 30m（自動同期の中断が続く） | warning |
 | OrcaServerCgroupUnreadable | cgroup ファイルを読めない 10m | warning |
 | OrcaServerTasksNearLimit | pids / TasksMax > 0.8 5m（warning）、> 0.95 1m（critical） | warning / critical |
@@ -152,6 +154,7 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | OrcaSessionReaperCloseFailures | `orca_session_reaper_close_failures > 0` | warning |
 | OrcaSessionReaperStale | 最終実行から 1 時間超、またはメトリクス欠落 5m | warning |
 | HostRootDiskHigh | / 使用率 > 0.85 10m（warning）、> 0.92 5m（critical） | warning / critical |
+| HostOOMKill | `increase(host_health_oom_kills_total[15m]) > 0`（ホストのどこかで OOM kill） | warning |
 | HostMemoryAvailableLow | MemAvailable / MemTotal < 0.10 10m | warning |
 | SystemdUnitInactive | `systemd_unit_active == 0` 5m（service は critical、timer は warning） | critical / warning |
 | PublicListenerNew | 24h 前にはなかった公開 listener（22/80/443 を除く）10m | warning |
@@ -378,8 +381,10 @@ journal を読めないときは Prometheus で収集器の自己計測を見る
 
 - `host_health_last_start_timestamp_seconds`: その run の開始時刻。`push_time_seconds` との差が `host_health_run_duration_seconds` より大きければ、run は遅かったのではなく **開始が遅れた**（timer / systemd 側、または前の run が unit に残っていた）。
 - `host_health_run_duration_seconds`: 収集にかかった秒数（push は含まない）。通常は数秒（`df` / `systemctl` / `docker` / `ss` は並行実行）。予算 22 秒（`HOST_HEALTH_BUDGET`）に近ければ遅い run。
-- `host_health_step_duration_seconds{step}`: `cgroup` / `rootfs` / `memory` / `load` / `units` / `auto_sync` / `paused_units` / `docker_snapshot` / `containers` / `expected_containers` / `listeners` ごとの秒数。どの呼び出しが遅いかが分かる。`docker_snapshot` は `docker ps -aq` + `docker inspect` の 1 回分（`containers` と `expected_containers` はそれを読み分けるだけ）。
-- `host_health_step_timed_out{step}`: 並行ステージ（`rootfs` / `units` / `auto_sync` / `docker_snapshot` / `listeners`）が自分の予算（`HOST_HEALTH_STAGE_BUDGET`、既定 12 秒）を使い切ったら 1。その系列は欠けるが、他のステージの結果はそのまま push される（run が `TimeoutStartSec` で殺されない）。並行数は `HOST_HEALTH_MAX_PARALLEL`（既定 4）。
+- `host_health_step_duration_seconds{step}`: `cgroup` / `rootfs` / `memory` / `load` / `vmstat` / `units` / `auto_sync` / `paused_units` / `docker_snapshot` / `containers` / `expected_containers` / `listeners` ごとの秒数。どの呼び出しが遅いかが分かる。`docker_snapshot` は `docker ps -aq` + `docker inspect` の 1 回分（`containers` と `expected_containers` はそれを読み分けるだけ）。
+- `host_health_step_timed_out{step}`: 並行ステージ（`rootfs` / `units` / `auto_sync` / `docker_snapshot` / `listeners`）が自分の予算（`HOST_HEALTH_STAGE_BUDGET`、既定 12 秒）を使い切ったら 1。その系列は欠けるが、他のステージの結果はそのまま push される（run が `TimeoutStartSec` で殺されない）。並行数は `HOST_HEALTH_MAX_PARALLEL`（既定 4）。`docker_snapshot` / `listeners` が時間切れの run は「遅い」だけなので `host_health_docker_readable` / `host_health_listeners_readable` を 0 にせず出さない（0 は本当に読めなかったときだけ）。
+
+2026-12-23〜24 に `docker_snapshot` と `listeners` が run の約半分で 12 秒の予算を使い切った（`HostHealthDockerUnreadable` の誤報 10 回）。原因は呼び出し先ではなく CPU: 呼び出し自体は 0.1〜0.4 秒だが、unit の `CPUQuota=10%`（毎秒 0.1 CPU 秒）に対し、stage の完了待ちが 50 ms ごとに `sleep` と `$(jobs)` を fork する poll ループで 1 秒あたり約 0.12 CPU 秒を使い、stage が CPU 待ちになっていた。poll をやめ（stage が FIFO に完了を書き、`read -t` で待つ）、値ごと・ソケットごとの `$(...)` を減らし（1 run 約 0.55 CPU 秒）、`CPUQuota=25%` に上げた。
 
 外部呼び出し（`df`・`systemctl`・`docker`・`ss`）はすべて `timeout -k 1` で 1 回 10 秒（`HOST_HEALTH_STEP_TIMEOUT`）かつ run 全体の予算内に制限される。予算を使い切ると残りの呼び出しは実行せず、その系列だけ欠ける。unit は `TimeoutStartSec=30` / `TimeoutStopSec=10`。
 
@@ -388,6 +393,21 @@ journal を読めないときは Prometheus で収集器の自己計測を見る
 収集器が Docker を読めない（`host_health_docker_readable == 0` が 15 分）。この間 `host_container_expected` /
 `host_container_health` が出ないので、`ContainerDown` と `ContainerUnhealthy` は盲目になる（鳴らないだけで、
 コンテナが落ちていないとは限らない）。対応は [`runbook-alerts.md`](runbook-alerts.md#hosthealthdockerunreadable)。
+
+### HostHealthStageTimingOut
+
+並行ステージ（`step` ラベル）が 15 分間、毎回予算を使い切った。1 回だけの時間切れは
+`host_health_step_timed_out{step}` に出るだけで鳴らない。`docker_snapshot` が続けば `ContainerDown` /
+`ContainerUnhealthy`、`units` が続けば `SystemdUnitInactive` が盲目。`host_health_step_duration_seconds{step}`
+と unit の CPU 制限を見る（上の HostHealthPushStale の自己計測と 2026-12-23 の経緯）。`listeners` は次の
+アラートが受け持つ。対応は [`runbook-alerts.md`](runbook-alerts.md#hosthealthstagetimingout)。
+
+### HostHealthListenerDataMissing
+
+3 回続けて（60 秒周期、`for: 2m`）その push に `host_public_listener` が無い（`ss` の失敗か `listeners` ステージの
+時間切れ）。この間 `PublicListenerNew` / `PublicListenerUnexpected` は盲目で、新しい公開ポートを見逃す。
+`host_health_listeners_readable == 0` なら `ss` の失敗、系列が無ければ時間切れ。対応は
+[`runbook-alerts.md`](runbook-alerts.md#hosthealthlistenerdatamissing)。
 
 ### HardshellAutoSyncAborting
 
@@ -435,7 +455,9 @@ anon メモリが MemoryHigh（drop-in `40-memoryhigh.conf`、5G）の 90% を�
 ### OrcaServerMemoryThrottled
 
 `memory.events` の `high` が増えた。MemoryHigh でスロットリングされている。MemoryMax（6G）で OOM kill される前に
-アイドルなターミナルを閉じる。
+アイドルなターミナルを閉じる。発報時の中身は Prometheus の履歴で見る: `orca_server_memory_current_bytes` の内訳が
+`_anon_bytes`（プロセスのメモリ）、`_file_bytes`（page cache、回収可能）、`_shmem_bytes`（tmpfs）、`_kernel_bytes`、
+`_sock_bytes`（いずれも `memory.stat`）。file が大半なら回収で収まるスロットリングで、anon が大半ならセッションを減らす。
 
 ### OrcaSessionsHigh
 
@@ -464,6 +486,13 @@ systemctl status orca-session-reaper.timer orca-session-reaper.service
 ルートファイルシステムの使用率（`df` の Use% と同じ定義）が高い。92% を超えると critical。
 `docker system df`、`/home/shugo/hardshell/reports` の古いレポート、`journalctl --vacuum-size` で空ける。
 / が埋まると Docker・Prometheus・journald が止まる。
+
+### HostOOMKill
+
+`/proc/vmstat` の `oom_kill`（起動からの累計、`host_health_oom_kills_total`）が直近 15 分に増えた。グローバル OOM と、
+コンテナの `mem_limit` や unit の MemoryMax による kill の両方を数える（orca-server.service 内なら
+`OrcaServerOOMKill` も出る）。kill されたプロセスは kernel log にしか出ないので Shugo が
+`journalctl -k` で特定する。対応は [`runbook-alerts.md`](runbook-alerts.md#hostoomkill)。
 
 ### HostMemoryAvailableLow
 
@@ -542,7 +571,7 @@ restart policy が `no` 以外、または compose / Coolify のラベルがあ�
 
 Docker の healthcheck が unhealthy のコンテナがある（3 分継続）。`host_container_health` は
 `host-health-push.sh` が 60 秒ごとに push するので、収集器が止まると系列ごと消える（その場合は
-`HostHealthPushStale` が鳴る）。docker を読めないときは `host_health_docker_readable` が 0 になり、
+`HostHealthPushStale` が鳴る）。docker を読めないときは `host_health_docker_readable` が 0 になり（時間切れのときは系列ごと出ない）、
 journal に理由が出る。`docker inspect -f '{{json .State.Health}}' <name>` で直近の healthcheck 結果を見る。
 対応は [`runbook-alerts.md`](runbook-alerts.md#containerunhealthy)。
 

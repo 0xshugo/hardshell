@@ -4,7 +4,8 @@
 # Fills the blind spots of the current monitoring stack (no node_exporter, and cadvisor
 # runs with docker_only=true so systemd services are invisible). Runs every 60s from
 # hardshell-host-health.timer as an unprivileged user. Reads only world-readable files
-# (/sys/fs/cgroup, /proc/meminfo, /proc/loadavg), `df`, `systemctl is-active`/`show` and, for
+# (/sys/fs/cgroup, /proc/meminfo, /proc/loadavg, /proc/vmstat), `df`, one
+# `systemctl is-active <units...>`, `systemctl show` and, for
 # listener drift, `ss -ltnHp` (names only for sockets the user may read) and, for
 # container health, the read-only Docker CLI calls `docker ps -q[a]` and `docker inspect
 # --format` (the user is in the docker group; no exec/run/stop, bounded by timeout and
@@ -49,6 +50,12 @@
 # host_health_last_start_timestamp_seconds, host_health_run_duration_seconds (collection only)
 # host_health_step_duration_seconds{step} and, for each concurrent stage,
 # host_health_step_timed_out{step} (1 = the stage hit its budget; its series may be missing).
+# A timed-out docker_snapshot / listeners stage is "slow", not "unreadable": it leaves
+# host_health_docker_readable / host_health_listeners_readable out of that push instead of
+# pushing 0. host_health_listener_data_missing is 1 whenever a push has no listener data.
+#
+# The unit runs under CPUQuota, so the script avoids forks where a builtin does: no poll loops
+# (stages report done on a FIFO read with `read -t`), no $(...) per value or per socket.
 #
 # Exit status is always 0. Problems are logged to stderr (journal) with a reason.
 
@@ -83,7 +90,7 @@ case "${1:-}" in
   --print) MODE="print" ;;
   "") ;;
   -h|--help)
-    sed -n '2,52p' "$0"
+    sed -n '2,61p' "$0"
     exit 0
     ;;
   *)
@@ -150,48 +157,96 @@ if [[ -z "$WORK_DIR" || ! -d "$WORK_DIR" ]]; then
 fi
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 declare -A STAGE_START_US=()
+STAGE_PIDS=()
+STAGES_SPAWNED=0
+STAGES_DONE=0
 TIMEOUT_METRICS=""
+
+# Nothing here polls. The unit runs under CPUQuota, and the old loop that forked `sleep` and
+# `$(jobs)` every 50 ms burnt most of that quota itself (the 2026-12-23 docker_snapshot /
+# listeners timeouts): the slower the run, the more it polled. Each stage instead writes its
+# name to a FIFO when it is done, and this shell blocks in `read -t` on it (no CPU, and the
+# timeout is the deadline). `wait -n` / `wait <pids>` are not used: in bash 5.2 `wait <pids>`
+# after a `wait -n` sometimes returned before the stages had finished.
+SYNC_FD=""
+if mkfifo -m 0600 "$WORK_DIR/sync" 2>/dev/null && exec {SYNC_FD}<>"$WORK_DIR/sync"; then
+  :
+else
+  SYNC_FD=""
+  log "cannot create a FIFO in $WORK_DIR; stages run one at a time"
+  MAX_PARALLEL=1
+fi
+
+# stage_done_wait: block until one more stage reports done, or the run deadline + 2 s passes.
+# Returns 1 on timeout.
+stage_done_wait() {
+  local line left_us
+  now_us
+  left_us=$(( DEADLINE_US + 2000000 - NOW_US ))
+  (( left_us > 0 )) || return 1
+  read -r -t "$(fmt_us "$left_us")" -u "$SYNC_FD" line || return 1
+  STAGES_DONE=$(( STAGES_DONE + 1 ))
+}
 
 spawn_stage() {
   # spawn_stage <name> <function>
   local name="$1" fn="$2"
-  while [[ "$(jobs -rp | wc -l)" -ge "$MAX_PARALLEL" ]]; do sleep 0.05; done
+  if [[ -z "$SYNC_FD" ]]; then
+    # No FIFO: run the stage in this shell's child and wait for it (still bounded by `bounded`).
+    now_us
+    STAGE_START_US[$name]="$NOW_US"
+    run_stage "$name" "$fn" &
+    STAGE_PIDS+=("$!")
+    wait "$!" 2>/dev/null
+    return
+  fi
+  while (( STAGES_SPAWNED - STAGES_DONE >= MAX_PARALLEL )); do
+    stage_done_wait || break
+  done
   now_us
   STAGE_START_US[$name]="$NOW_US"
-  (
-    now_us; t0="$NOW_US"
-    stage_deadline=$(( t0 + STAGE_BUDGET * 1000000 ))
-    (( stage_deadline >= DEADLINE_US )) || DEADLINE_US="$stage_deadline"
-    STAGE_FLAG="$WORK_DIR/$name.timeout"
-    OUT=""
-    "$fn"
-    rc=$?
-    now_us
-    printf '%s' "$OUT" > "$WORK_DIR/$name.out"
-    (( NOW_US < DEADLINE_US )) || : > "$STAGE_FLAG"
-    printf '%s %s\n' "$rc" "$(( NOW_US - t0 ))" > "$WORK_DIR/$name.rc"
-  ) &
+  run_stage "$name" "$fn" &
+  STAGE_PIDS+=("$!")
+  STAGES_SPAWNED=$(( STAGES_SPAWNED + 1 ))
+}
+
+run_stage() {
+  # run_stage <name> <function>, in a background subshell.
+  local name="$1" fn="$2" t0 stage_deadline rc
+  now_us; t0="$NOW_US"
+  stage_deadline=$(( t0 + STAGE_BUDGET * 1000000 ))
+  (( stage_deadline >= DEADLINE_US )) || DEADLINE_US="$stage_deadline"
+  STAGE_FLAG="$WORK_DIR/$name.timeout"
+  OUT=""
+  if [[ -n "$SYNC_FD" ]]; then "$fn" {SYNC_FD}>&-; else "$fn"; fi
+  rc=$?
+  now_us
+  printf '%s' "$OUT" > "$WORK_DIR/$name.out"
+  (( NOW_US < DEADLINE_US )) || : > "$STAGE_FLAG"
+  printf '%s %s\n' "$rc" "$(( NOW_US - t0 ))" > "$WORK_DIR/$name.rc"
+  [[ -z "$SYNC_FD" ]] || printf '%s\n' "$name" >&"$SYNC_FD"
 }
 
 wait_stages() {
   # Wait for all stages; anything still running 2 s after the run deadline is killed.
-  while [[ -n "$(jobs -rp)" ]]; do
-    now_us
-    if (( NOW_US > DEADLINE_US + 2000000 )); then
-      local pid
-      for pid in $(jobs -rp); do
+  local pid
+  if [[ -n "$SYNC_FD" ]]; then
+    while (( STAGES_DONE < STAGES_SPAWNED )); do
+      stage_done_wait || break
+    done
+    if (( STAGES_DONE < STAGES_SPAWNED )); then
+      for pid in "${STAGE_PIDS[@]}"; do
         pkill -KILL -P "$pid" 2>/dev/null
         kill -KILL "$pid" 2>/dev/null
       done
-      break
     fi
-    sleep 0.05
-  done
-  wait 2>/dev/null
+  fi
+  wait "${STAGE_PIDS[@]}" 2>/dev/null
 }
 
 # adopt_stage <name>: merge a finished stage's series and timings; returns its exit status
-# (1 when it never finished).
+# (1 when it never finished) and sets ADOPT_TIMED_OUT to 1 when the stage hit its budget.
+ADOPT_TIMED_OUT=0
 adopt_stage() {
   local name="$1" rc=1 dur timed_out=0 text
   if [[ -r "$WORK_DIR/$name.rc" ]]; then
@@ -212,6 +267,7 @@ adopt_stage() {
   (( timed_out == 0 )) || log "stage $name hit its budget; pushing what the other stages collected"
   STEP_METRICS+="host_health_step_duration_seconds{step=\"$name\"} $(fmt_us "$dur")"$'\n'
   TIMEOUT_METRICS+="host_health_step_timed_out{step=\"$name\"} $timed_out"$'\n'
+  ADOPT_TIMED_OUT="$timed_out"
   return "$rc"
 }
 
@@ -223,12 +279,14 @@ meta() {
   emit "# TYPE $1 $2"
 }
 
-# Read the first line of a file; prints nothing if unreadable.
+# read_line <var> <file>: first line of a file into <var> ("" and status 1 if unreadable).
 read_line() {
-  local f="$1" line=""
+  local -n _dest="$1"
+  local f="$2" line=""
+  _dest=""
   [[ -r "$f" ]] || return 1
-  IFS= read -r line < "$f" || [[ -n "$line" ]] || return 1
-  printf '%s' "$line"
+  { IFS= read -r line < "$f"; } 2>/dev/null || [[ -n "$line" ]] || return 1
+  _dest="$line"
 }
 
 # Cgroup limits are either an integer or the literal "max".
@@ -236,34 +294,45 @@ limit_value() {
   if [[ "$1" == "max" ]]; then printf '+Inf'; else printf '%s' "$1"; fi
 }
 
-# Value of "<key> <n>" in a flat-keyed cgroup file (memory.events, memory.stat, pids.events).
-keyed_value() {
-  local f="$1" key="$2"
+# read_keyed <file> <prefix>: load every "<key> <n>" line of a flat-keyed file (memory.events,
+# memory.stat, pids.events, /proc/vmstat) into KEYED["<prefix><key>"]. Builtins only: one awk
+# per value used to be a fork each. Returns 1 if the file is unreadable.
+declare -A KEYED=()
+read_keyed() {
+  local f="$1" prefix="$2" k v rest
   [[ -r "$f" ]] || return 1
-  awk -v k="$key" '$1 == k { print $2; found = 1; exit } END { if (!found) exit 1 }' "$f"
+  while read -r k v rest; do
+    [[ -n "$k" ]] && is_uint "${v:-}" && KEYED["$prefix$k"]="$v"
+  done < "$f" 2>/dev/null
+  return 0
 }
 
 # --- orca-server.service cgroup -----------------------------------------------------------
 collect_cgroup() {
   local pids_cur pids_max pids_ev mem_cur mem_max mem_high mem_anon mem_ev_max mem_ev_high mem_ev_oom
+  local key help
   if [[ ! -d "$CGROUP_DIR" ]]; then
     log "cgroup dir missing: $CGROUP_DIR (orca-server.service not running?); skipping orca_server_* metrics"
     return 1
   fi
-  pids_cur="$(read_line "$CGROUP_DIR/pids.current")"
-  pids_max="$(read_line "$CGROUP_DIR/pids.max")"
-  mem_cur="$(read_line "$CGROUP_DIR/memory.current")"
-  mem_max="$(read_line "$CGROUP_DIR/memory.max")"
-  mem_high="$(read_line "$CGROUP_DIR/memory.high")" || mem_high=""
+  read_line pids_cur "$CGROUP_DIR/pids.current"
+  read_line pids_max "$CGROUP_DIR/pids.max"
+  read_line mem_cur "$CGROUP_DIR/memory.current"
+  read_line mem_max "$CGROUP_DIR/memory.max"
+  read_line mem_high "$CGROUP_DIR/memory.high"
   if ! is_uint "$pids_cur" || ! is_uint "$mem_cur" || [[ -z "$pids_max" || -z "$mem_max" ]]; then
     log "cgroup files unreadable under $CGROUP_DIR; skipping orca_server_* metrics"
     return 1
   fi
-  pids_ev="$(keyed_value "$CGROUP_DIR/pids.events" max)" || pids_ev=""
-  mem_anon="$(keyed_value "$CGROUP_DIR/memory.stat" anon)" || mem_anon=""
-  mem_ev_max="$(keyed_value "$CGROUP_DIR/memory.events" max)" || mem_ev_max=""
-  mem_ev_high="$(keyed_value "$CGROUP_DIR/memory.events" high)" || mem_ev_high=""
-  mem_ev_oom="$(keyed_value "$CGROUP_DIR/memory.events" oom_kill)" || mem_ev_oom=""
+  # Missing or unreadable keyed files only drop their own series (quietly).
+  read_keyed "$CGROUP_DIR/pids.events" pids.events.
+  read_keyed "$CGROUP_DIR/memory.stat" memory.stat.
+  read_keyed "$CGROUP_DIR/memory.events" memory.events.
+  pids_ev="${KEYED[pids.events.max]:-}"
+  mem_anon="${KEYED[memory.stat.anon]:-}"
+  mem_ev_max="${KEYED[memory.events.max]:-}"
+  mem_ev_high="${KEYED[memory.events.high]:-}"
+  mem_ev_oom="${KEYED[memory.events.oom_kill]:-}"
 
   meta orca_server_pids_current gauge "Tasks (threads+processes) in orca-server.service cgroup"
   emit "orca_server_pids_current $pids_cur"
@@ -297,6 +366,29 @@ collect_cgroup() {
     meta orca_server_memory_events_oom_kill_total counter "OOM kills inside orca-server.service (memory.events oom_kill)"
     emit "orca_server_memory_events_oom_kill_total $mem_ev_oom"
   fi
+  # Breakdown for diagnosing OrcaServerMemoryThrottled / NearHigh from history: what filled
+  # memory.current (anon is above; file = page cache incl. tmpfs, shmem = tmpfs / shared memory,
+  # kernel = slab, stacks, page tables, sock = network buffers).
+  for key in file shmem kernel sock; do
+    is_uint "${KEYED[memory.stat.$key]:-}" || continue
+    case "$key" in
+      file) help="Page cache (file-backed, mostly reclaimable) of orca-server.service (memory.stat file)" ;;
+      shmem) help="tmpfs and shared memory of orca-server.service (memory.stat shmem; not reclaimable without swap)" ;;
+      kernel) help="Kernel memory (slab, stacks, page tables) of orca-server.service (memory.stat kernel)" ;;
+      sock) help="Network buffers of orca-server.service (memory.stat sock)" ;;
+    esac
+    meta "orca_server_memory_${key}_bytes" gauge "$help"
+    emit "orca_server_memory_${key}_bytes ${KEYED[memory.stat.$key]}"
+  done
+  for key in low oom; do
+    is_uint "${KEYED[memory.events.$key]:-}" || continue
+    case "$key" in
+      low) help="Times orca-server.service was reclaimed below memory.low (memory.events low)" ;;
+      oom) help="Times orca-server.service hit MemoryMax and the OOM killer ran (memory.events oom)" ;;
+    esac
+    meta "orca_server_memory_events_${key}_total" counter "$help"
+    emit "orca_server_memory_events_${key}_total ${KEYED[memory.events.$key]}"
+  done
   return 0
 }
 
@@ -331,6 +423,19 @@ collect_memory() {
   emit "host_memory_available_ratio $ratio"
 }
 
+# Host-wide OOM kills (/proc/vmstat oom_kill, since boot). The kernel's global OOM killer and
+# every cgroup's MemoryMax kills count here; orca_server_memory_events_oom_kill_total only sees
+# orca-server.service. Nothing else scrapes /proc/vmstat (there is no node_exporter).
+collect_vmstat() {
+  read_keyed "$PROC_DIR/vmstat" vmstat. || { log "cannot read $PROC_DIR/vmstat; skipping host_health_oom_kills_total"; return 1; }
+  if ! is_uint "${KEYED[vmstat.oom_kill]:-}"; then
+    log "no oom_kill in $PROC_DIR/vmstat (kernel < 4.13?); skipping host_health_oom_kills_total"
+    return 1
+  fi
+  meta host_health_oom_kills_total counter "Processes killed by the kernel OOM killer since boot (/proc/vmstat oom_kill)"
+  emit "host_health_oom_kills_total ${KEYED[vmstat.oom_kill]}"
+}
+
 collect_load() {
   local load1 rest
   { read -r load1 rest < "$PROC_DIR/loadavg"; } 2>/dev/null || load1=""
@@ -343,19 +448,31 @@ collect_load() {
 }
 
 collect_units() {
-  local unit state value header=0
+  local unit state value header=0 i=0
+  local -a units=() states=()
   for unit in $UNITS; do
     if [[ ! "$unit" =~ ^[A-Za-z0-9@._:-]+$ ]]; then
       log "ignoring invalid unit name: $unit"
       continue
     fi
-    state="$(bounded "$SYSTEMCTL" is-active "$unit" 2>/dev/null)"
+    units+=("$unit")
+  done
+  (( ${#units[@]} > 0 )) || return 0
+  # One call for every unit: `is-active a b c` prints one state per unit, in order.
+  mapfile -t states < <(bounded "$SYSTEMCTL" is-active -- "${units[@]}" 2>/dev/null)
+  if (( ${#states[@]} != ${#units[@]} )); then
+    # Empty/short output means systemctl itself could not answer (no D-Bus, timeout, etc).
+    # Skip instead of reporting a false "down"; HostHealthPushStale still covers us.
+    log "systemctl is-active returned ${#states[@]} states for ${#units[@]} units; skipping systemd_unit_active"
+    return 1
+  fi
+  for (( i = 0; i < ${#units[@]}; i++ )); do
+    unit="${units[$i]}"
+    state="${states[$i]}"
     case "$state" in
       active|reloading|refreshing) value=1 ;;
       inactive|failed|activating|deactivating|maintenance) value=0 ;;
       *)
-        # Empty/unknown output means systemctl itself could not answer (no D-Bus, etc).
-        # Skip instead of reporting a false "down"; HostHealthPushStale still covers us.
         log "systemctl is-active $unit returned '${state}'; skipping"
         continue
         ;;
@@ -544,18 +661,20 @@ collect_expected_containers() {
 # Bounded by timeout, line and byte caps; identical label sets are emitted once (0.0.0.0 and
 # [::] on the same port would otherwise be a duplicate series, which the Pushgateway rejects).
 listener_scope() {
-  # listener_scope <host>: prints all|public, or nothing for addresses that are not exposed.
+  # listener_scope <host>: sets SCOPE to all|public, or "" for addresses that are not exposed
+  # (a variable, not output: a $(...) per socket forked once per listener).
   local h="${1#[}"
+  SCOPE=""
   h="${h%]}"
   h="${h%%\%*}"
   case "$h" in
-    ""|"*"|"0.0.0.0"|"::") echo all ;;
+    ""|"*"|"0.0.0.0"|"::") SCOPE=all ;;
     127.*|::1|::ffff:127.*) ;;
     10.*|192.168.*|169.254.*) ;;
     172.1[6-9].*|172.2[0-9].*|172.3[01].*) ;;
     100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) ;;
     [fF][eE]80:*|[fF][cCdD][0-9a-fA-F][0-9a-fA-F]:*) ;;
-    *) echo public ;;
+    *) SCOPE=public ;;
   esac
 }
 
@@ -583,7 +702,8 @@ collect_listeners() {
     port="${local_addr##*:}"
     host="${local_addr%:*}"
     [[ "$port" =~ ^[0-9]{1,5}$ ]] || continue
-    scope="$(listener_scope "$host")"
+    listener_scope "$host"
+    scope="$SCOPE"
     [[ -n "$scope" ]] || continue
     proc="unknown"
     if [[ "$rest" =~ \(\"([A-Za-z0-9_.-]{1,32})\" ]]; then
@@ -620,24 +740,43 @@ meta host_health_orca_server_cgroup_readable gauge "1 if orca-server.service cgr
 emit "host_health_orca_server_cgroup_readable $(( cgroup_ok == 0 ? 1 : 0 ))"
 step memory collect_memory
 step load collect_load
+step vmstat collect_vmstat
 step paused_units collect_paused_units
 
 wait_stages
 adopt_stage rootfs
 adopt_stage units
 adopt_stage auto_sync
+# A stage that ran out of budget is "slow", not "unreadable": its readable gauge is left out of
+# this push (host_health_step_timed_out{step} 1 says why), so HostHealthDockerUnreadable only
+# fires when Docker really cannot be read. A slow stage that keeps timing out raises
+# HostHealthStageTimingOut instead.
 adopt_stage docker_snapshot
 DOCKER_SNAPSHOT_RC=$?
+docker_timed_out="$ADOPT_TIMED_OUT"
 step containers collect_containers
 docker_ok=$?
 step expected_containers collect_expected_containers
 (( $? == 0 )) || docker_ok=1
-meta host_health_docker_readable gauge "1 if container health was read from the Docker API"
-emit "host_health_docker_readable $(( docker_ok == 0 ? 1 : 0 ))"
+if (( DOCKER_SNAPSHOT_RC != 0 && docker_timed_out == 1 )); then
+  log "docker snapshot timed out; host_health_docker_readable is left out of this push"
+else
+  meta host_health_docker_readable gauge "1 if container health was read from the Docker API (left out when the docker_snapshot stage timed out)"
+  emit "host_health_docker_readable $(( docker_ok == 0 ? 1 : 0 ))"
+fi
 adopt_stage listeners
 listeners_ok=$?
-meta host_health_listeners_readable gauge "1 if listening sockets were read with ss"
-emit "host_health_listeners_readable $(( listeners_ok == 0 ? 1 : 0 ))"
+listeners_timed_out="$ADOPT_TIMED_OUT"
+if (( listeners_ok != 0 && listeners_timed_out == 1 )); then
+  log "listener stage timed out; host_health_listeners_readable is left out of this push"
+else
+  meta host_health_listeners_readable gauge "1 if listening sockets were read with ss (left out when the listeners stage timed out)"
+  emit "host_health_listeners_readable $(( listeners_ok == 0 ? 1 : 0 ))"
+fi
+# Exposure detection gap: 1 whenever this push has no listener data, whatever the reason
+# (ss unreadable or the stage timed out). HostHealthListenerDataMissing alerts on it.
+meta host_health_listener_data_missing gauge "1 if this push has no host_public_listener data (ss failed or the listeners stage timed out)"
+emit "host_health_listener_data_missing $(( listeners_ok == 0 ? 0 : 1 ))"
 
 # How this run went. PUT replaces the group, so after a stall these describe the first run that
 # finished: a duration near the budget names a slow run, and host_health_step_duration_seconds

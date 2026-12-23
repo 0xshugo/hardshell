@@ -101,6 +101,26 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **host-health: slow stages no longer read as "Docker unreadable"** (2026-12-24): on 12/23–24
+  `docker_snapshot` and `listeners` hit their 12 s budget in about half the runs, and
+  `HostHealthDockerUnreadable` fired 10 times. The commands take 0.1–0.4 s; the stages were
+  waiting for CPU. The unit has `CPUQuota=10%`, and the stage wait loop forked `sleep 0.05` and
+  `$(jobs -rp)` 20 times a second (about 0.12 CPU-s per second, more than the quota). Stages now
+  report done on a FIFO the collector blocks on with `read -t` (no polling; `wait -n` /
+  `wait <pids>` were dropped because bash 5.2 sometimes returned early). One
+  `systemctl is-active` call covers all units, and cgroup / listener parsing uses builtins instead
+  of a subshell per value. A run now uses about 0.55 CPU-s, down from about 0.8 plus the polling.
+  `CPUQuota` goes up to 25%. A timed-out stage leaves `host_health_docker_readable` /
+  `host_health_listeners_readable` out of the push instead of pushing 0. New
+  `host_health_listener_data_missing`, plus the warnings `HostHealthStageTimingOut` (a stage timed
+  out on every run for 15 minutes) and `HostHealthListenerDataMissing` (3 runs in a row without
+  listener data).
+- **host-health: host-wide OOM kills and the orca-server memory breakdown** (2026-12-24): the
+  collector pushes `host_health_oom_kills_total` from `/proc/vmstat` `oom_kill`, and the new warning
+  `HostOOMKill` fires on any increase in 15 minutes. An OOM kill on 12/22–23 raised no alert. For
+  `OrcaServerMemoryThrottled`, it also pushes `orca_server_memory_{file,shmem,kernel,sock}_bytes`
+  and `orca_server_memory_events_{low,oom}_total`, so the cgroup contents at alert time can be
+  read from Prometheus history. Unreadable files are skipped without a log line.
 - **`runtime-eol` says when it did not search the whole host** (2026-12-23): a root that is not
   there or could not be read in full, a `runtime_eol_roots` without `/`, and other disks (such as a
   separate `/home`) were left out in silence, with the coverage `complete`. They are now listed in

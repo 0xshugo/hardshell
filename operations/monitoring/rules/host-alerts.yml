@@ -36,8 +36,41 @@ groups:
           description: >-
             収集器が Docker を読めない間、host_container_expected / host_container_health が出ないため
             ContainerDown と ContainerUnhealthy は盲目になる。収集器ユーザーで `id` と `docker ps` を確認し、
-            `systemctl status hardshell-host-health` と journal の理由を見る。
+            `systemctl status hardshell-host-health` と journal の理由を見る。stage の時間切れ（遅いだけ）は
+            ここに入らない（HostHealthStageTimingOut）。
             Runbook: docs/ops/monitoring.md#hosthealthdockerunreadable
+
+      # A stage that ran out of its budget is "slow", not "unreadable": its readable gauge is left
+      # out of that push and only host_health_step_timed_out{step} says so. One slow run is noise;
+      # 15 minutes of nothing but timeouts means its alerts are blind (for docker_snapshot:
+      # ContainerDown / ContainerUnhealthy). listeners has its own, faster rule below.
+      - alert: HostHealthStageTimingOut
+        expr: host_health_step_timed_out{step!="listeners"} == 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "host-health の {{ $labels.step }} ステージが 15 分間ずっと時間切れ"
+          description: >-
+            {{ $labels.step }} が毎回予算（HOST_HEALTH_STAGE_BUDGET）を使い切り、その系列が push されていない
+            （docker_snapshot なら ContainerDown / ContainerUnhealthy が盲目）。host_health_step_duration_seconds{step}
+            と host_load1 を見て、遅い呼び出しと CPU 制限（unit の CPUQuota）を確認する。
+            Runbook: docs/ops/monitoring.md#hosthealthstagetimingout
+
+      # Exposure-detection gap: no host_public_listener data (ss failed or the listeners stage timed
+      # out). The collector runs every 60 s, so 2m of 1 is three runs in a row.
+      - alert: HostHealthListenerDataMissing
+        expr: host_health_listener_data_missing == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: host-health が 3 回続けて listener を読めていない（公開ポートの検知が欠けている）
+          description: >-
+            host_public_listener が出ていないので PublicListenerNew / PublicListenerUnexpected は盲目。
+            host_health_listeners_readable（0 = ss 失敗、欠落 = 時間切れ）と
+            host_health_step_timed_out{step="listeners"} で理由を分け、収集器ユーザーで `ss -ltnHp` を確認する。
+            Runbook: docs/ops/monitoring.md#hosthealthlistenerdatamissing
 
       - alert: OrcaServerCgroupUnreadable
         expr: host_health_orca_server_cgroup_readable == 0
@@ -193,6 +226,21 @@ groups:
             Docker, Prometheus and journald fail when / fills up. Free space now with
             `docker system df`, old reports and journal vacuum.
             Runbook: docs/ops/monitoring.md#hostrootdiskhigh
+
+      # /proc/vmstat oom_kill: every OOM kill on the host (global OOM and any cgroup's MemoryMax).
+      # OrcaServerOOMKill only sees orca-server.service; this one also catches containers and
+      # other units. The counter restarts at boot; increase() handles the reset.
+      - alert: HostOOMKill
+        expr: increase(host_health_oom_kills_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: the kernel OOM-killed a process on the host in the last 15 minutes
+          description: >-
+            /proc/vmstat oom_kill increased. Find the victim and its cgroup with
+            `journalctl -k --since -1h | grep -iE 'oom|killed process'` (Shugo) and check container
+            memory limits and host_memory_available_ratio. OrcaServerOOMKill also fires when it was
+            inside orca-server.service. Runbook: docs/ops/monitoring.md#hostoomkill
 
       - alert: HostMemoryAvailableLow
         expr: host_memory_available_ratio < 0.10
