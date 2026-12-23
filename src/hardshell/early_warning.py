@@ -746,7 +746,7 @@ def _unlinked_sightings(assets: list[dict], sightings: list[_Sighting]) -> list[
             continue
         if seen.source == "process" and seen.version in versions:
             continue
-        if seen.source == "process" and seen.unreadable and versions:
+        if seen.source == "process" and seen.unreadable and seen.version is None and versions:
             # The process could not be read (another user's process, a container's), and the
             # container has a verified asset of this product: unreadable, not a gap.
             continue
@@ -930,7 +930,7 @@ def _process_sightings(containers: dict[str, str]) -> list[_Sighting]:
             )
     if not listed:
         sightings += [_Sighting(None, product, "process") for product in WEB_PRODUCTS]
-    elif complete:
+    else:
         # Docker on another machine, or a container in a virtual machine.
         sightings += [
             _Sighting(name, product, "process", details=hidden)

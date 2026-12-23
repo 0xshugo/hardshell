@@ -102,3 +102,26 @@ def test_denied_program_file_marks_the_process_unreadable(tmp_path):
     products, readable = early_warning._running_products(proc, {})
     assert products == {"nginx": None}
     assert readable is False
+
+
+def test_unreadable_process_with_a_confirmed_unmatched_version_is_still_a_gap(
+    host_without_web_server, monkeypatch
+):
+    start(host_without_web_server, 7, "nginx", IN_WEB)
+    monkeypatch.setattr(
+        early_warning,
+        "_running_products",
+        lambda pid, known: ({"nginx": "1.99.0"} if pid.name == "7" else {}, False),
+    )
+    assert gaps([asset("nginx", "1.27.0")], {SHOWN: "web"}) == [("web", "nginx_runtime_unverified")]
+
+
+def test_a_container_without_a_visible_process_stays_a_gap_when_some_process_is_unreadable(
+    host_without_web_server, monkeypatch
+):
+    start(host_without_web_server, 7, "sh", "0::/system.slice/web.service")
+    unreadable(monkeypatch, lambda pid: {})
+    assert gaps([], {SHOWN: "web"}) == [
+        ("web", "nginx_runtime_unverified"),
+        ("web", "php_runtime_unverified"),
+    ]
