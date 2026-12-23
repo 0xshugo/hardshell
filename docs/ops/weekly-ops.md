@@ -50,7 +50,8 @@
      Entrypoint / Cmd の `apache2` / `httpd`（mod_php。freshrss がこれ）も exec するが、`php` が無くてもギャップにしない。
      シグナルの無いコンテナ（DB / キャッシュ / Python / Node 等）は exec しない。
      それとは別に、動いているプロセスからも PHP と nginx を探し、版の証拠と結び付かないものは、製品ごと・コンテナごとに `php_runtime_unverified` / `embedded_nginx_unverified` になる（起動スクリプト経由、PATH の外、同居など）。
-     したがって `php_runtime_unverified` は「PHP があるのに版を確かめていない」実在の穴で、イメージから分かったものには `php_signals` に根拠が付く。
+     動いていない PHP（cron など）は、ホスト、動いているコンテナ、Docker の image の保存場所のファイル名から毎回探す。版の証拠と結び付かないものと、調べ終えられなかった回は `php_runtime_unverified`（`blocks_status: false`、`asset_id` はコンテナ名か `host`）になる。古い image に残った別の版の PHP も `host` に出る。
+     したがって `php_runtime_unverified` は「PHP があるのに版を確かめていない」か「PHP がないと確かめきれなかった」穴で、イメージから分かったものには `php_signals` に根拠が付く。
      件数が 0 でないなら中身を見る（watch exit 2 / ops-check の対象には今も含めない）:
      ```bash
      jq '.coverage_gaps[] | select(.reason=="php_runtime_unverified") | {asset_id, php_signals}' build/early-warning.json

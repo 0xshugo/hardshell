@@ -6,7 +6,6 @@ import fnmatch
 import hashlib
 import ipaddress
 import json
-import mmap
 import os
 import re
 import stat
@@ -15,7 +14,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import NamedTuple
+from typing import IO, NamedTuple
 
 from hardshell.intel.vendor import VERSION, nginx_version_affected
 from hardshell.report_stream import read_report
@@ -701,13 +700,20 @@ CONTAINER_MARKERS = (Path("/.dockerenv"), Path("/run/.containerenv"))
 
 
 WEB_PRODUCTS = ("nginx", "php")
-PHP_MODULE = re.compile(r"/(?:(?:lib|mod_)php[^/]*|php[^/]*(?:_plugin|\.unit))\.so")
+# The names that count as nginx or PHP. Processes and files on the disk are judged by the same
+# rule, so that no name is known to only one of them. A tool that merely has such a name counts
+# too: it stays unverified, which is the safe side.
+PROGRAM_NAMES = {"nginx": ("nginx",), "php": ("php", "swoole-cli")}
+# PHP as a library: libphp, mod_php, the plugins of uwsgi and unit.
+PHP_LIBRARY = re.compile(r"php[^/]*\.so(?:\.|$)", re.I)
 # What the program itself holds: the ``Server`` and ``X-Powered-By`` headers that it sends.
 PROGRAM_VERSION = {
     "nginx": re.compile(rb"nginx/(\d+\.\d+\.\d+)"),
     "php": re.compile(rb"X-Powered-By: PHP/(\d+\.\d+\.\d+)"),
 }
 PROGRAM_MAX_BYTES = 512 * 1024 * 1024
+PROGRAM_CHUNK_BYTES = 8 * 1024 * 1024
+PROGRAM_OVERLAP_BYTES = 64  # longer than anything that is searched for
 
 
 class _Sighting(NamedTuple):
@@ -770,17 +776,42 @@ def _in_probed_container(pid: Path, container_ids: list[str]) -> bool:
     return _container_of(pid, container_ids) is not None
 
 
+def names_product(name: str, product: str) -> bool:
+    """Whether a program or process with this name counts as ``product``."""
+    name = name.lower()
+    return any(part in name for part in PROGRAM_NAMES[product])
+
+
+def _search_program(program: IO[bytes], pattern: re.Pattern[bytes]) -> set[bytes]:
+    """All that ``pattern`` finds in an open file, read in parts.
+
+    Not with mmap: a file that shrinks meanwhile would then end this process.
+    """
+    found: set[bytes] = set()
+    program.seek(0)
+    kept, part = b"", program.read(PROGRAM_CHUNK_BYTES)
+    while part:
+        following = program.read(PROGRAM_CHUNK_BYTES)
+        content = kept + part
+        for match in pattern.finditer(content):
+            # At the end of a part the match may be cut short; the next part has it in full.
+            if not following or match.end() < len(content):
+                found.add(match[match.lastindex or 0])
+        kept, part = content[-PROGRAM_OVERLAP_BYTES:], following
+    return found
+
+
 def _program_version(path: Path, product: str, known: dict) -> str | None:
     """The version that a running program holds, read from its file. Nothing is executed."""
     try:
-        with path.open("rb") as program:
+        # Without O_NONBLOCK, a pipe that took the place of the file would block here.
+        with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as program:
             info = os.fstat(program.fileno())
             key = (product, info.st_dev, info.st_ino)
             if key not in known:
                 known[key] = None
                 if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= PROGRAM_MAX_BYTES:
-                    with mmap.mmap(program.fileno(), 0, access=mmap.ACCESS_READ) as content:
-                        found = set(PROGRAM_VERSION[product].findall(content))
+                    found = _search_program(program, PROGRAM_VERSION[product])
                     if len(found) == 1:
                         known[key] = found.pop().decode()
             return known[key]
@@ -814,14 +845,20 @@ def _running_products(pid: Path, known: dict) -> tuple[dict[str, str | None], bo
         return dict.fromkeys(WEB_PRODUCTS), readable  # gVisor hides what runs inside
 
     products: dict[str, str | None] = {}
-    if any(name.startswith("nginx") for name in names):
+    if any(names_product(name, "nginx") for name in names):
         products["nginx"] = _program_version(pid / "exe", "nginx", known)
-    module = next((line for line in maps.splitlines() if PHP_MODULE.search(line)), None)
-    if module is not None:
-        start, end = (int(part, 16) for part in module.split()[0].split("-"))
-        products["php"] = _program_version(pid / "map_files" / f"{start:x}-{end:x}", "php", known)
-    elif any(name.startswith(("php", "lsphp", "frankenphp")) for name in names):
-        products["php"] = _program_version(pid / "exe", "php", known)
+    holders = {}  # the files of this process that may hold a PHP
+    if any(names_product(name, "php") for name in names):
+        holders[""] = pid / "exe"
+    for line in maps.splitlines():
+        path = line.partition("/")[2].removesuffix(" (deleted)")
+        if path not in holders and PHP_LIBRARY.search(path.rsplit("/", 1)[-1]):
+            start, end = (int(part, 16) for part in line.split()[0].split("-"))
+            holders[path] = pid / "map_files" / f"{start:x}-{end:x}"
+    if holders:
+        # A program that loads libphp, and an extension of PHP, hold no version of their own.
+        versions = {_program_version(path, "php", known) for path in holders.values()} - {None}
+        products["php"] = versions.pop() if len(versions) == 1 else None
     if products and _is_zombie(pid):
         return {}, readable
     return products, readable

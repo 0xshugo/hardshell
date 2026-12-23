@@ -11,9 +11,10 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from hardshell import early_warning, php_absence
+from hardshell import early_warning, guardian, php_absence
 from hardshell.cli import app
 from hardshell.intel import kev, vendor
+from tests.test_guardian import clean_scan
 
 WEB, OTHER = "a" * 64, "b" * 64
 MOUNT = "1 0 8:1 / {} rw,relatime shared:1 - {} source rw\n"
@@ -26,7 +27,7 @@ class Server:
         self.proc = base / "proc"
         self.host = base / "host"
         self.web = base / "web"
-        self.running = [WEB]
+        self.running = [f"{WEB}\tweb"]
         self.info = "overlay2\t/var/lib/docker\n"
         self.info_error = None
         for root in (self.host, self.web):
@@ -39,10 +40,10 @@ class Server:
         self.process(8, self.host, "host", "0::/system.slice/ssh.service")
         self.process(50, self.web, "web", f"0::/system.slice/docker-{WEB}.scope", fs="overlay")
 
-    def put(self, root, name, mode=0o755):
+    def put(self, root, name, mode=0o755, content=b""):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("")
+        path.write_bytes(content)
         path.chmod(mode)
 
     def process(self, pid, root, namespace, cgroup, fs="ext4"):
@@ -60,7 +61,8 @@ class Server:
 
     def docker(self, command, **_kwargs):
         if command[1] == "ps":
-            return "".join(f"{name}\n" for name in self.running)
+            assert "--no-trunc" in command
+            return "".join(f"{line}\n" for line in self.running)
         assert command[1] == "info"
         if self.info_error:
             raise self.info_error
@@ -80,10 +82,14 @@ def inventory(**changes):
     return {"assets": [], "gaps": [], "php_probe_excluded": []} | changes
 
 
+def is_absent(given, **options):
+    return php_absence.look_for_php(given, **options)[0]
+
+
 def test_a_server_that_was_read_in_full_has_no_php(server):
     nginx = {"asset_id": "web", "product": "nginx"}
     gap = {"asset_id": "host", "reason": "nginx_runtime_unverified"}
-    assert php_absence.php_is_absent(inventory(assets=[nginx], gaps=[gap]))
+    assert is_absent(inventory(assets=[nginx], gaps=[gap]))
 
 
 # ── PHP somewhere ────────────────────────────────────────────────────────────
@@ -99,6 +105,7 @@ def test_a_server_that_was_read_in_full_has_no_php(server):
         "opt/lsws/lsphp83/bin/lsphp",
         "usr/local/bin/frankenphp",
         "opt/swoole-cli",
+        "usr/local/hestia/php/sbin/hestia-php",
         "usr/lib/apache2/modules/libphp8.4.so",
         "usr/lib/uwsgi/plugins/php_plugin.so",
         "etc/php/8.4/fpm/php.ini",
@@ -109,18 +116,18 @@ def test_a_server_that_was_read_in_full_has_no_php(server):
 def test_php_is_found_on_the_host_in_a_container_and_in_an_image(server, place, name):
     # "layers": an image or a stopped container, which no process shows.
     server.put(getattr(server, place), name, 0o755 if "bin" in name or "swoole" in name else 0o644)
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_a_link_named_php_counts(server):
     (server.web / "usr/bin/php").symlink_to("/opt/runtime")
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_files_about_php_are_not_php(server):
     server.put(server.host, "usr/share/bash-completion/completions/php", 0o644)
     server.put(server.host, "usr/share/vim/syntax/php.vim", 0o644)
-    assert php_absence.php_is_absent(inventory())
+    assert is_absent(inventory())
 
 
 TRACERS = ["phpcalls-bpfcc", "phpflow-bpfcc", "phpstat-bpfcc"]
@@ -131,54 +138,54 @@ def test_the_php_tracers_of_an_ubuntu_server_are_not_php(server):
     for name in TRACERS:
         server.put(server.host, f"usr/sbin/{name}")
         (server.host / "usr/sbin" / name).write_text("#!/bin/bash\n" + "x" * 42)
-    assert php_absence.php_is_absent(inventory())
+    assert is_absent(inventory())
 
 
 @pytest.mark.parametrize("name", TRACERS)
 def test_a_program_with_the_name_of_a_tracer_counts(server, name):
     server.put(server.host, f"usr/sbin/{name}")
     (server.host / "usr/sbin" / name).write_bytes(b"x" * 5000)
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 @pytest.mark.parametrize("name", ["phpcalls", "phpstat-bpfcc2", "php-bpfcc", "php8.3-bpfcc"])
 def test_a_name_like_that_of_a_tracer_counts(server, name):
     server.put(server.host, f"usr/sbin/{name}")
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_php_beside_the_tracers_counts(server):
     for name in TRACERS:
         server.put(server.host, f"usr/sbin/{name}")
     server.put(server.layers, "x/diff/usr/bin/php")
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_php_in_a_container_that_docker_does_not_show(server):
     pod = server.host.parent / "pod"
     server.put(pod, "usr/bin/php")
     server.process(70, pod, "pod", f"0::/machine.slice/libpod-{OTHER}.scope", fs="overlay")
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_php_in_a_mount_that_only_the_container_sees(server):
     server.put(server.web, "srv/tools/php")
     server.mount(50, "/srv", "tmpfs")
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_a_php_file_mounted_into_a_container(server):
     server.put(server.web, "srv/php")
     server.mount(50, "/srv/php", "ext4")
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_php_that_a_mount_covers_on_the_host_but_not_for_another_process(server):
     server.put(server.host, "srv/data/bin/php")
     server.mount(1, "/srv/data", "proc")
-    assert php_absence.php_is_absent(inventory())
+    assert is_absent(inventory())
     server.process(60, server.host, "without that mount", "0::/system.slice/x.service")
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 # ── Something was not looked at ──────────────────────────────────────────────
@@ -198,34 +205,34 @@ def test_php_that_a_mount_covers_on_the_host_but_not_for_another_process(server)
     ids=lambda changes: str(next(iter(changes.values()))[0].get("reason", next(iter(changes)))),
 )
 def test_a_doubt_in_the_inventory(server, changes):
-    assert not php_absence.php_is_absent(inventory(**changes))
+    assert not is_absent(inventory(**changes))
 
 
 @pytest.mark.parametrize("key", ["assets", "gaps", "php_probe_excluded"])
 def test_an_inventory_without_a_part(server, key):
     given = inventory()
     del given[key]
-    assert not php_absence.php_is_absent(given)
+    assert not is_absent(given)
 
 
 @pytest.mark.parametrize("fs", ["nfs4", "cifs", "fuse.sshfs", "autofs", "something_new"])
 @pytest.mark.parametrize("pid", [1, 50])
 def test_a_file_system_that_is_not_read(server, fs, pid):
     server.mount(pid, "/srv", fs)
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_a_network_mount_is_not_hidden_by_a_kernel_one(server):
     server.mount(1, "/srv", "nfs4")
     server.mount(1, "/srv", "proc")
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_the_mounts_of_an_ordinary_server_are_fine(server):
     server.mount(1, "/proc/sys/fs/binfmt_misc", "autofs")
     server.mount(1, "/proc/sys/fs/binfmt_misc", "binfmt_misc")
     server.mount(1, "/srv", "tmpfs")
-    assert php_absence.php_is_absent(inventory())
+    assert is_absent(inventory())
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
@@ -234,7 +241,7 @@ def test_a_directory_that_cannot_be_read(server, place):
     closed = getattr(server, place) / "srv"
     closed.chmod(0)
     try:
-        assert not php_absence.php_is_absent(inventory())
+        assert not is_absent(inventory())
     finally:
         closed.chmod(0o755)
 
@@ -242,12 +249,12 @@ def test_a_directory_that_cannot_be_read(server, place):
 @pytest.mark.parametrize("missing", ["root", "ns/mnt", "mountinfo"])
 def test_a_host_that_cannot_be_seen(server, missing):
     (server.proc / "1" / missing).unlink()
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_a_mount_table_that_cannot_be_read(server):
     (server.proc / "50" / "mountinfo").write_text("nonsense\n")
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def table(server, pid, *mounts):
@@ -280,19 +287,19 @@ def protected(server):
 
 
 def test_a_covered_mount_that_was_read_on_the_host(protected):
-    assert php_absence.php_is_absent(inventory())
+    assert is_absent(inventory())
 
 
 def test_php_in_a_mount_that_is_covered_only_for_a_service(protected):
     protected.put(protected.host, "run/user/1000/php")
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 @pytest.mark.parametrize("device, top", [("0:61", "/"), ("0:60", "/other")])
 def test_a_covered_mount_that_was_not_read_anywhere(protected, device, top):
     protected.covered[2] = (42, 41, device, top, "/run/user/1000", "tmpfs")
     table(protected, 60, *protected.covered)
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 @pytest.mark.parametrize(
@@ -306,12 +313,12 @@ def test_a_covered_mount_that_was_not_read_anywhere(protected, device, top):
 def test_a_mount_that_is_covered_on_the_host_too_was_not_read(protected, cover):
     table(protected, 1, ROOT, RUN, USER, cover)
     table(protected, 8, ROOT, RUN, USER, cover)
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_a_mount_that_is_gone(server):
     table(server, 50, (30, 2, "0:50", "/", "/", "overlay"), (31, 30, "8:9", "/", "/gone", "ext4"))
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_a_process_that_ends_during_the_walk(server, monkeypatch):
@@ -324,12 +331,12 @@ def test_a_process_that_ends_during_the_walk(server, monkeypatch):
         return real(path)
 
     monkeypatch.setattr(php_absence.os, "scandir", scandir)
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_a_running_container_without_a_process_here(server):
     server.running.append(OTHER)  # Docker on another machine, or started meanwhile
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 @pytest.mark.parametrize(
@@ -339,16 +346,16 @@ def test_a_running_container_without_a_process_here(server):
 )
 def test_an_image_store_that_was_not_walked(server, info):
     server.info = info
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_containerd_images_are_walked(server):
     server.info = "overlayfs\t/var/lib/docker\n"
     store = f"var/lib/containerd/{php_absence.CONTAINERD_LAYERS}"
     (server.host / store).mkdir(parents=True)
-    assert php_absence.php_is_absent(inventory())
+    assert is_absent(inventory())
     server.put(server.host, f"{store}/snapshots/3/fs/usr/bin/php")
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 @pytest.mark.parametrize(
@@ -356,16 +363,145 @@ def test_containerd_images_are_walked(server):
 )
 def test_docker_that_does_not_answer(server, error):
     server.info_error = error
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
 
 
 def test_out_of_time(server):
-    assert not php_absence.php_is_absent(inventory(), budget_seconds=-1)
+    assert not is_absent(inventory(), budget_seconds=-1)
 
 
 def test_hardshell_inside_a_container(server, tmp_path):
     (tmp_path / "marker").write_text("")
-    assert not php_absence.php_is_absent(inventory())
+    assert not is_absent(inventory())
+
+
+# ── A server with a PHP that was seen ───────────────────────────────────────
+
+ELF = b"\x7fELF"
+SEEN = {"asset_id": "web", "product": "php", "version": "8.3.7"}
+
+
+def php(version="8.3.7"):
+    return ELF + b"\0" * 99 + f"X-Powered-By: PHP/{version}\0".encode()
+
+
+def unverified(**changes):
+    """The places for which the search adds a gap."""
+    _, gaps = php_absence.look_for_php(inventory(**{"assets": [SEEN]} | changes))
+    assert all(
+        gap == {**gap, "reason": "php_runtime_unverified", "blocks_status": False} for gap in gaps
+    )
+    return [gap["asset_id"] for gap in gaps]
+
+
+def test_an_idle_php_in_a_running_image_without_evidence(server):
+    # The case of cron: no process, nothing in the metadata of the image, no other PHP.
+    server.put(server.web, "opt/app/bin/php", content=php())
+    assert unverified(assets=[]) == ["web"]
+
+
+def test_a_server_without_php_gets_no_gap(server):
+    assert unverified(assets=[]) == []
+
+
+@pytest.mark.parametrize("name", ["usr/local/bin/php", "opt/tool/hestia-php", "opt/swoole-cli"])
+@pytest.mark.parametrize(
+    "place, version, gaps",
+    [
+        ("web", "8.3.7", []),
+        ("web", "8.1.2", ["web"]),
+        ("layers", "8.3.7", []),
+        ("layers", "8.1.2", ["host"]),
+        ("host", "8.3.7", ["host"]),  # nothing confirms a PHP of the host itself
+    ],
+)
+def test_a_program_needs_a_runtime_of_its_version(server, name, place, version, gaps):
+    server.put(getattr(server, place), name, content=php(version))
+    assert unverified() == gaps
+
+
+def test_the_runtime_of_one_container_says_nothing_about_another(server):
+    api = server.host.parent / "api"
+    server.put(api, "usr/bin/php", content=php())
+    server.process(70, api, "api", f"0::/system.slice/docker-{OTHER}.scope", fs="overlay")
+    server.running.append(f"{OTHER}\tapi")
+    assert unverified() == ["api"]
+
+
+def test_a_container_that_docker_does_not_show_is_part_of_the_host(server):
+    pod = server.host.parent / "pod"
+    server.put(pod, "usr/bin/php", content=php())
+    server.process(70, pod, "pod", f"0::/machine.slice/libpod-{OTHER}.scope", fs="overlay")
+    assert unverified() == ["host"]
+
+
+@pytest.mark.parametrize(
+    "name, content, gaps",
+    [
+        ("usr/local/bin/docker-php-entrypoint", b"#!/bin/sh\n", []),
+        ("usr/bin/php-tool", ELF + b"no version in here", ["web"]),
+        ("usr/bin/php", php("8.3.7") + php("8.1.2"), ["web"]),
+        ("usr/sbin/php-embed", ELF + b"needs libphp.so", []),
+        ("usr/lib/libphp.so", php(), []),
+        ("usr/lib/libphp.so", php("8.1.2"), ["web"]),
+        ("usr/lib/php_redis.so", ELF + b"get_module", []),
+        ("usr/lib/libphp.so", ELF + b"no version in here", ["web"]),
+        ("usr/bin/php-ext", ELF + b"get_module", ["web"]),
+        ("usr/local/etc/php/php.ini-production", b"", []),
+    ],
+)
+def test_what_a_file_holds_decides(server, name, content, gaps):
+    server.put(server.web, name, content=content)
+    assert unverified() == gaps
+
+
+def test_a_link_is_judged_by_what_it_leads_to(server):
+    server.put(server.web, "opt/runtime", content=php("8.1.2"))
+    server.put(server.host, "opt/runtime", content=php("8.3.7"))
+    (server.web / "usr/bin/php").symlink_to("/opt/runtime")  # inside the container
+    assert unverified() == ["web"]
+
+
+def test_a_link_that_leads_nowhere_is_a_trace(server):
+    (server.web / "usr/bin/php").symlink_to("/gone")
+    assert unverified() == []
+    assert unverified(assets=[]) == ["web"]
+
+
+def test_a_link_in_an_image_does_not_lead_to_the_host(server):
+    server.put(server.host, "opt/runtime", content=php("8.1.2"))
+    (server.layers / "l1").mkdir()
+    (server.layers / "l1/php").symlink_to(server.host / "opt/runtime")
+    assert unverified() == []
+
+
+def test_a_search_that_was_not_finished_is_a_gap(server):
+    server.mount(1, "/srv", "nfs4")
+    assert unverified() == ["host"]
+    assert unverified(assets=[]) == ["host"]
+
+
+def test_a_file_that_cannot_be_read_is_a_gap(server, monkeypatch):
+    server.put(server.web, "usr/bin/php", content=php())
+
+    def refuse(*_):
+        raise PermissionError
+
+    monkeypatch.setattr(php_absence._Search, "_read_version", staticmethod(refuse))
+    assert unverified() == ["host"]
+
+
+def test_a_gap_that_is_already_there_is_not_repeated(server):
+    server.put(server.web, "usr/bin/php", content=php("8.1.2"))
+    known = {"asset_id": "web", "reason": "php_runtime_unverified"}
+    assert unverified(gaps=[known]) == []
+
+
+@pytest.mark.parametrize("name", ["swoole-cli", "Hestia-PHP", "php8.4", "lsphp", "frankenphp"])
+def test_processes_and_files_are_judged_by_the_same_names(server, name):
+    assert early_warning.names_product(name, "php")
+    server.put(server.host, f"opt/{name}")
+    assert unverified(assets=[]) == ["host"]
 
 
 # ── `hardshell watch` ────────────────────────────────────────────────────────
@@ -413,6 +549,19 @@ def watch(server, tmp_path, monkeypatch):
 def test_watch_without_php_does_not_wait_for_php_news(watch, fail):
     watch.php["fail"] = fail
     assert watch() == (0, [], True)
+
+
+def test_watch_searches_also_when_the_news_of_php_is_complete(watch, server, tmp_path):
+    watch.php.update(gaps=[], observed_at=watch.nginx["observed_at"])
+    assert watch() == (0, [], None)
+    server.put(server.web, "opt/app/bin/php")
+    assert watch() == (0, [], None)  # the exit code of the free check stays the same
+    report = json.loads((tmp_path / "early-warning.json").read_text())
+    gap = {"asset_id": "web", "reason": "php_runtime_unverified", "blocks_status": False}
+    assert report["coverage_gaps"] == [gap]
+    now = int(datetime.fromisoformat(report["generated_at"].replace("Z", "+00:00")).timestamp())
+    payload = guardian.build_payload(clean_scan(now), report, tmp_path, now)
+    assert payload["overall_status"] == "partial_verified"
 
 
 def test_watch_keeps_the_gaps_of_other_sources(watch):

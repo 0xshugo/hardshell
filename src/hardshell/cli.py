@@ -1611,7 +1611,7 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
 
     from hardshell.early_warning import build_report, collect_inventory
     from hardshell.intel.vendor import fetch_nginx, fetch_php
-    from hardshell.php_absence import php_is_absent
+    from hardshell.php_absence import look_for_php
 
     state = _guardian_root() / "build" / "state"
     advisories = []
@@ -1666,9 +1666,12 @@ async def _run_watch(inventory_path, output, ai, config_path=None):
         else:
             php_policy, config_gap = _watch_php_policy(config_path)
             inventory = await asyncio.to_thread(collect_inventory, php_policy=php_policy)
+            # The probes see only what runs right now, so the files are searched every time.
+            php_absent, file_gaps = await asyncio.to_thread(look_for_php, inventory)
+            inventory["gaps"] = [*inventory["gaps"], *file_gaps]
             # News of PHP that is missing matters only when there may be a PHP to warn about.
-            if php_gaps and await asyncio.to_thread(php_is_absent, inventory):
-                php_absent = True
+            php_absent = php_absent and bool(php_gaps)
+            if php_absent:
                 intel["gaps"] = gaps[len(php_gaps) :]
                 nginx_stamps = observed_stamps[1:] if php_observed_at else observed_stamps
                 intel["observed_at"] = min(nginx_stamps) if nginx_stamps else None

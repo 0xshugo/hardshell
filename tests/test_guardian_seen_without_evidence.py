@@ -277,6 +277,10 @@ PROCESSES = {
         {"comm": "php", "content": HEADER + "\nX-Powered-By: PHP/8.1.2"},
         {"php": None},
     ),
+    "swoole-cli": ({"comm": "swoole-cli", "content": HEADER}, {"php": PHP}),
+    "hestia-php": ({"comm": "hestia-php", "content": HEADER}, {"php": PHP}),
+    "hestia-nginx": ({"comm": "hestia-nginx", "content": "nginx"}, {"nginx": None}),
+    "a tool that watches PHP": ({"comm": "php-fpm_exporte", "content": "go"}, {"php": None}),
     "no version in the file": ({"comm": "nginx", "content": "nginx"}, {"nginx": None}),
     "gVisor": ({"comm": "runsc-sandbox"}, {"php": None, "nginx": None}),
     "ended": ({"comm": "php-fpm", "content": HEADER, "state": "Z"}, {}),
@@ -289,6 +293,16 @@ PROCESSES = {
 def test_what_a_process_runs(case, tmp_path):
     process, expected = PROCESSES[case]
     assert one_process(tmp_path, **process) == expected
+
+
+def test_a_version_across_two_parts_of_a_program_is_found(tmp_path, monkeypatch):
+    monkeypatch.setattr(early_warning, "PROGRAM_CHUNK_BYTES", 64)
+    program = tmp_path / "php"
+    for offset in range(130):
+        program.write_bytes(b"\x7f" * offset + b"X-Powered-By: PHP/8.3.17" + b"\0" * 80)
+        assert early_warning._program_version(program, "php", {}) == "8.3.17"
+    program.write_bytes(b"\0" * 40 + b"X-Powered-By: PHP/8.3.17")
+    assert early_warning._program_version(program, "php", {}) == "8.3.17"
 
 
 # ── The allowlist ────────────────────────────────────────────────────────────

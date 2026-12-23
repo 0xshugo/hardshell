@@ -519,6 +519,26 @@ def test_other_file_systems_and_narrow_roots_are_left_out_parts(
     assert rt.host_parts_left_out(roots) == left_out
 
 
+KERNEL_OR_MEMORY = ["proc", "sysfs", "tmpfs", "overlay", "squashfs", "cgroup2", "autofs", "nsfs"]
+
+
+@pytest.mark.parametrize(
+    "fs",
+    "ext4 nfs4 cifs smb3 virtiofs 9p fuse.sshfs fuseblk ceph exfat vfat reiserfs "
+    "something_new".split()
+    + KERNEL_OR_MEMORY,
+)
+def test_only_file_systems_known_to_hold_no_programs_are_passed_over(
+    fs: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = tmp_path / "mountinfo"
+    table.write_text(MOUNT.format("/", "ext4") + MOUNT.format("/nonexistent-data", fs))
+    monkeypatch.setattr(rt, "MOUNTINFO", table)
+    assert rt.host_parts_left_out(["/"]) == (
+        [] if fs in KERNEL_OR_MEMORY else ["/nonexistent-data"]
+    )
+
+
 @pytest.mark.parametrize(
     ("stderr", "code", "missed"),
     [

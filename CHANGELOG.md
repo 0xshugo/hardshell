@@ -28,7 +28,10 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 - **`allowlisted` in the scan report** (2026-12-23): how many findings the `allowlist` took out, by
   severity and in CISA KEV. The findings shown, the score, the notification and the exit code are
   as before. `hardshell guardian send` counts them as open and the check as partial, so a summary
-  is never "verified" because of the allowlist. No new item is sent.
+  is never "verified" because of the allowlist. No new item is sent. In the JSON of the free scan,
+  taking out a finding that has only a GHSA number with the `allowlist` now changes `kev_checked`
+  from `true` to `false`: what was taken out is also matched against CISA KEV, and a finding
+  without a CVE number cannot be.
 - **`kev_checked` in the scan report** (2026-12-23): `true` when `--enrich` really matched the
   findings against a valid CISA KEV catalog, so "none exploited" and "not checked" can be told
   apart. An empty or malformed catalog, a scan in which neither `trivy` nor `grype` finished the
@@ -65,6 +68,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   and stopped containers of Docker) and in every running container. Only when all of it was read
   and no PHP was found are the gaps of the PHP sources left out, so that `watch` can exit 0; the
   report then says `php_confirmed_absent`. Anything that could not be read leaves them as before.
+- **`hardshell watch` also looks for PHP that is not running** (2026-12-24): the same search now runs
+  every time, so that PHP started by cron is seen. PHP files that no checked version explains, and a
+  search that could not be finished, are listed as `php_runtime_unverified` in `coverage_gaps`.
+  The exit code is unchanged; a run takes some seconds longer. Running programs whose name contains
+  `nginx` or `php`, and `swoole-cli`, are now recognised as nginx and PHP.
+- **`runtime-eol` lists every other disk it did not search** (2026-12-24): file systems of any type
+  that is not known to hold no programs (CIFS, virtiofs, 9p, SSHFS, NTFS through FUSE, Ceph, exFAT,
+  ReiserFS and unknown ones) are in `not_searched`, and the scanner is then `partial`.
 - **A scanner that did not look no longer reads as "nothing found"** (2026-12-23):
   `hardshell scan --scanner all` now lists scanners that are not installed as `unavailable`, and
   `nuclei` without a target fails; both make the scan partial (exit 2). `scanner_evidence` gains

@@ -69,10 +69,13 @@ PRUNE = (
     "/snap",
 )
 MOUNTINFO = Path("/proc/self/mountinfo")
-# File systems that can hold programs of the host. ``find -xdev`` does not enter one that is
-# mounted below a root.
-DISK_FILESYSTEMS = frozenset(
-    ("bcachefs", "btrfs", "ext2", "ext3", "ext4", "f2fs", "jfs", "nfs", "nfs4", "xfs", "zfs")
+# File systems that hold no installed programs of the host: made by the kernel, kept in memory, or
+# container layers and read-only images. ``find -xdev`` does not enter one that is mounted below a
+# root, so every other type, also an unknown one, counts as a part that was not searched.
+NOT_DISK_FILESYSTEMS = frozenset(
+    "autofs binfmt_misc bpf cgroup cgroup2 configfs debugfs devpts devtmpfs efivarfs fuse.lxcfs "
+    "fusectl hugetlbfs mqueue nfsd nsfs overlay proc pstore ramfs "
+    "rpc_pipefs securityfs selinuxfs squashfs sysfs tmpfs tracefs".split()
 )
 _VERSION = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 # Bounded digit runs: int() raises on thousands of digits, and the files are untrusted.
@@ -296,7 +299,8 @@ def find_node_binaries(
 def host_parts_left_out(roots: list[str]) -> list[str]:
     """Parts of the host that a walk of ``roots`` does not enter; empty when it covers the host.
 
-    These are the host itself when ``/`` is not a root, and other file systems on disk.
+    These are the host itself when ``/`` is not a root, and other file systems, on a disk or on
+    the network.
     """
     searched = {os.path.realpath(root) for root in roots}
     if "/" not in searched:
@@ -309,7 +313,7 @@ def host_parts_left_out(roots: list[str]) -> list[str]:
         mounts = []  # not Linux
     for line in mounts:
         fields, _, source = line.partition(" - ")
-        if source.split(" ", 1)[0] not in DISK_FILESYSTEMS:
+        if source.split(" ", 1)[0] in NOT_DISK_FILESYSTEMS:
             continue
         point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields.split(" ")[4])
         if any(point == path or point.startswith(f"{path}/") for path in skipped):
