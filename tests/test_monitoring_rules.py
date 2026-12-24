@@ -294,7 +294,9 @@ def test_hardshell_rule_metrics_are_emitted_by_hardshell() -> None:
     emitted = set(
         re.findall(
             r"^([a-z_]+)[{ ]",
-            format_watch_metrics({}, now=0) + format_watch_metrics(ai_report, now=0, exit_status=3),
+            # Coverage gaps are emitted only when the run measured them (inventory collected).
+            format_watch_metrics({"coverage_gaps": []}, now=0)
+            + format_watch_metrics(ai_report, now=0, exit_status=3),
             re.M,
         )
     )

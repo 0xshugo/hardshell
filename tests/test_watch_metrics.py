@@ -36,6 +36,34 @@ def test_format_watch_metrics_counts_cases_gaps_and_discord():
     assert "hardshell_watch_last_run_timestamp 1795223438" in text
 
 
+def test_format_watch_metrics_leaves_coverage_gaps_out_when_inventory_failed():
+    """A run whose inventory failed measured no coverage, so it must not push 0.
+
+    The Pushgateway keeps the gauge from the last run that measured it; a 0 here made later
+    runs look like "more coverage gaps than a day ago" (HardshellCoverageGapsGrowing).
+    """
+    failed = {
+        "generated_at": "2026-12-24T01:06:08+00:00",
+        "status": "insufficient_evidence",
+        "cases": [],
+        "feed_gaps": [{"reason": "inventory_failed"}],
+    }
+    text = format_watch_metrics(failed, now=0)
+    assert "hardshell_watch_coverage_gaps_total" not in text
+    assert "hardshell_watch_feed_gaps_total 1" in text
+    assert "hardshell_watch_last_run_timestamp" in text
+
+
+@pytest.mark.parametrize(("gaps", "expected"), [([], 0), ([{"asset_id": "host"}], 1)])
+def test_format_watch_metrics_reports_measured_coverage_gaps(gaps, expected):
+    text = format_watch_metrics({"cases": [], "coverage_gaps": gaps}, now=0)
+    assert f"hardshell_watch_coverage_gaps_total {expected}\n" in text
+
+
+def test_format_watch_metrics_leaves_out_malformed_coverage_gaps():
+    assert "coverage_gaps_total" not in format_watch_metrics({"coverage_gaps": None}, now=0)
+
+
 @pytest.mark.asyncio
 async def test_push_watch_metrics_posts_and_handles_errors(monkeypatch):
     posted = []

@@ -194,7 +194,10 @@ def format_watch_metrics(
             counts[status] += 1
 
     feed_gaps = len(report.get("feed_gaps") or [])
-    coverage_gaps = len(report.get("coverage_gaps") or [])
+    # A run whose inventory failed has no coverage gaps at all, which is not "none". Leaving the
+    # gauge out keeps the last measured value in the Pushgateway (POST replaces only the metrics
+    # it sends), so a failed run does not read as 0 and later runs as "more than a day ago".
+    coverage_gaps = report.get("coverage_gaps")
     notification = report.get("notification")
     discord_failures = 0
     if isinstance(notification, dict):
@@ -219,9 +222,18 @@ def format_watch_metrics(
             "# HELP hardshell_watch_feed_gaps_total Official vendor feed gaps",
             "# TYPE hardshell_watch_feed_gaps_total gauge",
             f"hardshell_watch_feed_gaps_total {feed_gaps}",
-            "# HELP hardshell_watch_coverage_gaps_total Asset coverage gaps",
-            "# TYPE hardshell_watch_coverage_gaps_total gauge",
-            f"hardshell_watch_coverage_gaps_total {coverage_gaps}",
+        ]
+    )
+    if type(coverage_gaps) is list:
+        lines.extend(
+            [
+                "# HELP hardshell_watch_coverage_gaps_total Asset coverage gaps",
+                "# TYPE hardshell_watch_coverage_gaps_total gauge",
+                f"hardshell_watch_coverage_gaps_total {len(coverage_gaps)}",
+            ]
+        )
+    lines.extend(
+        [
             "# HELP hardshell_watch_discord_failures Consecutive Discord watch delivery failures",
             "# TYPE hardshell_watch_discord_failures gauge",
             f"hardshell_watch_discord_failures {discord_failures}",

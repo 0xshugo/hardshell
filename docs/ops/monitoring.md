@@ -273,6 +273,14 @@ hardshell ops request install-wheel --reason "venv lags the tree" --ref "Hardshe
 検証できない資産が 24 時間前より増えた（例: Coolify 再作成で nginx が古いタグに戻った）。
 `jq '.coverage_gaps' build/early-warning.json` で一覧し、`weekly-ops.md` の残債レビュー手順に従う。
 
+inventory 収集が失敗した回（`feed_gaps` に `inventory_failed`、`coverage_gaps` キーなし）は
+`hardshell_watch_coverage_gaps_total` を push しない。Pushgateway には直前に測れた値が残るので、
+失敗回が 0 として記録され、翌日その時刻と比べて「増えた」と誤って鳴ることはない。
+
+非 root の watch は `/proc/1/root` を読めないため、ファイル探索（`php_absence.look_for_php`）は
+毎回最初で止まり、`host` の `php_runtime_unverified` が常に 1 件残る（`blocks_status: false`、
+exit 2 にはならない）。これは定常値で、増減の原因ではない。
+
 ### HardshellScanStale
 
 daily（26h 超）または weekly（8 日超）のスキャン結果が Pushgateway に届いていない。
