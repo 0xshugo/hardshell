@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import resource
 import stat
 import subprocess
 import sys
@@ -427,13 +428,18 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
     _write(cg / "memory.max", "max\n")
     _write(cg / "memory.high", "5368709120\n")
     _write(cg / "memory.events", "low 0\nhigh 0\nmax 3\noom 0\noom_kill 1\n")
-    _write(cg / "memory.stat", "anon 2500000000\nfile 1400000000\n")
+    _write(
+        cg / "memory.stat",
+        "anon 2500000000\nfile 1400000000\nkernel 90000000\nkernel_stack 4000000\n"
+        "sock 8192\nshmem 65536\nfile_mapped 1000\n",
+    )
     proc = tmp_path / "proc"
     _write(
         proc / "meminfo",
         "MemTotal:       16000000 kB\nMemFree: 1 kB\nMemAvailable:    4000000 kB\n",
     )
     _write(proc / "loadavg", "1.25 0.90 0.70 2/900 12345\n")
+    _write(proc / "vmstat", "nr_free_pages 123\noom_kill 2\nnr_dirty 7\n")
     systemctl = _write(
         tmp_path / "bin" / "systemctl",
         "#!/usr/bin/env bash\n"
@@ -441,12 +447,17 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
         "  printf '%s\\n' LoadState=loaded ActiveState=inactive Result=success ExecMainStatus=0\n"
         "  exit 0\n"
         "fi\n"
-        'case "$2" in\n'
-        "  orca-server.service|docker.service) echo active ;;\n"
-        "  hardshell-watch.timer) echo inactive; exit 3 ;;\n"
-        "  secfeed-monitor.timer) echo failed; exit 3 ;;\n"
-        "  *) exit 4 ;;\n"
-        "esac\n",
+        # `is-active -- <units...>`: one state per unit, in order (one call for all units).
+        "shift; [[ $1 == -- ]] && shift; rc=0\n"
+        'for u in "$@"; do\n'
+        '  case "$u" in\n'
+        "    orca-server.service|docker.service) echo active ;;\n"
+        "    hardshell-watch.timer) echo inactive; rc=3 ;;\n"
+        "    secfeed-monitor.timer) echo failed; rc=3 ;;\n"
+        "    *) echo unknown; rc=4 ;;\n"
+        "  esac\n"
+        "done\n"
+        "exit $rc\n",
         0o755,
     )
     docker = _write(
@@ -1035,7 +1046,8 @@ def test_collector_reports_its_own_start_time_and_durations(fixture_env: dict[st
     steps = {k for k in s if k.startswith("host_health_step_duration_seconds{")}
     assert 'host_health_step_duration_seconds{step="containers"}' in steps
     assert 'host_health_step_duration_seconds{step="listeners"}' in steps
-    assert len(steps) == 11
+    assert len(steps) == 12
+    assert 'host_health_step_duration_seconds{step="vmstat"}' in steps
     assert 'host_health_step_duration_seconds{step="docker_snapshot"}' in steps
     timed_out = {k: v for k, v in s.items() if k.startswith("host_health_step_timed_out{")}
     assert set(timed_out.values()) == {0.0}
@@ -1059,7 +1071,9 @@ def test_collector_stays_bounded_when_calls_hang(
     assert result.returncode == 0
     assert elapsed < 15, f"collector took {elapsed:.1f}s with hung dependencies"
     s = _samples(result.stdout)
-    assert s["host_health_docker_readable"] == 0
+    # A hang is "slow", not "unreadable": the readable gauge is left out, the timeout is flagged.
+    assert "host_health_docker_readable" not in s
+    assert s['host_health_step_timed_out{step="docker_snapshot"}'] == 1
     assert s["host_health_run_duration_seconds"] < 10
     assert s['host_health_step_duration_seconds{step="units"}'] >= 1
     assert "host_load1" in s
@@ -1094,11 +1108,15 @@ def test_docker_timeout_is_a_partial_push_not_a_dead_run(
     result = _run_collector(fixture_env, "--print")
     assert time.monotonic() - started < 10
     s = _samples(result.stdout)
-    assert s["host_health_docker_readable"] == 0
+    # Slow is not unreadable: no host_health_docker_readable 0 (HostHealthDockerUnreadable stays
+    # quiet); only host_health_step_timed_out says the docker data is missing.
+    assert "host_health_docker_readable" not in s
+    assert "docker snapshot timed out" in result.stderr
     assert not any(k.startswith(("host_container_health{", "host_container_expected")) for k in s)
     assert s['host_health_step_timed_out{step="docker_snapshot"}'] == 1
     assert s['host_health_step_timed_out{step="listeners"}'] == 0
     assert s["host_health_listeners_readable"] == 1
+    assert s["host_health_listener_data_missing"] == 0
     assert s['systemd_unit_active{unit="orca-server.service"}'] == 1
     assert "host_load1" in s
 
@@ -1106,13 +1124,21 @@ def test_docker_timeout_is_a_partial_push_not_a_dead_run(
 def test_stages_run_concurrently_and_stage_budget_isolates_a_slow_one(
     fixture_env: dict[str, str], tmp_path: Path
 ) -> None:
-    # Every external call takes 3 s. Sequentially that is >= 3 s per call (units alone makes
-    # 4 + 1); concurrently the run is bounded by the slowest stage.
+    # systemctl takes 6 s and ss 3 s. Sequentially units + auto_sync + listeners is >= 13 s;
+    # concurrently the run is bounded by the slowest stage.
     def slow(name: str, body: str) -> Path:
         return _write(tmp_path / "bin" / name, f"#!/usr/bin/env bash\nsleep 3\n{body}\n", 0o755)
 
     fixture_env.update(
-        HOST_HEALTH_SYSTEMCTL=str(slow("sc", "echo active")),
+        # One `is-active` call for all units (6 s) and one `show` (6 s): the units stage runs
+        # past its 5 s budget.
+        HOST_HEALTH_SYSTEMCTL=str(
+            _write(
+                tmp_path / "bin" / "sc",
+                "#!/usr/bin/env bash\nsleep 6\nshift; shift; for u; do echo active; done\n",
+                0o755,
+            )
+        ),
         HOST_HEALTH_SS=str(slow("ss-slow", "echo 'LISTEN 0 1 0.0.0.0:22 0.0.0.0:*'")),
         HOST_HEALTH_STAGE_BUDGET="5",
         HOST_HEALTH_BUDGET="20",
@@ -1123,12 +1149,12 @@ def test_stages_run_concurrently_and_stage_budget_isolates_a_slow_one(
     assert result.returncode == 0, result.stderr
     assert elapsed < 12, f"stages did not overlap: {elapsed:.1f}s"
     s = _samples(result.stdout)
-    # units makes 4 sequential 3 s calls: it hits its 5 s stage budget and is flagged, while the
+    # units waits 6 s on systemctl: it hits its 5 s stage budget and is flagged, while the
     # listeners stage (one 3 s call) finishes normally.
     assert s['host_health_step_timed_out{step="units"}'] == 1
     assert s['host_health_step_timed_out{step="listeners"}'] == 0
     assert 'host_public_listener{port="22",proto="tcp",addr_scope="all",process="unknown"}' in s
-    assert 'systemd_unit_active{unit="hardshell-watch.timer"}' in s
+    assert 'systemd_unit_active{unit="hardshell-watch.timer"}' not in s
     assert s["host_health_run_duration_seconds"] < 10
 
 
@@ -1138,3 +1164,141 @@ def test_max_parallel_one_still_collects_everything(fixture_env: dict[str, str])
     assert s["host_health_docker_readable"] == 1
     assert s["host_health_listeners_readable"] == 1
     assert s['systemd_unit_active{unit="orca-server.service"}'] == 1
+
+
+# --- 2026-12-24: slow is not unreadable, OOM kills, cgroup breakdown, no polling -----------
+
+
+def test_listener_timeout_leaves_readable_out_and_flags_missing_data(
+    fixture_env: dict[str, str], tmp_path: Path
+) -> None:
+    hang = _write(tmp_path / "bin" / "ss-hang", "#!/usr/bin/env bash\nsleep 20\n", 0o755)
+    fixture_env.update(HOST_HEALTH_SS=str(hang), HOST_HEALTH_STEP_TIMEOUT="1")
+    started = time.monotonic()
+    result = _run_collector(fixture_env, "--print")
+    assert time.monotonic() - started < 10
+    s = _samples(result.stdout)
+    assert "host_health_listeners_readable" not in s
+    assert s["host_health_listener_data_missing"] == 1
+    assert s['host_health_step_timed_out{step="listeners"}'] == 1
+    assert not any(k.startswith("host_public_listener{") for k in s)
+    # docker was fast: its gauge is still there.
+    assert s["host_health_docker_readable"] == 1
+    assert "listener stage timed out" in result.stderr
+
+
+def test_ss_failure_is_unreadable_and_missing(fixture_env: dict[str, str]) -> None:
+    fixture_env["HOST_HEALTH_SS"] = "false"
+    s = _samples(_run_collector(fixture_env, "--print").stdout)
+    assert s["host_health_listeners_readable"] == 0
+    assert s["host_health_listener_data_missing"] == 1
+    assert s['host_health_step_timed_out{step="listeners"}'] == 0
+
+
+def test_listener_data_present_is_not_missing(fixture_env: dict[str, str]) -> None:
+    s = _samples(_run_collector(fixture_env, "--print").stdout)
+    assert s["host_health_listeners_readable"] == 1
+    assert s["host_health_listener_data_missing"] == 0
+
+
+def test_docker_error_is_still_unreadable(fixture_env: dict[str, str]) -> None:
+    # A fast failure (daemon down, no socket access) is not a timeout: readable stays 0.
+    fixture_env["HOST_HEALTH_DOCKER"] = "false"
+    s = _samples(_run_collector(fixture_env, "--print").stdout)
+    assert s["host_health_docker_readable"] == 0
+    assert s['host_health_step_timed_out{step="docker_snapshot"}'] == 0
+
+
+def test_collector_pushes_host_oom_kills_from_vmstat(
+    fixture_env: dict[str, str], tmp_path: Path
+) -> None:
+    s = _samples(_run_collector(fixture_env, "--print").stdout)
+    assert s["host_health_oom_kills_total"] == 2
+    (tmp_path / "proc" / "vmstat").unlink()
+    result = _run_collector(fixture_env, "--print")
+    assert "host_health_oom_kills_total" not in _samples(result.stdout)
+    assert "cannot read" in result.stderr and "vmstat" in result.stderr
+    assert "host_load1" in _samples(result.stdout)
+
+
+def test_collector_pushes_cgroup_memory_breakdown(
+    fixture_env: dict[str, str], tmp_path: Path
+) -> None:
+    s = _samples(_run_collector(fixture_env, "--print").stdout)
+    assert s["orca_server_memory_current_bytes"] == 4_000_000_000
+    assert s["orca_server_memory_anon_bytes"] == 2_500_000_000
+    assert s["orca_server_memory_file_bytes"] == 1_400_000_000
+    assert s["orca_server_memory_kernel_bytes"] == 90_000_000
+    assert s["orca_server_memory_shmem_bytes"] == 65536
+    assert s["orca_server_memory_sock_bytes"] == 8192
+    assert s["orca_server_memory_events_high_total"] == 0
+    assert s["orca_server_memory_events_max_total"] == 3
+    assert s["orca_server_memory_events_oom_total"] == 0
+    assert s["orca_server_memory_events_low_total"] == 0
+    # memory.stat / memory.events unreadable: the breakdown is skipped quietly, the rest stays.
+    (tmp_path / "cgroup" / "memory.stat").chmod(0)
+    (tmp_path / "cgroup" / "memory.events").unlink()
+    result = _run_collector(fixture_env, "--print")
+    s = _samples(result.stdout)
+    if os.geteuid() != 0:  # root reads mode-0 files
+        breakdown = ("orca_server_memory_file", "orca_server_memory_anon")
+        assert not any(k.startswith(breakdown) for k in s)
+    assert not any(k.startswith("orca_server_memory_events_") for k in s)
+    assert s["orca_server_memory_current_bytes"] == 4_000_000_000
+    assert s["host_health_orca_server_cgroup_readable"] == 1
+    assert "memory.stat" not in result.stderr and "memory.events" not in result.stderr
+
+
+def test_units_use_one_systemctl_call_and_skip_short_answers(
+    fixture_env: dict[str, str], tmp_path: Path
+) -> None:
+    log = tmp_path / "systemctl.log"
+    one_line = _write(
+        tmp_path / "bin" / "systemctl-short",
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{log}"\n'
+        "[[ $1 == is-active ]] && echo active\nexit 0\n",
+        0o755,
+    )
+    fixture_env["HOST_HEALTH_SYSTEMCTL"] = str(one_line)
+    result = _run_collector(fixture_env, "--print")
+    calls = [ln for ln in log.read_text().splitlines() if ln.startswith("is-active")]
+    units = "hardshell-watch.timer secfeed-monitor.timer orca-server.service docker.service"
+    assert calls == [f"is-active -- {units}"]
+    # One state for four units: no positional guessing, no systemd_unit_active at all.
+    assert "systemd_unit_active" not in _samples(result.stdout)
+    assert "returned 1 states for 4 units" in result.stderr
+
+
+def test_collector_does_not_poll_while_waiting(fixture_env: dict[str, str], tmp_path: Path) -> None:
+    """The unit runs under CPUQuota: waiting on a slow stage must cost (almost) no CPU.
+
+    The old wait loop forked `sleep 0.05` and `$(jobs -rp)` 20 times a second (~0.12 CPU-s per
+    second), more than a 10% quota, so stages starved (2026-12-23).
+    """
+    code = "\n".join(
+        ln for ln in COLLECTOR.read_text().splitlines() if not ln.lstrip().startswith("#")
+    )
+    assert "jobs -rp" not in code
+    assert not re.search(r"\bsleep\s+0?\.\d", code)
+    slow = _write(
+        tmp_path / "bin" / "docker-slow",
+        "#!/usr/bin/env bash\nexec sleep 4\n",
+        0o755,
+    )
+    fixture_env.update(HOST_HEALTH_DOCKER=str(slow))
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    started = time.monotonic()
+    result = _run_collector(fixture_env, "--print")
+    elapsed = time.monotonic() - started
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
+    assert result.returncode == 0
+    assert elapsed >= 4
+    assert cpu < 0.6, f"collector used {cpu:.2f} CPU-s while waiting {elapsed:.1f}s"
+
+
+def test_host_health_unit_cpu_quota_leaves_room_for_a_run() -> None:
+    unit = (MON / "hardshell-host-health.service").read_text()
+    (quota,) = re.findall(r"^CPUQuota=(\d+)%$", unit, re.M)
+    assert 20 <= int(quota) <= 50
+    assert "TimeoutStartSec=30" in unit

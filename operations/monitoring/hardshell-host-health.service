@@ -18,7 +18,11 @@ TimeoutStartSec=30
 # start the next run until the previous one is gone.
 TimeoutStopSec=10
 Nice=10
-CPUQuota=10%
+# A run needs about 0.5 CPU-seconds (two docker CLI calls are most of it). At 10% that alone
+# took ~5 s of wall time and, with the old 50 ms poll loop also eating the quota, stages hit
+# their 12 s budget in half the runs (2026-12-23). 25% keeps a run at a few seconds; Nice=10
+# still yields to everything else under contention.
+CPUQuota=25%
 MemoryMax=128M
 TasksMax=32
 

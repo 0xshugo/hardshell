@@ -100,6 +100,8 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [HardshellEventNotifyFailing](#hardshelleventnotifyfailing) | warning | hardshell_alerts | Shugo sudo | 0 / 2 |
 | [HostHealthPushStale](#hosthealthpushstale) | critical | host_health_alerts | Shugo sudo / あらもと | 0 / 1–2 |
 | [HostHealthDockerUnreadable](#hosthealthdockerunreadable) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
+| [HostHealthStageTimingOut](#hosthealthstagetimingout) | warning | host_health_alerts | bot（調査・PR）→ Shugo sudo | 0 / 2 |
+| [HostHealthListenerDataMissing](#hosthealthlistenerdatamissing) | warning | host_health_alerts | bot（調査・PR）→ Shugo sudo | 0 / 2 |
 | [HardshellAutoSyncAborting](#hardshellautosyncaborting) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
 | [OrcaServerCgroupUnreadable](#orcaservercgroupunreadable) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
 | [OrcaServerTasksNearLimit](#orcaservertasksnearlimit) | warning / critical | host_health_alerts | Shugo sudo | 0 / 2 |
@@ -112,6 +114,7 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [OrcaSessionReaperCloseFailures](#orcasessionreaperclosefailures) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
 | [OrcaSessionReaperStale](#orcasessionreaperstale) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
 | [HostRootDiskHigh](#hostrootdiskhigh) | warning / critical | host_health_alerts | Shugo sudo | 0 / 2 |
+| [HostOOMKill](#hostoomkill) | warning | host_health_alerts | Shugo sudo（kernel log）/ あらもと | 0 / 1–2 |
 | [HostMemoryAvailableLow](#hostmemoryavailablelow) | warning | host_health_alerts | あらもと / Shugo sudo | 0 / 1–2 |
 | [SystemdUnitInactive](#systemdunitinactive) | critical（service）/ warning（timer） | host_health_alerts | Shugo sudo | 0 / 2 |
 | [PublicListenerNew](#publiclistenernew) | warning | host_health_alerts | Shugo sudo（ポートの停止・firewall） | 0 / 2 |
@@ -428,17 +431,45 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 
 ### HostHealthDockerUnreadable
 
-- **意味**: 収集器が Docker を読めない（`host_health_docker_readable == 0` が 15 分）。この間 `ContainerDown` と `ContainerUnhealthy` は盲目（系列が消えるので鳴らない）。
+- **意味**: 収集器が Docker を読めない（`host_health_docker_readable == 0` が 15 分）。この間 `ContainerDown` と `ContainerUnhealthy` は盲目（系列が消えるので鳴らない）。`docker_snapshot` ステージの時間切れ（遅いだけ）は 0 にせず系列ごと出さないので、ここには入らない（[HostHealthStageTimingOut](#hosthealthstagetimingout)）。2026-12-23 の 10 回の発報はこの区別が無かったための誤報。
 - **診断**:
   ```bash
   id <収集器ユーザー>                      # docker グループに入っているか
   docker ps --format '{{.Names}}'          # 収集器ユーザーのシェルで実行（権限エラー・timeout を確認）
   systemctl status hardshell-host-health --no-pager
   ```
-- **原因**: `docker.service` の停止、収集器ユーザーの docker グループ喪失・ソケット権限の変更、`docker ps` の 10 秒 timeout 超過。
+- **原因**: `docker.service` の停止、収集器ユーザーの docker グループ喪失・ソケット権限の変更、`docker ps` / `docker inspect` のエラー終了。
 - **修正**: docker.service が止まっていれば復旧（`SystemdUnitInactive` も出る）。権限は収集器ユーザーを docker グループへ戻す（Shugo）。復旧後は次の 60 秒サイクルで解消する。
 - **Tier**: 0 / 2
 - **誤検知**: Docker 再起動直後の一時的な失敗（`for: 15m` で吸収）。
+
+### HostHealthStageTimingOut
+
+- **意味**: 収集器の並行ステージ（ラベル `step`: `docker_snapshot` / `rootfs` / `units` / `auto_sync`）が 15 分間、毎回予算（`HOST_HEALTH_STAGE_BUDGET`、既定 12 秒）を使い切った。その系列は push されない。`docker_snapshot` なら `ContainerDown` / `ContainerUnhealthy`、`units` なら `SystemdUnitInactive` が盲目。`listeners` は [HostHealthListenerDataMissing](#hosthealthlistenerdatamissing) が受け持つ。
+- **診断**:
+  ```bash
+  pq 'host_health_step_duration_seconds'
+  pq 'host_load1'
+  systemctl show hardshell-host-health.service -p CPUQuotaPerSecUSec -p CPUUsageNSec
+  ```
+- **原因**: 呼び出し先が遅い（Docker デーモンの応答遅延、D-Bus の詰まり）、unit の `CPUQuota` に対して run の CPU が多すぎる（2026-12-23: `CPUQuota=10%` と 50 ms ごとの poll ループで stage が CPU 待ちになり、run の半分で時間切れ。poll を廃止し 25% に上げた）、ホストの CPU 飽和。
+- **修正**: 呼び出しを軽くする・予算を見直す PR（bot、Tier 0）→ 反映は `apply-monitoring`（opsd / Shugo）。Docker デーモン自体の不調は Shugo。1 回だけの時間切れは `host_health_step_timed_out{step}` に出るだけで鳴らない。
+- **Tier**: 0 / 2
+- **誤検知**: 長い高負荷（大きなビルド・スキャン）の間。負荷が下がって次の run が予算内に収まれば解消する。
+
+### HostHealthListenerDataMissing
+
+- **意味**: 3 回続けて（60 秒周期で `for: 2m`）`host_public_listener` のデータが無い（`host_health_listener_data_missing == 1`）。公開ポートの検知（`PublicListenerNew` / `PublicListenerUnexpected`）が欠けている。
+- **診断**:
+  ```bash
+  pq 'host_health_listeners_readable'
+  pq 'host_health_step_timed_out{step="listeners"}'
+  ss -ltnHp | head -5
+  ```
+- **原因**: `host_health_listeners_readable == 0` なら `ss` が失敗した（バイナリ・権限・netlink の制限）。`host_health_listeners_readable` が無く `host_health_step_timed_out{step="listeners"} == 1` なら時間切れ（[HostHealthStageTimingOut](#hosthealthstagetimingout) と同じ原因）。
+- **修正**: 欠けている間は `ss -ltnp` を手で見て公開ポートを確認する（bot）。収集器の修正は PR（bot、Tier 0）→ 反映は `apply-monitoring`（opsd / Shugo）。
+- **Tier**: 0 / 2
+- **誤検知**: 1〜2 回だけの欠落は鳴らない。Pushgateway が止まっている間は値が古いまま残るので `HostHealthPushStale` を先に見る。
 
 ### HardshellAutoSyncAborting
 
@@ -544,10 +575,11 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **診断**:
   ```bash
   pq 'increase(orca_server_memory_events_high_total[1h])'
-  pq 'orca_server_memory_anon_bytes / orca_server_memory_high_bytes'
+  pq '{__name__=~"orca_server_memory_(current|anon|file|shmem|kernel|sock)_bytes"}'
   pq 'orca_session_reaper_terminals'
   ```
-- **原因**: [OrcaServerMemoryNearHigh](#orcaservermemorynearhigh) と同じ。
+- **履歴で中身を見る**: 発報時刻の前後を Prometheus の range query（Grafana Explore）で見る。`memory.current` の内訳は `orca_server_memory_anon_bytes`（プロセスのヒープ・回収不可）、`_file_bytes`（page cache、回収可能）、`_shmem_bytes`（tmpfs / 共有メモリ、swap 無しでは回収不可）、`_kernel_bytes`（slab・スタック・ページテーブル）、`_sock_bytes`。anon が MemoryHigh に迫っていればセッション・エージェントの増加、file が大きく anon が低ければビルドやログ読みによる page cache で、スロットリングは回収で収まる（実害は小さい）。shmem / kernel の増加は tmpfs への書き込みやプロセス・スレッドの急増を疑う。
+- **原因**: [OrcaServerMemoryNearHigh](#orcaservermemorynearhigh) と同じ。page cache（file）だけで MemoryHigh を超えた場合もカウンタは増える。
 - **修正**: 同上（bot がセッション整理）。
 - **Tier**: 0 / 0
 - **誤検知**: 短いバーストでも 1 回カウンタが増えれば鳴る。繰り返さなければ様子見でよい。
@@ -607,6 +639,20 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **修正**: `docker image prune` / `docker builder prune`、古いレポート削除、`journalctl --vacuum-size` はいずれも Shugo（削除は破壊的操作）。
 - **Tier**: 0 / 2
 - **誤検知**: weekly の trivy-image 実行中の一時 tar（スキャン終了で戻る）。
+
+### HostOOMKill
+
+- **意味**: 直近 15 分にホストのどこかでカーネルが OOM kill した（`increase(host_health_oom_kills_total[15m]) > 0`、元は `/proc/vmstat` の `oom_kill`）。グローバル OOM と各 cgroup の MemoryMax / コンテナの `mem_limit` による kill の両方を数える。orca-server.service 内なら `OrcaServerOOMKill`（critical）も同時に出る。2026-12-22〜23 に 1 件起きたが当時は無警報だった。
+- **診断**:
+  ```bash
+  pq 'increase(host_health_oom_kills_total[1h])'
+  docker ps -a --filter status=exited --format '{{.Names}}	{{.Status}}' | head
+  docker inspect -f '{{.Name}} {{.State.OOMKilled}}' $(docker ps -aq) | grep -w true
+  ```
+- **原因**: コンテナの `mem_limit` 到達（`State.OOMKilled=true`）、orca-server.service の MemoryMax 到達、ホスト全体のメモリ枯渇（[HostMemoryAvailableLow](#hostmemoryavailablelow) も出る）。
+- **修正**: kill されたプロセスは `sudo journalctl -k --since -1h | grep -iE 'oom|killed process'` で特定する（Shugo、bot は kernel log を読めない）。allowlist のコンテナなら `mem_limit` の PR → `apply-compose`（あらもと）。それ以外の制限変更は Shugo。
+- **Tier**: 0 / 1–2
+- **誤検知**: なし（カウンタが実際に増えたときだけ鳴る。再起動でのリセットは増加に数えない）。
 
 ### HostMemoryAvailableLow
 
