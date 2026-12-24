@@ -162,6 +162,10 @@ class NotRegisteredError(GuardianError):
         )
 
 
+class UnsafeModeError(GuardianError):
+    """The file is there, but its owner or mode is wrong. What it says is unknown, not damaged."""
+
+
 def _now() -> int:
     return int(time.time())
 
@@ -437,10 +441,10 @@ class Store:
         except FileNotFoundError:
             return None
         except OSError:
-            raise _unsafe_file(name) from None
+            raise self._unsafe_file(name) from None
         try:
             if not _is_private_file(os.fstat(fd)):  # also a directory, which fdopen refuses
-                raise _unsafe_file(name)
+                raise self._unsafe_file(name)
             with os.fdopen(fd, "rb", closefd=False) as handle:
                 raw = handle.read(MAX_RESPONSE_BYTES)
         finally:
@@ -449,6 +453,18 @@ class Store:
             return raw.decode("ascii")
         except UnicodeDecodeError:
             return ""
+
+    def _unsafe_file(self, name: str) -> GuardianError:
+        path = STATE_DIR / name
+        text = f"{path} must be a regular file that only its owner can read (mode 0600, no link)"
+        with suppress(OSError):
+            info = os.stat(name, dir_fd=self._dir, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                repair = f"sudo chmod 600 {path}"
+                if info.st_uid != os.geteuid():
+                    repair = f"sudo chown {SERVICE_USER}:{SERVICE_USER} {path} && {repair}"
+                return UnsafeModeError(f"{text}; correct it with: {repair}", EXIT_ACTION)
+        return GuardianError(text, EXIT_ACTION)
 
     def _write(self, name: str, text: str) -> None:
         temporary = f".{name}.{secrets.token_hex(8)}"
@@ -526,6 +542,13 @@ class Store:
         # say about a page that is not public waits for the next answer of the server.
         return state
 
+    def record(self) -> State | None:
+        """The last record about a page, of whichever machine name it is."""
+        node_id = self._read_json("state.json").get("node_id")
+        if not isinstance(node_id, str) or not _NODE_ID.fullmatch(node_id):
+            return None
+        return self.state(node_id)
+
     def may_hold_key(self) -> bool:
         """Whether there is a file, damaged or not, that may hold a licence key."""
         try:
@@ -566,14 +589,6 @@ def _is_private_file(info: os.stat_result) -> bool:
         and info.st_uid == os.geteuid()
         and not info.st_mode & 0o077
         and info.st_nlink == 1
-    )
-
-
-def _unsafe_file(name: str) -> GuardianError:
-    return GuardianError(
-        f"{STATE_DIR / name} must be a regular file that only its owner can read "
-        "(mode 0600, no link)",
-        EXIT_ACTION,
     )
 
 
@@ -775,32 +790,57 @@ def _register(path: str, key: str, node_id: str) -> Registration:
 # ── Commands ─────────────────────────────────────────────────────────────────
 
 
+def _page_of_replaced(state: State | None) -> str:
+    """What is known about the page of a registration that is about to be replaced."""
+    if state is None or not state.hidden:
+        return _may_be_public(state.names() if state else [])
+    name = f" ({_page_url(state.slug)})" if state.slug else ""
+    return f"As of the server's last answer its trust page{name} was not public."
+
+
 def _replaced(store: Store, node_id: str, key: str, replace: bool) -> tuple[bool, list[str]]:
-    """Whether another registration, or an unreadable one, is stored here, and what to say.
+    """Whether another registration, or a damaged one, is replaced here, and what to say.
 
     Its key is what takes its page down, so it is not replaced silently while that may be public.
     """
     try:
         old = store.registration()
+    except UnsafeModeError as error:
+        # Its key may be the only copy, and it can be read again once the mode is corrected.
+        state = None
+        with suppress(GuardianError):
+            state = store.record()
+        raise GuardianError(
+            f"NOT DONE: nothing was sent or changed. {_page_of_replaced(state)} {error}",
+            EXIT_ACTION,
+        ) from None
     except GuardianError:
-        return True, []  # registering again is how a damaged one is repaired
-    if (old.node_id, old.key) == (node_id, key):
+        old = None  # registering again is how a damaged one is repaired
+    if old is not None and (old.node_id, old.key) == (node_id, key):
         return False, []
-    state = store.state(old.node_id)
-    if state.hidden:
-        return True, []
-    page = f"The registration stored here is of {old.node_id}. {_may_be_public(state.names())}"
-    if not replace:
+    if old is not None:
+        state = store.state(old.node_id)
+        what = f"The registration stored here is of {old.node_id}."
+    else:
+        state = store.record()
+        if state is None and not store.may_hold_key():
+            return True, []  # nothing was registered here
+        what = "The registration that was stored here cannot be read any more."
+        if state is not None:
+            what += f" It was of {state.node_id}."
+    page = f"{what} {_page_of_replaced(state)}"
+    if old is not None and not state.hidden and not replace:
         raise GuardianError(
             f"NOT DONE: nothing was sent or changed. {page} The key stored here takes it down: "
             "run hardshell guardian deactivate first. If the key was reissued for the same "
             "licence, or you have kept the old key, run activate again with --replace",
             EXIT_ACTION,
         )
+    name = state.node_id if state else "<machine name>"
     return True, [
-        f"{page} If the new key is of another licence or the machine name is another, take it "
-        f"down with the old key: hardshell guardian deactivate --node-id {old.node_id} "
-        "--key-file -"
+        f"{page} Registering again did not change that page. If the new key is of another "
+        "licence or the machine name is another, only the old key takes it down: "
+        f"hardshell guardian deactivate --node-id {name} --key-file -"
     ]
 
 
@@ -818,12 +858,18 @@ def activate(node_id: str, key_source: str, replace: bool = False) -> list[str]:
         other, notes = _replaced(store, node_id, key, replace)
         state = store.state(node_id)
         registration = _register(ACTIVATE_PATH, key, node_id)
-        if other and state.hidden:
-            # The record is of another key: with this one the machine may have a public page.
-            state = state.doubtful()
-            store.save_state(state)  # first, so that the new key never stands next to a "no"
+        if other:
+            # The record is of another key, perhaps of another contract. Under this one the
+            # machine may have a page of its own, and the old name is not its name. The names go
+            # last, so that a command killed in between leaves neither a "no" nor a lost address.
+            if state.names() or state.hidden:
+                store.save_state(State(node_id, maybe_public=state.names()))
         store.save_registration(registration)
-        store.save_state(state)
+        if other:
+            with suppress(GuardianError):  # the record above is not wrong, only more careful
+                store.save_state(State(node_id, maybe_public=[]))
+        else:
+            store.save_state(state)
     return [
         f"Registered as {node_id}.",
         f"Registration valid until {_format_time(registration.expires_at)}; sending renews it.",
@@ -1116,6 +1162,7 @@ class _Progress:
 
 
 _LOCAL_ONLY = "hardshell guardian deactivate --local-only"
+_LOCAL_ONLY_ANYWAY = f"{_LOCAL_ONLY} --page-may-be-public"
 _BY_NAME = (
     "With the licence key and the machine name it can still be taken down, also after the "
     "contract has ended; this removes the registration too: hardshell guardian deactivate "
@@ -1145,7 +1192,7 @@ def _taking_down(command: str, by_name: bool = False):
         if command == "unpublish":
             text.append("Run hardshell guardian unpublish again.")
         elif progress.registered:
-            text.append(f"Files may be left here; delete them with: {_LOCAL_ONLY}")
+            text.append(f"Files may be left here; delete them with: {_LOCAL_ONLY_ANYWAY}")
         raise GuardianError(" ".join(text), code)
     text = [f"NOT DONE: {reason}.", _still_public(progress.names)]
     if progress.registered:
@@ -1159,6 +1206,23 @@ def _taking_down(command: str, by_name: bool = False):
     if progress.hint:
         text.append(progress.hint)
     raise GuardianError(" ".join(text), code)
+
+
+def _needs_consent(store: Store, state: State | None) -> bool:
+    """Whether --local-only deletes a key that may be needed to take a page down."""
+    return (state is None or not state.hidden) and store.may_hold_key()
+
+
+def _local_only(store: Store, state: State | None) -> str:
+    """The command that deletes the files here, as deactivate_local will accept it."""
+    return _LOCAL_ONLY_ANYWAY if _needs_consent(store, state) else _LOCAL_ONLY
+
+
+def _state_or_none(store: Store, registration: Registration | None) -> State | None:
+    try:
+        return store.state(registration.node_id) if registration else None
+    except GuardianError:
+        return None
 
 
 def _own_registration(store: Store) -> Registration:
@@ -1195,6 +1259,14 @@ def _save_after(store: Store, state: State, done: str) -> None:
         raise GuardianError(f"{done}, but {error}; then run this again", error.exit_code) from None
 
 
+def _open_yourself(names: list[str]) -> str:
+    # At most one of them was this machine's; another machine may have a page at the others.
+    return (
+        "It was not known here which name the page had. Open these addresses yourself: "
+        + " ".join(map(_page_url, names))
+    )
+
+
 def unpublish() -> tuple[list[str], str | None]:
     """Take the trust page down and keep the registration. Returns (lines, public name)."""
     with _taking_down("unpublish") as progress, open_store() as store:
@@ -1202,7 +1274,7 @@ def unpublish() -> tuple[list[str], str | None]:
         progress.registered = True
         state = store.state(registration.node_id)
         progress.names = state.names()
-        former = state.slug
+        former, names = state.slug, state.names()
         answer = _stop(UNPUBLISH_PATH, registration.key, registration.node_id, "unpublished")
         progress.done = "the server unpublished the trust page"
         # Without a reserved name the old address is not this machine's any more: another one may
@@ -1218,6 +1290,8 @@ def unpublish() -> tuple[list[str], str | None]:
             "the page of another machine. Give a public name when you publish again; if this one "
             "is taken, choose another."
         )
+    elif names:
+        lines.append(_open_yourself(names))
     return [
         *lines,
         "This machine stays registered, and sending goes on without a page.",
@@ -1293,20 +1367,22 @@ def deactivate(
 def _deactivate(
     store: Store, progress: _Progress, node_id: str | None, key: str | None
 ) -> tuple[list[str], str | None]:
-    stored = None
+    stored = unsafe = None
+    try:
+        stored = store.registration()
+    except UnsafeModeError as error:
+        if node_id is None:
+            raise
+        unsafe = error
+    except GuardianError:  # damaged files do not stop a removal with a name and a key
+        if node_id is None:
+            progress.hint = (
+                "If deactivate has already succeeded here, there is nothing left to do. "
+                f"To delete files left here: {_local_only(store, None)}"
+            )
+            _own_registration(store)
     if node_id is None:
-        progress.hint = (
-            "If deactivate has already succeeded here, there is nothing left to do. "
-            f"To delete files left here: {_LOCAL_ONLY}"
-        )
-        stored = _own_registration(store)
-        progress.hint = None
         node_id, key = stored.node_id, stored.key
-    else:
-        try:
-            stored = store.registration()
-        except GuardianError:
-            pass  # damaged files do not stop a removal with a name and a key
     # The same name may be registered under two licences. What is stored here, also the public
     # name, belongs to this removal only if the key is the same too.
     same_name = stored is not None and stored.node_id == node_id
@@ -1347,22 +1423,26 @@ def _deactivate(
             "Nothing was deleted from this machine: it is registered under the same name, but "
             "with another licence key.",
             "If that is the old key of this licence (the key was reissued), delete it here with: "
-            + _LOCAL_ONLY,
-            "If it belongs to another licence, that registration and its page are still active.",
+            + _local_only(store, _state_or_none(store, stored)),
+            "If it belongs to another licence, that registration and its page are still active: "
+            "do not delete that key, it is what takes the page down.",
         ]
     elif stored is not None:
         lines.append("Nothing was deleted from this machine: its files are not of that name.")
+    elif unsafe is not None:
+        lines.append(f"Nothing was deleted from this machine: {unsafe}")
+    elif store.may_hold_key():
+        lines.append(
+            "Nothing was deleted from this machine: the registration stored here cannot be read. "
+            f"If it was this one, delete it with: {_local_only(store, None)}"
+        )
     else:
         lines.append(
             "Nothing was deleted from this machine: it has no usable registration. If files are "
             f"left here, delete them with: {_LOCAL_ONLY}"
         )
     if len(progress.names) > 1:
-        # Only one of them was this machine's; another machine may have a page at the others.
-        lines.append(
-            "It was not known here which name the page had. Open these addresses yourself: "
-            + " ".join(map(_page_url, progress.names))
-        )
+        lines.append(_open_yourself(progress.names))
         return [*lines, _NOT_CANCELLED], None
     return [*lines, _NOT_CANCELLED], next(iter(progress.names), None)
 
@@ -1382,24 +1462,29 @@ def deactivate_local(page_may_be_public: bool = False) -> list[str]:
         try:
             registration = store.registration()
             state = store.state(registration.node_id)
-        except GuardianError:
-            pass  # damaged files are deleted too, but nothing is known about the page
+        except GuardianError:  # damaged files are deleted too, but the page is not known
+            with suppress(GuardianError):
+                record = store.record()
+                state = record and record.doubtful()
         hidden = state is not None and state.hidden
-        if not hidden and not page_may_be_public and store.may_hold_key():
+        if _needs_consent(store, state) and not page_may_be_public:
             raise GuardianError(
                 f"NOT DONE: nothing was deleted. {_may_be_public(state.names() if state else [])} "
                 "The key stored here takes it down: run hardshell guardian deactivate (without "
                 "--local-only). If the server has already confirmed that, or the page may stay "
-                f"public, delete the files with: {_LOCAL_ONLY} --page-may-be-public",
+                f"public, delete the files with: {_LOCAL_ONLY_ANYWAY}",
                 EXIT_ACTION,
             )
         found = store.purge()
     if not found:
         return [f"Nothing was stored in {STATE_DIR}. The server was not contacted."]
     until = f" until {_format_time(registration.expires_at)}" if registration else ""
-    name = registration.node_id if registration else "<machine name>"
+    name = registration.node_id if registration else state.node_id if state else "<machine name>"
     if hidden:
-        page = "- the last summary; as of the server's last answer there was no public trust page"
+        page = (
+            "- the last summary; as of the server's last answer there was no public trust page "
+            "of this registration"
+        )
     else:
         page = f"- the last summary. {_still_public(state.names() if state else [])}"
     return [

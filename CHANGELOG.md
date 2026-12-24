@@ -23,6 +23,9 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   a lost answer, `Ctrl-C` or a kill, `status` says `NOT KNOWN` and never `unpublished`. While the page
   is or may be public, `deactivate --local-only` keeps the key unless `--page-may-be-public` is given,
   and `activate` does not replace the registration of another name or key unless `--replace` is given.
+  A replacement always names the old page, if it is known, and how to take it down. The new
+  registration starts as not known, and the old public name is not carried over to it. A registration
+  file with a wrong mode is not replaced: the output says how to correct the mode.
 - **`hardshell guardian activate / send / status / deactivate`** (2026-12-23): the client of the paid version.
   It registers a machine, sends a posture summary and publishes a trust page. The scan report
   itself is never sent: the summary is built from counts, fixed-vocabulary words, normalised

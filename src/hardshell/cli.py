@@ -1946,7 +1946,8 @@ def _run_guardian_page(action, *, public: bool) -> None:
     elif not public:
         typer.echo(
             "No address was checked: the public name is not known here. "
-            "If you published a page, open its address."
+            "If you published a page, open its address. A page that was published with another "
+            "licence key is not changed by this."
         )
 
 

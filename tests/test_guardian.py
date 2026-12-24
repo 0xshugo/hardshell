@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import itertools
 import json
@@ -19,6 +20,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from hardshell import guardian
@@ -54,6 +56,7 @@ class FakeServer:
 
     def __init__(self):
         self.now = START
+        self.keys = {KEY: "a"}  # the valid licence keys and the contract of each
         self.requests: list[httpx.Request] = []
         self.answers: list = []  # queued answers replace the normal behaviour
         self.cancelled = False
@@ -64,6 +67,12 @@ class FakeServer:
         self.cached_pages = 0  # so many more page requests get the old, published answer
         self.old = False  # a server from before unpublish existed
         self.issued = 0
+
+    def who(self, body):
+        """The registration meant, or None: every contract has its own machine names."""
+        contract = self.keys.get(body["license_key"])
+        node = body["node_id"]
+        return contract and (node if contract == "a" else f"{node}/{contract}")
 
     def bodies(self, path=None):
         return [json.loads(r.content) for r in self.requests if path in (None, r.url.path)]
@@ -86,16 +95,17 @@ class FakeServer:
             return self._stop(path, body)  # also with a cancelled licence
         if self.cancelled:
             return httpx.Response(403, json={"error": "license_expired"})
-        if body["license_key"] != KEY:
+        node = self.who(body)
+        if node is None:
             return httpx.Response(403, json={"error": "invalid_license_key"})
         if path == guardian.PUBLISH_PATH:
-            return self._publish(body)
+            return self._publish(node, body)
         if path == guardian.ACTIVATE_PATH:
-            self.machines.add(body["node_id"])
-        elif body["node_id"] not in self.machines:
+            self.machines.add(node)
+        elif node not in self.machines:
             return httpx.Response(403, json={"error": "node_not_activated"})
         self.issued += 1
-        token = f"token.{self.issued:04d}.{body['node_id']}.{self.now + 14 * DAY}"
+        token = f"token.{self.issued:04d}.{node}.{self.now + 14 * DAY}"
         return httpx.Response(
             200,
             json={
@@ -129,8 +139,8 @@ class FakeServer:
         return httpx.Response(200, json={"status": "alive", "public_slug": shown, "page": page})
 
     def _stop(self, path, body):
-        node = body["node_id"]
-        if body["license_key"] != KEY:
+        node = self.who(body)
+        if node is None:
             return httpx.Response(403, json={"error": "invalid_license_key"})
         if self.old and path == guardian.UNPUBLISH_PATH:
             return httpx.Response(404, json={"error": "not_found"})
@@ -142,16 +152,16 @@ class FakeServer:
             self.unpublished.add(node)
             slug = self.beats.get(node, {}).get("slug")
             answer = {"status": "unpublished", "changed": changed, "reserved_slug": slug}
-            return httpx.Response(200, json={**answer, "node_id": node})
-        answer = {"status": "deactivated", "changed": node in self.machines, "node_id": node}
+            return httpx.Response(200, json={**answer, "node_id": body["node_id"]})
+        changed = node in self.machines
+        answer = {"status": "deactivated", "changed": changed, "node_id": body["node_id"]}
         self.machines = self.machines - {node} | {removed}
         if not self.old:
             self.unpublished.add(node)
             answer["page"] = "unpublished"
         return httpx.Response(200, json=answer)
 
-    def _publish(self, body):
-        node = body["node_id"]
+    def _publish(self, node, body):
         if node not in self.machines:
             return httpx.Response(404, json={"error": "node_not_activated"})
         beat = self.beats.get(node, {"slug": None})
@@ -164,7 +174,7 @@ class FakeServer:
         else:
             beat["slug"] = slug
             answer = {"status": "published", "public_slug": slug}
-        return httpx.Response(200, json={**answer, "node_id": node, "changed": True})
+        return httpx.Response(200, json={**answer, "node_id": body["node_id"], "changed": True})
 
     def _page(self, slug):
         if self.cached_pages > 0:
@@ -206,6 +216,15 @@ def clean_warning(now=START):
         "cases": [],
         "observed_runtimes": [{"product": "nginx"}],
     }
+
+
+@pytest.fixture(autouse=True)
+def built_once(monkeypatch):
+    """Building the command line takes most of the time of a call, and it is always the same."""
+    monkeypatch.setattr("typer.testing._get_command", _command_line, raising=False)
+
+
+_command_line = functools.cache(typer.main.get_command)
 
 
 class Machine:
@@ -1844,7 +1863,9 @@ def test_without_a_usable_registration_the_page_counts_as_public(public, command
     assert result.exit_code == 2
     assert "NOT DONE" in result.stderr and "STILL PUBLIC" in result.stderr
     assert "activate" not in result.output.replace("deactivate", "")
-    assert ("--local-only" in result.stderr) is (command == "deactivate")
+    advice = "deactivate --local-only --page-may-be-public" in result.stderr
+    assert advice is (command == "deactivate" and problem == "damaged")
+    assert ("sudo chmod 600" in result.stderr) is (problem == "open")
     assert MARK not in result.output
     assert stored_files(public) == before
     assert public.server.requests == []
@@ -1854,7 +1875,9 @@ def test_without_a_usable_registration_the_page_counts_as_public(public, command
     result = public.run("deactivate", "--node-id", "web-01", "--key-file", "-", stdin=KEY)
     assert result.exit_code == 0, result.output
     assert public.server.page("my-server") is None
-    assert stored_files(public) == before and "--local-only" in result.output
+    assert stored_files(public) == before
+    assert ("--local-only --page-may-be-public" in result.output) is (problem == "damaged")
+    assert ("sudo chmod 600" in result.output) is (problem == "open")
 
 
 @pytest.mark.parametrize("command", ["unpublish", "deactivate"])
@@ -1945,7 +1968,7 @@ def test_deactivate_by_name_deletes_only_with_the_same_key(public, same_key):
         return
     assert stored_files(public) == before
     assert "with another licence key" in result.output and "still active" in result.output
-    assert "deactivate --local-only" in result.output
+    assert "deactivate --local-only --page-may-be-public" in result.output  # accepted at once
     # the name stored here may be the other licence's: neither asked nor shown
     assert PAGE not in result.output
     assert [request.method for request in public.server.requests] == ["POST"]
@@ -2170,13 +2193,28 @@ def run_command(machine, args):
     return machine.run(*args)
 
 
-def public_names(server):
-    return [name for name in ("my-server", "new-name") if server.page(name)]
+def public_names(server, contract="a"):
+    """The names under which the machines of this contract have a public page now."""
+    names = ("my-server", "new-name", "other-name")
+    owned = [name for name in names if ("/" in server.slugs.get(name, "")) is (contract == "b")]
+    return [name for name in owned if server.page(name)]
 
 
-def assert_nothing_is_claimed_or_lost(machine):
+def stored_contract(machine):
+    """The contract of the key that is stored here, or None without a readable one."""
+    path = machine.state / "registration.json"
+    text = path.read_text() if path.exists() else ""
+    return "a" if KEY in text else "b" if OTHER_KEY in text else None
+
+
+def use_other_key(machine):
+    machine.server.keys[OTHER_KEY] = "b"
+    machine.key_file.write_text(OTHER_KEY + "\n")
+
+
+def assert_nothing_is_claimed_or_lost(machine, contract="a"):
     """What must hold in every cell of the table while the server shows a page."""
-    if not public_names(machine.server):
+    if not public_names(machine.server, contract):
         return
     status = machine.run("status")
     assert status.exit_code == 0, status.output
@@ -2220,6 +2258,303 @@ def test_table_of_commands_and_outcomes(registered, monkeypatch, command, outcom
         for name in public_names(registered.server):
             assert f"Trust page: https://hardshell.aoifuture.com/trust/{name} (as of" in shown
         assert_nothing_is_claimed_or_lost(registered)
+
+
+# The same table with two contracts. The machine names of a contract are its own, so the key
+# decides whose page is meant, and a record made with one key says nothing about the other.
+
+OTHER_HISTORY = ["never", "removed", "removed without a name", "public"]
+BY_NAME_WITH_KEY = "deactivate --node-id web-01 --key-file -"
+
+
+def other_contract(machine, history):
+    """What the other contract did before under the same machine name, on another machine."""
+    server = machine.server
+    server.keys[OTHER_KEY] = "b"
+    body = {"license_key": OTHER_KEY, "node_id": "web-01"}
+
+    def post(path, body):
+        answer = server(httpx.Request("POST", f"https://x{path}", json=body))
+        assert answer.status_code == 200
+        return answer.json()
+
+    if history != "never":
+        token = post(guardian.ACTIVATE_PATH, body)["token"]
+        beat = {"entitlement_token": token, "interval_seconds": 60, "posture_summary": {}}
+        named = {} if history == "removed without a name" else {"public_slug": "other-name"}
+        post(guardian.HEARTBEAT_PATH, beat | named)
+        if history != "public":
+            post(guardian.DEACTIVATE_PATH, body)
+    server.requests.clear()
+
+
+def run_with(machine, monkeypatch, outcome, command):
+    """The output, or None if the command was killed."""
+    problem = OUTCOMES[outcome]
+    with monkeypatch.context() as patch:
+        if isinstance(problem, httpx.Response | httpx.HTTPError):
+            machine.server.answers = [problem]
+        elif problem is not None:
+            after_the_server_acted(patch, problem)
+        try:
+            return command()
+        except Killed:
+            return None
+        finally:
+            machine.server.answers = []
+
+
+def assert_first_page_is_not_denied(machine, *outputs):
+    """While the first contract's page is public, no line may say anything else about it."""
+    if "my-server" not in public_names(machine.server):
+        return
+    status = machine.run("status").output
+    for line in "\n".join([*filter(None, outputs), status]).splitlines():
+        if PAGE in line or "name my-server" in line:
+            assert "PUBLIC" in line or f"Trust page: {PAGE}" in line, line
+
+
+def assert_old_name_is_not_sent(machine):
+    for request in machine.server.requests:
+        body = json.loads(request.content or b"{}")
+        if "/b." in body.get("entitlement_token", "") or body.get("license_key") == OTHER_KEY:
+            assert body.get("public_slug") != "my-server"
+
+
+@pytest.mark.parametrize("start", ["public", "unknown"])
+@pytest.mark.parametrize("history", OTHER_HISTORY)
+@pytest.mark.parametrize("outcome", OUTCOMES)
+@pytest.mark.parametrize("command", [*COMMANDS, "deactivate by name"])
+def test_table_after_the_key_of_another_contract(
+    registered, monkeypatch, command, outcome, history, start
+):
+    begin(registered, start)
+    other_contract(registered, history)
+    use_other_key(registered)
+    replaced = registered.activate("web-01", "--replace")
+    assert replaced.exit_code == 0, replaced.output
+    assert PAGE in replaced.output and "may be PUBLIC" in replaced.output
+    assert BY_NAME_WITH_KEY in replaced.output
+    assert "Trust page: NOT KNOWN" in registered.run("status").output
+
+    def run():
+        if command == "deactivate by name":
+            args = ["deactivate", "--node-id", "web-01", "--key-file", "-"]
+            return registered.run(*args, stdin=KEY).output
+        return run_command(registered, COMMANDS[command]).output
+
+    output = run_with(registered, monkeypatch, outcome, run)
+    if "--slug my-server" not in " ".join(COMMANDS.get(command, [])):
+        assert_old_name_is_not_sent(registered)
+    if command != "deactivate by name":
+        assert "my-server" in public_names(registered.server)
+    assert_first_page_is_not_denied(registered, output)
+    assert_nothing_is_claimed_or_lost(registered, "b")
+
+    registered.server.requests.clear()
+    if stored_contract(registered):
+        known = "web-01/b" in registered.server.machines
+        sent = registered.send()
+        assert_old_name_is_not_sent(registered)
+        if known:
+            assert sent.exit_code == 0, sent.output  # the old name stops nothing
+            assert registered.saved()["maybe_public"] is None
+        else:  # taken off the list by the command above, without its answer
+            assert sent.exit_code == 2 and "run activate again" in sent.output
+        assert_first_page_is_not_denied(registered, sent.output)
+        assert_nothing_is_claimed_or_lost(registered, "b")
+
+    # What was said at the replacement works to the end.
+    done = registered.run("deactivate", "--node-id", "web-01", "--key-file", "-", stdin=KEY)
+    assert done.exit_code == 0 and "my-server" not in public_names(registered.server)
+
+
+@pytest.mark.parametrize("start", ["public", "unpublished", "unknown"])
+@pytest.mark.parametrize("problem", ["none", "missing", "damaged", "open"])
+@pytest.mark.parametrize("outcome", OUTCOMES)
+@pytest.mark.parametrize(
+    ("node", "key", "history"),
+    [("web-01", OTHER_KEY, history) for history in OTHER_HISTORY]
+    + [("web-02", OTHER_KEY, "never"), ("web-02", KEY, "never")],
+)
+def test_table_of_replacements(
+    registered, monkeypatch, node, key, history, outcome, problem, start
+):
+    begin(registered, start)
+    other_contract(registered, history)
+    registered.key_file.write_text(key + "\n")
+    if problem != "none":
+        spoil(registered, problem)
+    before = stored_files(registered)
+    shown = public_names(registered.server)
+    first = registered.activate(node)
+    if problem == "open" or (problem == "none" and start != "unpublished"):
+        assert first.exit_code == 2 and "NOT DONE: nothing was sent or changed" in first.output
+        assert stored_files(registered) == before and registered.server.requests == []
+        assert not shown or (PAGE in first.output and "may be PUBLIC" in first.output)
+        assert ("sudo chmod 600" in first.output) is (problem == "open")
+        output = run_with(
+            registered,
+            monkeypatch,
+            outcome,
+            lambda: registered.activate(node, "--replace").output,
+        )
+        if problem == "open":
+            assert stored_files(registered) == before and registered.server.requests == []
+            assert "sudo chmod 600" in output
+            return
+    else:
+        for name, text in before.items():  # the same start again, with the outcome to look at
+            (registered.state / name).write_bytes(text)
+        for name in set(stored_files(registered)) - set(before):
+            (registered.state / name).unlink()
+        output = run_with(
+            registered, monkeypatch, outcome, lambda: registered.activate(node).output
+        )
+    assert public_names(registered.server) == shown
+    changed = stored_files(registered).get("registration.json") != before.get("registration.json")
+    if changed:
+        assert outcome == "answer"
+        assert PAGE in output and BY_NAME_WITH_KEY in output
+        assert not shown or "may be PUBLIC" in output
+        assert "Trust page: NOT KNOWN" in registered.run("status").output
+        assert registered.saved()["slug"] is None
+    else:
+        assert outcome != "answer"
+    if stored_contract(registered) or changed:
+        assert_first_page_is_not_denied(registered, output)
+    if changed:
+        registered.server.requests.clear()
+        sent = registered.send()
+        assert sent.exit_code == 0, sent.output
+        assert_old_name_is_not_sent(registered)
+        assert all("public_slug" not in body for body in registered.server.bodies())
+        assert_first_page_is_not_denied(registered, sent.output)
+        if stored_contract(registered) == "b":
+            assert_nothing_is_claimed_or_lost(registered, "b")
+
+
+@pytest.mark.parametrize("start", ["public", "unpublished", "unknown"])
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("write", [1, 2, 3])
+def test_a_replacement_killed_between_two_writes(registered, monkeypatch, write, when, start):
+    begin(registered, start)
+    other_contract(registered, "public")
+    use_other_key(registered)
+    real, count = guardian.Store._write, []
+
+    def killed(store, name, text):
+        count.append(name)
+        if len(count) == write and when == "before":
+            raise Killed
+        real(store, name, text)
+        if len(count) == write:
+            raise Killed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(guardian.Store, "_write", killed)
+        with pytest.raises(Killed):
+            registered.activate("web-01", "--replace")
+    status = registered.run("status").output
+    if (write, when) != (1, "before"):
+        assert "Trust page: NOT KNOWN" in status
+        if (write, when) != (3, "after"):
+            assert PAGE in status  # nobody has read a notice yet
+    assert_first_page_is_not_denied(registered)
+    if stored_contract(registered) == "b" or start != "unpublished":
+        assert registered.run("deactivate", "--local-only").exit_code == 2
+    registered.server.requests.clear()
+    assert registered.send().exit_code == 0
+    assert_old_name_is_not_sent(registered)
+    assert_first_page_is_not_denied(registered)
+    assert_nothing_is_claimed_or_lost(registered, stored_contract(registered))
+
+
+def test_a_replacement_that_cannot_be_saved_leaves_the_old_key(public, monkeypatch):
+    use_other_key(public)
+    before = stored_files(public)["registration.json"]
+
+    def fail(store, registration):
+        raise guardian.GuardianError("cannot write", guardian.EXIT_RETRY)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(guardian.Store, "save_registration", fail)
+        assert public.activate("web-01", "--replace").exit_code == 1
+    assert stored_files(public)["registration.json"] == before
+    status = public.run("status").output
+    assert "Trust page: NOT KNOWN" in status and PAGE in status
+
+
+@pytest.mark.parametrize("start", ["new", "public", "unpublished", "unknown"])
+def test_the_same_key_again_keeps_the_record(registered, start):
+    begin(registered, start)
+    before = registered.saved()
+    result = registered.activate()
+    assert result.exit_code == 0 and "PUBLIC" not in result.output
+    assert registered.saved() == before
+
+
+def test_a_reissued_key_of_the_same_contract_finds_its_page_again(public):
+    public.server.keys = {OTHER_KEY: "a"}
+    public.key_file.write_text(OTHER_KEY + "\n")
+    assert public.activate("web-01", "--replace").exit_code == 0
+    assert "Trust page: NOT KNOWN" in public.run("status").output
+    assert public.send().exit_code == 0
+    assert f"Trust page: {PAGE}" in public.run("status").output
+
+
+@pytest.mark.parametrize("start", ["public", "unpublished", "unknown"])
+def test_after_a_reissue_the_first_advice_is_accepted(registered, start):
+    begin(registered, start)
+    registered.server.keys = {OTHER_KEY: "a"}
+    args = ["deactivate", "--node-id", "web-01", "--key-file", "-"]
+    done = registered.run(*args, stdin=OTHER_KEY)
+    assert done.exit_code == 0, done.output
+    [advice] = re.findall(r"delete it here with: hardshell guardian (.+)", done.output)
+    assert ("--page-may-be-public" in advice) is (start != "unpublished")
+    assert registered.run(*advice.split()).exit_code == 0
+    assert stored_files(registered) == {}
+
+
+def test_a_damaged_registration_names_the_recorded_page(public):
+    spoil(public, "damaged")
+    local = public.run("deactivate", "--local-only")
+    assert local.exit_code == 2 and PAGE in local.stderr
+    done = public.run("deactivate", "--local-only", "--page-may-be-public")
+    assert done.exit_code == 0 and PAGE in done.output and "--node-id web-01" in done.output
+
+
+def test_a_damaged_registration_without_a_record_is_not_replaced_silently(public):
+    spoil(public, "damaged")
+    (public.state / "state.json").unlink()
+    result = public.activate()
+    assert result.exit_code == 0 and "may be PUBLIC" in result.output
+    assert "deactivate --node-id <machine name> --key-file -" in result.output
+
+
+def test_the_first_registration_warns_of_nothing(machine):
+    result = machine.activate()
+    assert result.exit_code == 0 and "PUBLIC" not in result.output
+    assert "--key-file -" not in result.output
+
+
+def test_unpublish_with_only_an_old_name_does_not_say_that_it_is_gone(public, monkeypatch):
+    """Killed after the new key was stored: the record still holds the other contract's name."""
+    use_other_key(public)
+    real = guardian.Store.save_registration
+
+    def save(store, registration):
+        real(store, registration)
+        raise Killed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(guardian.Store, "save_registration", save)
+        with pytest.raises(Killed):
+            public.activate("web-01", "--replace")
+    result = public.run("unpublish")
+    assert result.exit_code == 0, result.output
+    assert f"Open these addresses yourself: {PAGE}" in result.output
+    assert f"Checked: {PAGE}" not in result.output and public.server.page("my-server")
 
 
 @pytest.mark.parametrize("name", [{}, {"public_slug": None}, {"public_slug": "Not A Name"}])
@@ -2365,7 +2700,7 @@ def test_published_but_not_noted_stays_not_known(registered, monkeypatch, proble
     assert "the server allowed the page, so it may be PUBLIC now, but" in result.stderr
     assert MARK not in result.output
     assert registered.saved()["maybe_public"] == ["my-server"]
-    assert_nothing_is_claimed_or_lost(registered)
+    assert_nothing_is_claimed_or_lost(registered, "b")
 
 
 def test_a_refusal_that_cannot_be_noted_stays_not_known(registered, monkeypatch):
@@ -2494,8 +2829,7 @@ def test_another_key_is_not_stored_over_the_one_of_a_public_page(public):
 def test_the_record_of_another_key_does_not_say_unpublished(public, monkeypatch):
     """Under the other licence the machine of the same name may have a public page."""
     assert public.run("unpublish").exit_code == 0
-    monkeypatch.setitem(globals(), "KEY", OTHER_KEY)  # the server now accepts that one
-    public.key_file.write_text(OTHER_KEY + "\n")
+    use_other_key(public)
     with monkeypatch.context() as patch:
         real = guardian.Store.save_registration
 

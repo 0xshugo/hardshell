@@ -477,6 +477,18 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian deactivate
 同じ契約のキーを再発行したときや、前のキーを別に控えてあるときは、`activate` に `--replace` を付けると
 置き換えます。同じ名前と同じキーでの登録し直しには、要りません。
 
+- 登録を置き換えても、**前の登録のページは変わりません。** 公開中なら公開が続きます。`activate` は、
+  分かっているページのURLと止め方（前のキーで `guardian deactivate --node-id ... --key-file -`）を
+  表示します。あとからは表示されないので、控えてください。
+- 前の公開名と公開の状態は引き継ぎません。`status` は `NOT KNOWN` から始まり、次の送信で決まります。
+  前の公開名を、このコマンドが新しいキーで送ることもありません。
+- 別の契約のキーに替えたときは、送信の設定（`hardshell-guardian.service`）に `--slug` を
+  書き足していないか確かめてください。書いてあれば、その名前が新しい契約で送られます。
+- 登録のファイルが壊れているときは、`--replace` がなくても登録し直せます。前のページについての表示は
+  同じです。
+- 登録のファイルの権限が 0600 でないとき、`activate` は `--replace` を付けても置き換えません。
+  表示される `sudo chmod 600 ...` で直してから、もう一度実行してください。
+
 ### 手元のファイルがないマシンの登録を解除する
 
 壊れたマシンや、`--local-only` で先に手元を消したマシンは、ライセンスキーと登録した名前があれば、
@@ -497,8 +509,8 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian deactivate
 キーが違うときは、残したことと、次にすることを表示します。
 
 キーを再発行したあとは、新しいキーを使ってください。手元に古いキーの登録が残っているマシンでは、
-この方法で解除が済んでも手元のファイルは残るので、続けて
-`guardian deactivate --local-only --page-may-be-public` で消します。
+この方法で解除が済んでも手元のファイルは残るので、続けて、表示されるコマンド
+（`guardian deactivate --local-only --page-may-be-public`）で消します。
 キーが違う理由が別の契約なら、そちらの登録と公開は続いています。消さないでください。
 
 ### 反映までの時間と確認
