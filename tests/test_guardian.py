@@ -2516,6 +2516,21 @@ def test_after_a_reissue_the_first_advice_is_accepted(registered, start):
     assert stored_files(registered) == {}
 
 
+@pytest.mark.parametrize("problem", [KeyboardInterrupt(), RuntimeError(MARK)])
+def test_the_advice_for_files_left_after_a_removal_is_accepted(public, monkeypatch, problem):
+    def stop(store):
+        raise problem
+
+    with monkeypatch.context() as patch:
+        patch.setattr(guardian.Store, "purge", stop)
+        result = public.run("deactivate")
+    assert result.exit_code == 1 and MARK not in result.output
+    [advice] = re.findall(r"delete them with: hardshell guardian (.+)", result.stderr)
+    assert advice == "deactivate --local-only --page-may-be-public"
+    assert public.run(*advice.split()).exit_code == 0
+    assert stored_files(public) == {}
+
+
 def test_a_damaged_registration_names_the_recorded_page(public):
     spoil(public, "damaged")
     local = public.run("deactivate", "--local-only")
