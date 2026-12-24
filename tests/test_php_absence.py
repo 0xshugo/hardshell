@@ -472,7 +472,74 @@ def test_a_link_in_an_image_does_not_lead_to_the_host(server):
     server.put(server.host, "opt/runtime", content=php("8.1.2"))
     (server.layers / "l1").mkdir()
     (server.layers / "l1/php").symlink_to(server.host / "opt/runtime")
+    assert unverified() == ["host"]
+
+
+@pytest.mark.parametrize("target", ["/opt/runtime", "../../opt/runtime", "/usr/bin/link"])
+@pytest.mark.parametrize("version, gaps", [("8.3.7", []), ("8.1.2", ["host"])])
+def test_a_link_in_a_layer_starts_at_the_root_of_the_layer(server, target, version, gaps):
+    # As Debian does: /usr/bin/php -> /etc/alternatives/php -> /usr/bin/php8.3
+    layer = server.layers / "l1/diff"
+    server.put(server.host, "opt/runtime", content=php("7.4.1"))  # not what the link means
+    server.put(layer, "opt/runtime", content=php(version))
+    (layer / "usr/bin").mkdir(parents=True)
+    (layer / "usr/bin/link").symlink_to("/opt/runtime")
+    (layer / "usr/bin/php").symlink_to(target)
+    assert unverified() == gaps
+
+
+@pytest.mark.parametrize("name", ["php", "php8.3", "libphp.so"])
+@pytest.mark.parametrize("target", ["/opt/runtime", "../../opt/runtime", "php"])
+def test_a_link_to_another_layer_is_not_cleared_by_a_runtime(server, name, target):
+    layer = server.layers / "l1/diff"
+    server.put(server.layers / "l2/diff", "opt/runtime", content=php("8.1.2"))
+    server.put(server.host, "opt/runtime", content=php())
+    (layer / "usr/bin").mkdir(parents=True)
+    (layer / "usr/bin" / name).symlink_to(target)
+    assert unverified() == ["host"]
+    assert not is_absent(inventory())
+
+
+def test_a_link_in_a_layer_of_containerd(server):
+    server.info = "overlayfs\t/var/lib/docker\n"
+    layer = server.host / "var/lib/containerd" / php_absence.CONTAINERD_LAYERS / "snapshots/7/fs"
+    server.put(layer, "opt/runtime", content=php())
+    (layer / "php").symlink_to("/opt/runtime")
     assert unverified() == []
+    (layer / "php8").symlink_to("/gone")
+    assert unverified() == ["host"]
+
+
+@pytest.mark.parametrize("new", ["file", "pipe", "link"])
+def test_a_program_that_is_replaced_before_it_is_opened(server, monkeypatch, new):
+    server.put(server.web, "usr/bin/php", content=php())
+    server.put(server.web, "opt/runtime", content=php())
+    path = server.web / "usr/bin/php"
+    assert unverified() == []
+    open_file = os.open
+
+    def replace(name, flags, *rest, **options):
+        if str(name).endswith("usr/bin/php"):
+            path.rename(server.web / "opt/old")
+            if new == "file":
+                server.put(server.web, "usr/bin/php", content=php())
+            elif new == "pipe":
+                os.mkfifo(path)
+            else:
+                path.symlink_to("/opt/runtime")
+        return open_file(name, flags, *rest, **options)
+
+    monkeypatch.setattr(php_absence.os, "open", replace)
+    # A link cannot be opened, so the search ends there and the gap is that of the host.
+    assert unverified() == (["host"] if new == "link" else ["web"])
+
+
+def test_an_executable_script_needs_any_confirmed_runtime(server):
+    server.put(server.host, "srv/app/php.js", content=b"export default 1\n")
+    assert unverified(assets=[]) == ["host"]
+    assert unverified() == []
+    (server.host / "srv/app/php.js").chmod(0o644)
+    assert unverified(assets=[]) == []
 
 
 def test_a_search_that_was_not_finished_is_a_gap(server):

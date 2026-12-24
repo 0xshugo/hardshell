@@ -61,6 +61,8 @@ PHP_TRACER_MAX_BYTES = 4096
 
 STORE = "/"  # images and stopped containers; no container can have this name
 CONTAINERD_LAYERS = "io.containerd.snapshotter.v1.overlayfs"
+# The files of one layer, below the store of Docker or of containerd.
+LAYER = re.compile(r"/(?:[^/]+/diff|snapshots/[^/]+/fs)(?=/)")
 
 
 class _IncompleteError(Exception):
@@ -95,8 +97,13 @@ class _Search:
         if time.monotonic() > self.deadline:
             raise _IncompleteError("out of time")
 
-    def add(self, place: str | None, path: str | None, library: bool = False) -> None:
-        """Judge a PHP that was found. ``path``: the program, or None for a mere trace of PHP.
+    def add(
+        self,
+        place: str | None,
+        program: tuple[str, os.stat_result] | None,
+        library: bool = False,
+    ) -> None:
+        """Judge a PHP that was found. ``program``: its file, or None for a mere trace of PHP.
 
         A program needs a runtime of its own version, in the same container. An image or a
         stopped container needs one anywhere, as news about that version is then reported. A
@@ -107,7 +114,7 @@ class _Search:
         if where in self.unverified:
             return
         if self.versions:
-            held = "" if path is None else self._held_version(path, library)
+            held = "" if program is None else self._held_version(*program, library)
             if held == "":
                 return
             if place == STORE:
@@ -118,15 +125,22 @@ class _Search:
                 return
         self.unverified.add(where)
 
-    def _held_version(self, path: str, library: bool) -> str | None:
+    def add_unread(self, place: str | None) -> None:
+        """Report a PHP that could not be looked at, so no runtime speaks for it."""
+        self.found = True
+        self.unverified.add(None if place == STORE else place)
+
+    def _held_version(self, path: str, expected: os.stat_result, library: bool) -> str | None:
         """The version of PHP in a file; "" when it holds no PHP, None when that is unclear."""
         self.check_time()
         try:
-            program = open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb")
+            program = open(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb")
         except FileNotFoundError:
             return ""  # deleted meanwhile
         with program:
             info = os.fstat(program.fileno())
+            if not stat.S_ISREG(info.st_mode) or _identity(info) != _identity(expected):
+                return None  # replaced since it was found
             key = (info.st_dev, info.st_ino, library)
             if key not in self.files:
                 self.files[key] = self._read_version(program, info.st_size, library)
@@ -398,7 +412,10 @@ def _judge(
         target = _follow_in_store(path, root) if owner == STORE else _follow(path, root)
         if target is None:
             if library or PHP_LINK.fullmatch(name):
-                search.add(owner, None)
+                if owner == STORE:
+                    search.add_unread(owner)  # the target may be in another layer
+                else:
+                    search.add(owner, None)
             return
         path, status = target
         name = os.path.basename(path)
@@ -410,7 +427,7 @@ def _judge(
     if PHP_TRACER.fullmatch(name) and status.st_size <= PHP_TRACER_MAX_BYTES:
         return
     if library or status.st_mode & 0o111:
-        search.add(owner, path, library)
+        search.add(owner, (path, status), library)
 
 
 def _follow(path: str, root: str) -> tuple[str, os.stat_result] | None:
@@ -447,6 +464,9 @@ def _follow(path: str, root: str) -> tuple[str, os.stat_result] | None:
 def _follow_in_store(path: str, store: str) -> tuple[str, os.stat_result] | None:
     """The same in one layer of an image, which may lack the target. No link leads out of the
     store, to files of the host that have nothing to do with the image."""
+    layer = LAYER.match(path[len(store) :])
+    if layer:
+        return _follow(path, store + layer[0])
     try:
         if os.readlink(path).startswith("/"):
             return None
