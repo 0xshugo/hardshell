@@ -523,10 +523,16 @@ def test_stop_switch_engaged_mid_tick_stops_requests(tmp_path: Path, spool: Path
     assert res.stopped and requests(spool) == []
 
 
-def test_unreadable_stop_file_counts_as_engaged(monkeypatch: pytest.MonkeyPatch) -> None:
-    # No tmp_path here: the global lstat patch would also break pytest's own tmp_path cleanup.
-    def denied(path: object) -> None:
-        raise PermissionError
+def test_unreadable_stop_file_counts_as_engaged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_lstat = os.lstat
+
+    def denied(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        # Only the stop file is unreadable; pytest's own tmp_path cleanup still needs lstat.
+        if Path(str(path)) == tmp_path / "STOP":
+            raise PermissionError
+        return real_lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(stopswitch.os, "lstat", denied)
     assert stopswitch.stop_engaged()
