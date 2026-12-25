@@ -52,3 +52,7 @@ select = ["E", "F", "I", "N", "W", "UP"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# Production scans on this host read /tmp (PrivateTmp of orca-server included), so a test run
+# must leave nothing there: keep a tmp_path only for a failed test, and only the latest run.
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 1

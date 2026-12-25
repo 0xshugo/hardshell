@@ -67,6 +67,19 @@ uv run pytest -v
 
 Optional editable install without the lockfile: `uv pip install -e ".[dev]"`.
 
+### Tests must not leave fixtures in `/tmp`
+
+HardShell's production scans (runtime-eol, early-warning, watch) read `/tmp`, including the
+`PrivateTmp` of services such as orca-server. Files a test run leaves there are scanned as if
+they were real: a leftover `pytest-of-<user>` tree once produced fake Node.js EOL findings, an
+`inventory_incomplete` scanner failure and coverage-gap alerts.
+
+- Build every fixture (huge sparse files, fifos, fake `bin/node` binaries) under `tmp_path`, or
+  clean it up in a fixture teardown. Do not write to `/tmp` directly.
+- `pyproject.toml` sets `tmp_path_retention_policy = "failed"` and `tmp_path_retention_count = 1`;
+  do not loosen them. Do not "fix" a scan by excluding `/tmp` or pytest paths in the scanners.
+- After a local run, `/tmp/pytest-of-$USER` must be absent or empty; delete it if a run was killed.
+
 ## Usage
 
 ```bash
