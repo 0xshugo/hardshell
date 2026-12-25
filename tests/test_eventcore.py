@@ -523,9 +523,8 @@ def test_stop_switch_engaged_mid_tick_stops_requests(tmp_path: Path, spool: Path
     assert res.stopped and requests(spool) == []
 
 
-def test_unreadable_stop_file_counts_as_engaged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_unreadable_stop_file_counts_as_engaged(monkeypatch: pytest.MonkeyPatch) -> None:
+    # No tmp_path here: the global lstat patch would also break pytest's own tmp_path cleanup.
     def denied(path: object) -> None:
         raise PermissionError
 
