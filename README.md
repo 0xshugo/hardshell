@@ -9,7 +9,7 @@ hardshell unifies multiple security scanners (Trivy, Grype, Lynis, Nuclei) with 
 - **Product overview & architecture**: https://aoifuture.com/apps/hardshell/
 - **Terms & legal notice (Tokushoho)**: https://aoifuture.com/apps/hardshell/terms
 
-**Hardshell Community** (this repository, MIT) is free, local-first, and requires no account or subscription. **Hardshell Solo Guardian**, the paid version, is **in preparation and cannot be bought right now** (new purchases are paused). It is planned to register up to 3 VPS nodes, send posture summaries off-host on a schedule and publish them as a page you can share. The page shows what your own node reported; it is not a third-party certification. Alerts when a node stops reporting and remote approval are not part of it. [Join early access (free)](https://aoifuture.com/contact?topic=hardshell-early-access). Community scans and monitored VPS uptime remain fail-open even if a subscription expires or the relay is unreachable.
+**Hardshell Community** (this repository, MIT) is free, local-first, and requires no account or subscription. **Hardshell Solo Guardian** is a paid subscription with a 14-day free trial. See the [product page](https://aoifuture.com/apps/hardshell/) for current plans. It registers up to 3 VPS nodes, sends posture summaries off-host on a schedule and publishes them as a page you can share. The page shows what your own node reported; it is not a third-party certification. Alerts when a node stops reporting and remote approval are not part of it. Community scans and monitored VPS uptime remain fail-open even if a subscription expires or the relay is unreachable.
 
 Roadmap: [Autonomous Defense (Community)](docs/autonomous-defense-roadmap.md).
 

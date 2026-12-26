@@ -1,7 +1,7 @@
 # Hardshell Guardian（有料版）の使い方
 
-> 有料版は**準備中**で、新しい購入は止めています。先行利用の申し込みは
-> <https://aoifuture.com/contact?topic=hardshell-early-access> で受け付けています。
+> Solo Guardian は、14日間の無料試用が付いた有料の定期契約です。いまのプランは
+> [製品ページ](https://aoifuture.com/apps/hardshell/) を見てください。
 > 以下は、ライセンスキーを受け取った人のための手順です。
 
 有料版でできることは次の3つです。
@@ -534,4 +534,5 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian deactivate
 - 登録の記録（登録・最後の更新・解除の時刻、登録のときに送った名前）
 - 公開をやめているという設定と、取り置いている公開名
 
-契約や支払いの解約は、このコマンドではできません。
+契約や支払いの解約は、このコマンドではできません。解約の方法は、
+[規約](https://aoifuture.com/apps/hardshell/terms) にあります。
