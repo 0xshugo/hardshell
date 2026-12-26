@@ -101,6 +101,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
   scan (`system`) is unchanged.
 - README and roadmap: the paid version is in preparation and new purchases are paused, as on the
   product page.
+- README, roadmap and the Guardian guide (2026-12-26): Solo Guardian is described as a paid
+  subscription with a 14-day free trial, with a link to the product page for current plans.
 
 ### Removed
 
