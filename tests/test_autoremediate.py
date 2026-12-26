@@ -45,6 +45,8 @@ def _make(tmp_path: Path, spool: Path, **kw) -> ar.AutoRemediator:
     state.mkdir(exist_ok=True)
     kw.setdefault("loops", lambda url: [])
     kw.setdefault("report", tmp_path / "missing.json")
+    kw.setdefault("drift", lambda url: False)
+    kw.setdefault("stop", lambda: False)
     r = ar.AutoRemediator(
         state_dir=state, spool_dir=spool, now=Clock(), out=out.append,
         notify=lambda text: sent.append(text) or True, **kw,
@@ -275,3 +277,185 @@ def test_parse_helper_report_takes_the_last_line() -> None:
     assert ar.parse_helper_report(tail) == {"a": 2}
     assert ar.parse_helper_report("REPORT {broken") == {}
     assert ar.parse_helper_report(None) == {}
+
+
+# ------------------------------------------------------------ install-wheel (wheel drift)
+A, B, OLD = "a" * 40, "b" * 40, "0" * 40
+
+
+def _version(tmp_path: Path, commit: str, **kw) -> Path:
+    path = tmp_path / "version.json"
+    wheel = {"code_drift": kw.pop("code_drift", True), "git_commit": OLD}
+    body = {"git_commit": commit, "git_branch": "main", "git_dirty": False, **kw}
+    path.write_text(json.dumps({**body, "executor_wheel": wheel}))
+    return path
+
+
+def _wheel(tmp_path: Path, spool: Path, **kw) -> ar.AutoRemediator:
+    kw.setdefault("drift", lambda url: True)
+    return _make(tmp_path, spool, version=tmp_path / "version.json", **kw)
+
+
+def _wheel_tail(ok: bool, stage: str, commit: str) -> str:
+    body = {"verb": "install-wheel", "ok": ok, "stage": stage, "git_commit": commit,
+            "wheel_sha256": "c" * 64, "events_tick": "ok"}  # fmt: skip
+    return "progress\nREPORT " + json.dumps(body) + "\n"
+
+
+def _later(r: ar.AutoRemediator, **kw) -> None:
+    r.now.at += timedelta(**kw)  # type: ignore[attr-defined]
+
+
+def test_wheel_drift_requests_install_wheel_once_and_reports(tmp_path: Path, spool: Path) -> None:
+    _version(tmp_path, A)
+    r = _wheel(tmp_path, spool)
+    r.run()
+    ((request_id, body),) = _requests(spool)
+    assert body["verb"] == "install-wheel" and body["args"] == []
+    assert body["requested_by"] == "orca-control"
+    _later(r, hours=2)
+    r.run()  # still waiting for the result
+    assert len(_requests(spool)) == 1
+    _answer(spool, request_id, "ok", "ok", _wheel_tail(True, "installed", A))
+    r.run()
+    text = r.sent[0]
+    assert text.startswith("### ✅ 自動修復完了: executor の venv を本番ツリーのコードに更新")
+    assert f"venv の commit: {OLD} → {A}" in text
+    assert "hardshell-opsd（verb: install-wheel）" in text
+    _later(r, days=2)
+    r.run()  # the metric still says 1: the same commit is never installed twice
+    assert _requests(spool) == [] and len(r.sent) == 1
+
+
+def test_wheel_failure_is_reported_and_not_retried_until_the_commit_changes(
+    tmp_path: Path, spool: Path
+) -> None:
+    _version(tmp_path, A)
+    r = _wheel(tmp_path, spool)
+    r.run()
+    ((request_id, _),) = _requests(spool)
+    _answer(spool, request_id, "failed", "exit_1", _wheel_tail(False, "build_failed", A))
+    r.run()
+    assert r.sent[0].startswith("### ❌ 自動修復が完了しなかった: `install-wheel`")
+    assert "helper: build_failed" in r.sent[0] and "commit が変わるまで" in r.sent[0]
+    for _ in range(3):
+        _later(r, days=1, minutes=1)
+        r.run()
+    assert _requests(spool) == [] and len(r.sent) == 1
+    _version(tmp_path, B)
+    r.run()
+    assert [body["verb"] for _, body in _requests(spool)] == ["install-wheel"]
+
+
+def test_wheel_commit_that_was_really_built_is_spent_too(tmp_path: Path, spool: Path) -> None:
+    _version(tmp_path, A)
+    r = _wheel(tmp_path, spool)
+    r.run()
+    ((request_id, _),) = _requests(spool)
+    # auto-sync moved the tree to B after version.json was written.
+    _answer(spool, request_id, "failed", "exit_1", _wheel_tail(False, "build_failed", B))
+    _version(tmp_path, B)
+    _later(r, hours=1)
+    r.run()
+    assert len(r.sent) == 1 and _requests(spool) == []
+
+
+def test_stop_switch_blocks_install_wheel_and_spends_nothing(tmp_path: Path, spool: Path) -> None:
+    _version(tmp_path, A)
+    stopped = [True]
+    r = _wheel(tmp_path, spool, stop=lambda: stopped[0])
+    r.run()
+    assert _requests(spool) == []
+    stopped[0] = False
+    r.run()
+    assert len(_requests(spool)) == 1
+
+
+@pytest.mark.parametrize(
+    "reason", ["stop_switch", "deferred_resource_guard", "rate_limit_exceeded", "cooldown"]
+)
+def test_install_wheel_that_did_not_run_is_asked_again_after_the_cooldown(
+    tmp_path: Path, spool: Path, reason: str
+) -> None:
+    _version(tmp_path, A)
+    r = _wheel(tmp_path, spool)
+    r.run()
+    ((request_id, _),) = _requests(spool)
+    _answer(spool, request_id, "rejected", reason, None)
+    r.run()
+    assert _requests(spool) == []
+    assert "何も実行していない" in r.sent[0]
+    _later(r, minutes=36)
+    r.run()
+    assert len(_requests(spool)) == 1
+
+
+@pytest.mark.parametrize(
+    "tree",
+    [{"git_dirty": True}, {"git_dirty": None}, {"git_branch": "fix"}, {"code_drift": False}],
+)
+def test_install_wheel_waits_for_a_clean_main_that_drifts(
+    tmp_path: Path, spool: Path, tree: dict
+) -> None:
+    _version(tmp_path, A, **tree)
+    r = _wheel(tmp_path, spool)
+    r.run()
+    assert _requests(spool) == []
+    _version(tmp_path, A)
+    r.run()  # the commit was not spent while waiting
+    assert len(_requests(spool)) == 1
+
+
+def test_no_install_wheel_without_drift_or_a_readable_version(tmp_path: Path, spool: Path) -> None:
+    r = _wheel(tmp_path, spool)
+    assert r.run()["errors"] == ["wheel drift: FileNotFoundError"]
+    _version(tmp_path, A)
+    r.drift = lambda url: False
+    assert r.run()["errors"] == []
+    assert _requests(spool) == []
+
+
+def test_install_wheel_submission_failure_does_not_spend_the_commit(
+    tmp_path: Path, spool: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _version(tmp_path, A)
+    r = _wheel(tmp_path, spool)
+
+    def refuse(*args, **kwargs):
+        raise ar.ClientError("spool_unwritable")
+
+    monkeypatch.setattr(ar, "submit_request", refuse)
+    assert r.run()["errors"] == ["install-wheel: spool_unwritable"]
+    monkeypatch.undo()
+    r.run()
+    assert len(_requests(spool)) == 1
+
+
+def test_install_wheel_is_not_requested_when_the_state_cannot_be_saved(
+    tmp_path: Path, spool: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _version(tmp_path, A)
+    r = _wheel(tmp_path, spool)
+
+    def full(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ar, "_save_state", full)
+    with pytest.raises(OSError):
+        r.run()
+    assert _requests(spool) == []
+
+
+def test_wheel_drift_queries_the_metric() -> None:
+    seen: list[str] = []
+    result: list[dict] = [{"metric": {}, "value": [0, "1"]}]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.params["query"])
+        return httpx.Response(200, json={"data": {"result": result}})
+
+    transport = httpx.MockTransport(handler)
+    assert ar.wheel_drift("http://prom:9099", transport=transport) is True
+    result.clear()
+    assert ar.wheel_drift("http://prom:9099", transport=transport) is False
+    assert seen == ["hardshell_executor_wheel_code_drift == 1"] * 2

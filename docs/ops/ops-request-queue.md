@@ -11,7 +11,7 @@ bot（`orca-control`、`NoNewPrivileges`）は sudo できないため、委任�
 ルーチン root 操作でも、Shugo かあらもと（Mac から SSH。一度切れた）を待っていた。
 
 このキューは **Tier 1 の既存 5 種類だけ** を bot が自力で依頼できるようにする細い扉であり、権限の新設ではなく
-「待ち時間の除去」。2026-12-13 にオーナー承認の自動修復 2 種類（`runner-prune` / `restart-container`、4.7）を追加した。Tier 2（ファイアウォール、sshd、ユーザー/グループ、sudoers、パッケージ、HardShell ツリー外のパス）は
+「待ち時間の除去」。2026-12-13 にオーナー承認の自動修復 2 種類（`runner-prune` / `restart-container`、4.7）を追加し、2026-12-27 に `install-wheel`（4.8）の自動依頼も承認された。Tier 2（ファイアウォール、sshd、ユーザー/グループ、sudoers、パッケージ、HardShell ツリー外のパス）は
 **表現すらできない**。
 
 ## 2. 流れ
@@ -172,20 +172,30 @@ symlink なし」であることを検査し、満たさなければ実行せず
 ### 4.7 自動修復（SOC-A）: helper verb とトリガー
 
 2026-12-13 にオーナーが 2 つの操作を「自動実行 + 完了報告」として承認した（SOC 設計 §3-1 A①②、item 107）。
-`runner-prune` と `restart-container` がその verb で、依頼するのは bot ではなく **トリガー**
+`runner-prune` と `restart-container` がその verb。2026-12-27 に 3 つ目として、既存の verb `install-wheel`（4.8）の自動依頼も
+承認した（12-26 に 3 回の merge の後、venv が古いまま 21 時間残ったため）。依頼するのは bot ではなく **トリガー**
 `hardshell-autoremediate.timer`（2 分ごと、`orca-control`、`hardshell ops auto-remediate`）:
 
 | トリガー | 依頼 | 条件 |
 |---|---|---|
 | Prometheus の `AppRestartLoop` が firing（`container` ラベルが allowlist） | `restart-container <container>` | 同じコンテナは 24 時間に 1 回 |
 | 最新の daily レポートに runner の残骸の finding（`_work/_update`、`_work/__externals__/node16`、または 2 つ以上の `externals.<v>`） | `runner-prune` | 24 時間に 1 回、同じレポートは 1 度だけ見る。node20 だけでは依頼しない（現行が使っている可能性がある） |
+| Prometheus の `hardshell_executor_wheel_code_drift == 1`（`HardshellExecutorWheelDrift` の条件。`for: 24h` は待たない） | `install-wheel` | **本番 commit ごとに最大 1 回**。`version.json` で本番ツリーが `main`・変更なし・`code_drift` が false でないとき |
 
-ガード（すべて root 側の runner が強制する。トリガー側の 24 時間は礼儀で、外しても root 側で止まる）:
+`install-wheel` の commit ごと 1 回は、トリガーの `state.json`（`wheel_commits`）で守る（opsd 側のクールダウンは 30 分なので、これだけは
+トリガー側が本体）。依頼を書く前に状態を保存し、保存できなければ依頼しない。実行して失敗・拒否（`refused`）した commit は報告して終わりで、
+本番ツリーの commit が変わるまで再依頼しない（同じ commit をもう一度試すのは手動の `hardshell ops request install-wheel`）。
+Stop Switch 中は依頼せず、commit も消費しない。延期・レート超過・`cooldown` など何も実行していない結果も消費せず、35 分後に再依頼する。
+ツリーが汚れている・`main` でない間は待つだけ。version.json は watch ごと（25 分）に更新されるので、merge から依頼まで 30 分ほどかかる。
+この依頼を出すのは `hardshell-autoremediate.timer` だけで、イベントコアには経路が無い。`install-hardshell-events.sh --enable` はこの timer を
+止めるので、その後も自動更新を続けるなら timer を有効に戻す。
+
+ガード（上の commit ごと 1 回を除き、すべて root 側の runner が強制する。トリガー側の 24 時間は礼儀で、外しても root 側で止まる）:
 
 - **Stop Switch**: どちらかの STOP ファイルで claim 自体が止まる（5 章）。トリガーを止めるだけなら
   `sudo systemctl disable --now hardshell-autoremediate.timer`。
 - **1 時間あたりの上限**: 既存の 10 件/時間を全 verb で共有。
-- **同一クラスタは 24 時間に 1 回**: verb + 引数ごとに `state_dir/cooldowns.json` に開始時刻を記録（`cooldown`）。
+- **同一クラスタは 24 時間に 1 回**（`install-wheel` は 30 分に 1 回）: verb + 引数ごとに `state_dir/cooldowns.json` に開始時刻を記録（`cooldown`）。
   実行した時点で記録するので、失敗したものを繰り返さない。延期・レート超過・Stop では記録しない。
 - **負荷時は延期**: `load1 > CPU 数 × 1.5` または `MemAvailable < 2 GiB`（bot の `resource-guard.sh` と同じ基準。
   config `resource_guard_load_factor` / `resource_guard_min_mem_mb`）なら `deferred_resource_guard` で拒否し、何も消費しない。

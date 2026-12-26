@@ -35,7 +35,7 @@ Status: 棚卸しと移設先の決定。移設の実装は [`event-core.md`](ev
 | `hardshell-auto-sync.timer` → `hardshell-auto-sync.service` | host-only service + リポジトリの timer、10 分ごと | 本番ツリー `/home/shugo/hardshell` を origin/main に追従 | 決定的 | **そのまま**。失敗は `HardshellAutoSyncAborting` |
 | `hardshell-host-health.timer` | systemd、60 秒ごと、`orca-control` | ホスト・`orca-server.service`・コンテナ healthcheck を Pushgateway `host_health` へ | 決定的 | **そのまま**。停止は `HostHealthPushStale` |
 | `hardshell-app-restarts.timer` | systemd、60 秒ごと | pm2 の restart 数（AppRestartLoop の入力）を Pushgateway へ | 決定的 | **そのまま**。停止は `AppRestartProbeStale` |
-| `hardshell-autoremediate.timer` | systemd、2 分ごと、`orca-control` | AppRestartLoop → `restart-container <postiz>`、daily の runner 残骸 → `runner-prune` を opsd キューへ依頼し、結果を完了報告に | 決定的 | **イベントコアに吸収**（同じ 2 種類を経路ルールで依頼し、追跡検証・再試行・打ち切りを足す）。イベントコア有効化時にインストーラが無効化する |
+| `hardshell-autoremediate.timer` | systemd、2 分ごと、`orca-control` | AppRestartLoop → `restart-container <postiz>`、daily の runner 残骸 → `runner-prune`、venv のドリフト → `install-wheel`（commit ごとに 1 回）を opsd キューへ依頼し、結果を完了報告に | 決定的 | **イベントコアに吸収**（`install-wheel` を除く 2 種類を経路ルールで依頼し、追跡検証・再試行・打ち切りを足す）。イベントコア有効化時にインストーラが無効化する |
 | `hardshell-opsd.path` / `hardshell-opsd.timer` | systemd（root）、spool 変化時 + 5 分ごとの backstop | Tier 1 verb の検証・実行（Stop Switch、10 件/時、24 時間クールダウン、監査ログ） | 決定的 | **そのまま**（イベントコアは依頼側としてだけ使う） |
 | `hardshell-broker.path` / `.timer` | systemd（root） | HCAP broker の inbox 処理 | 決定的 | **そのまま**（このループの対象外） |
 | `bin/scan.sh daily` | cron（root）、毎日 06:00 JST | 全スキャナ → `reports/daily-*.json`、`bin/metrics.sh` で Pushgateway | 決定的 | **そのまま**（root の trivy キャッシュを使うため cron のまま）。停止は `HardshellScanStale` |

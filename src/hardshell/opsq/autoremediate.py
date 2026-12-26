@@ -2,20 +2,26 @@
 
 Runs as ``orca-control`` (the queue's only requester) from ``hardshell-autoremediate.timer``.
 It never runs anything itself: it writes requests that ``hardshell-opsd`` validates and
-runs as root, then reads their results. The two triggers are the ones the owner approved
-on 2026-12-13 (SOC design §3-1, SOC-A):
+runs as root, then reads their results. The triggers are the ones the owner approved
+(SOC design §3-1, SOC-A; the first two on 2026-12-13, the third on 2026-12-27):
 
 - ``AppRestartLoop`` firing in Prometheus for an allow-listed container ->
   ``restart-container <container>`` (§1-1 P3);
 - the latest daily report still has findings in stale runner directories
   (``_work/_update``, ``_work/__externals__/node16``, or two or more ``externals.<v>``) ->
-  ``runner-prune``.
+  ``runner-prune``;
+- ``hardshell_executor_wheel_code_drift == 1`` (the executor venv runs older code than the
+  production tree, the condition of ``HardshellExecutorWheelDrift``) -> ``install-wheel``,
+  at most one run per production commit.
 
-Guards here are only courtesy (one request per cluster per 24 h, retry after a deferral);
-the binding ones (Stop Switch, hourly cap, 24 h cooldown, resource guard) are enforced by
-the root runner. Every finished request yields one report: a :class:`CompletionReport`
-when it worked, a failure notice otherwise. Reports go to ``<state>/reports/<id>.md``,
-stdout (the journal) and, if a webhook is configured, Discord.
+Guards here are mostly courtesy (one request per cluster per 24 h, retry after a deferral);
+the binding ones (Stop Switch, hourly cap, per-verb cooldown, resource guard) are enforced
+by the root runner. Only the one-run-per-commit rule of ``install-wheel`` lives here: the
+runner's own cooldown for that verb is 30 minutes.
+
+Every finished request yields one report: a :class:`CompletionReport` when it worked, a
+failure notice otherwise. Reports go to ``<state>/reports/<id>.md``, stdout (the journal)
+and, if a webhook is configured, Discord.
 """
 
 from __future__ import annotations
@@ -31,18 +37,31 @@ from typing import Any
 
 import httpx
 
+from hardshell.eventcore.stopswitch import stop_engaged
 from hardshell.opsq.client import ClientError, ResultNotFoundError, read_result, submit_request
-from hardshell.opsq.verbs import DAY_SECONDS, RESTART_CONTAINERS, build_request
+from hardshell.opsq.verbs import (
+    DAY_SECONDS,
+    INSTALL_WHEEL_COOLDOWN,
+    RESTART_CONTAINERS,
+    build_request,
+)
 from hardshell.remediate.actions import RemediationTier
 from hardshell.remediate.report import Check, CompletionReport
 
 STATE_SCHEMA = "hardshell.autoremediate/v1"
 DEFAULT_STATE_DIR = Path("/var/lib/hardshell-autoremediate")
 DEFAULT_REPORT = Path("/var/lib/hardshell-shared/daily-latest.json")
+DEFAULT_VERSION = Path("/var/lib/hardshell-shared/version.json")
 DEFAULT_PROMETHEUS = "http://127.0.0.1:9099"
 WEBHOOK_ENV = "HARDSHELL_AUTOREMEDIATE_DISCORD_WEBHOOK"
 REQUESTER = "orca-control"
 LOOP_ALERT = "AppRestartLoop"
+WHEEL_VERB = "install-wheel"
+WHEEL_METRIC = "hardshell_executor_wheel_code_drift"
+# Wait a little past the runner's own cooldown, which counts from its start, not our request.
+WHEEL_RETRY_SECONDS = INSTALL_WHEEL_COOLDOWN + 300
+WHEEL_COMMITS_KEPT = 50
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 # Outcomes after which the same cluster may be requested again on the next cycle: nothing
 # ran (deferred, stopped, rate limited, expired). A run that happened keeps its 24 h.
 RETRY_REASONS = frozenset(
@@ -92,14 +111,46 @@ def runner_evidence(report: Path) -> RunnerEvidence:
     return evidence
 
 
-def firing_loops(prometheus: str, *, transport: httpx.BaseTransport | None = None) -> list[dict]:
-    """Labels of every firing AppRestartLoop alert (empty if Prometheus cannot be read)."""
-    query = f'ALERTS{{alertname="{LOOP_ALERT}",alertstate="firing"}}'
+def _query(prometheus: str, query: str, transport: httpx.BaseTransport | None) -> list[dict]:
     with httpx.Client(timeout=10, transport=transport) as client:
         resp = client.get(f"{prometheus.rstrip('/')}/api/v1/query", params={"query": query})
         resp.raise_for_status()
         data = resp.json()
-    return [r.get("metric", {}) for r in data.get("data", {}).get("result", [])]
+    return data.get("data", {}).get("result", [])
+
+
+def firing_loops(prometheus: str, *, transport: httpx.BaseTransport | None = None) -> list[dict]:
+    """Labels of every firing AppRestartLoop alert (raises if Prometheus cannot be read)."""
+    query = f'ALERTS{{alertname="{LOOP_ALERT}",alertstate="firing"}}'
+    return [r.get("metric", {}) for r in _query(prometheus, query, transport)]
+
+
+def wheel_drift(prometheus: str, *, transport: httpx.BaseTransport | None = None) -> bool:
+    """The condition of HardshellExecutorWheelDrift holds now (without its 24 h ``for``)."""
+    return bool(_query(prometheus, f"{WHEEL_METRIC} == 1", transport))
+
+
+def _commit(value: Any) -> str | None:
+    return value if isinstance(value, str) and _COMMIT.fullmatch(value) else None
+
+
+def drifted_tree(version: Path) -> tuple[str, str] | None:
+    """``(production commit, installed commit or "?")`` from the share report's version.json.
+
+    ``None`` unless the tree is clean, on ``main`` and not known to match the venv. The file
+    can be one watch run old; ``install-wheel`` checks the tree itself again.
+    """
+    data = json.loads(version.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("version.json is not an object")
+    commit = _commit(data.get("git_commit"))
+    if commit is None or data.get("git_branch") != "main" or data.get("git_dirty") is not False:
+        return None
+    wheel = data.get("executor_wheel")
+    wheel = wheel if isinstance(wheel, dict) else {}
+    if wheel.get("code_drift") is False:
+        return None  # newer than the metric: already installed
+    return commit, _commit(wheel.get("git_commit")) or "?"
 
 
 # -------------------------------------------------------------------------- state
@@ -114,6 +165,7 @@ def _load_state(path: Path) -> dict[str, Any]:
         data = {"schema": STATE_SCHEMA}
     data.setdefault("last", {})
     data.setdefault("pending", {})
+    data.setdefault("wheel_commits", [])  # production commits install-wheel was asked for
     return data
 
 
@@ -164,6 +216,8 @@ def render_report(entry: dict[str, Any], result: dict[str, Any]) -> str | None:
         return render_failure(entry, result, helper)
     if verb == "restart-container":
         return _restart_report(entry, result, helper).render()
+    if verb == WHEEL_VERB:
+        return _wheel_report(entry, result, helper).render()
     return _prune_report(entry, result, helper).render()
 
 
@@ -238,6 +292,39 @@ def _prune_report(
     )
 
 
+def _wheel_report(
+    entry: dict[str, Any], result: dict[str, Any], helper: dict[str, Any]
+) -> CompletionReport:
+    commit = str(helper.get("git_commit", "?"))
+    return CompletionReport(
+        title="executor の venv を本番ツリーのコードに更新",
+        tier=RemediationTier.AUTO,
+        clusters=["executor-wheel"],
+        rationale=entry.get("evidence", f"{WHEEL_METRIC} == 1"),
+        command="opsd-install-wheel",
+        checks=[
+            Check(
+                name="venv の commit",
+                before=str(entry.get("installed", "?")),
+                after=commit,
+            ),
+            Check(name="wheel sha256", before="-", after=str(helper.get("wheel_sha256", "?"))),
+            Check(name="hardshell-events tick", before="-", after=str(helper.get("events_tick"))),
+        ],
+        expected_resolved=0,
+        confirmed_by=f"次回 watch 後の {WHEEL_METRIC} = 0 ",
+        rollback="保存済みの wheel を入れ直す（docs/ops/ops-request-queue.md 4.8）",
+        executed_at=_when(result),
+        executor=f"hardshell-opsd（verb: {WHEEL_VERB}）",
+        audit=_audit(result),
+        change_ref=commit,
+    )
+
+
+def _did_not_run(result: dict[str, Any], helper: dict[str, Any]) -> bool:
+    return str(result.get("reason")) in RETRY_REASONS or helper.get("stage") == "runner_busy"
+
+
 def render_failure(entry: dict[str, Any], result: dict[str, Any], helper: dict[str, Any]) -> str:
     target = " ".join([entry["verb"], *entry.get("args", [])])
     stage = helper.get("stage") or "-"
@@ -248,7 +335,15 @@ def render_failure(entry: dict[str, Any], result: dict[str, Any], helper: dict[s
         f"- 監査: {_audit(result)}",
     ]
     reason = str(result.get("reason"))
-    if reason in RETRY_REASONS or stage == "runner_busy":
+    if entry["verb"] == WHEEL_VERB:
+        if _did_not_run(result, helper) or reason == "cooldown":
+            lines.append("- 次: 何も実行していない。ドリフトが残っていれば 30 分余り後に再依頼する")
+        else:
+            lines.append(
+                "- 次: オーナー確認が必要（runbook-alerts.md の HardshellExecutorWheelDrift）。"
+                "本番ツリーの commit が変わるまで自動では再実行しない"
+            )
+    elif _did_not_run(result, helper):
         lines.append("- 次: 何も実行していない。次の周期で再依頼する")
     elif reason == "cooldown":
         lines.append("- 次: 24 時間以内に同じ対象を実行済み。オーナー判断（手動 Tier 2）")
@@ -265,10 +360,13 @@ class AutoRemediator:
     state_dir: Path = DEFAULT_STATE_DIR
     spool_dir: Path | None = None
     report: Path = DEFAULT_REPORT
+    version: Path = DEFAULT_VERSION
     prometheus: str = DEFAULT_PROMETHEUS
     dry_run: bool = False
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     loops: Callable[[str], list[dict]] = firing_loops
+    drift: Callable[[str], bool] = wheel_drift
+    stop: Callable[[], bool] = stop_engaged
     notify: Callable[[str], bool] | None = None
     out: Callable[[str], None] = print
 
@@ -282,6 +380,7 @@ class AutoRemediator:
         self._collect(state, summary)
         self._trigger_loops(state, summary)
         self._trigger_prune(state, summary)
+        self._trigger_wheel(state, summary)
         if not self.dry_run:
             _save_state(self.state_path, state)
         return summary
@@ -298,7 +397,9 @@ class AutoRemediator:
                 continue
             text = render_report(entry, result)
             helper = parse_helper_report(result.get("output_tail"))
-            if str(result.get("reason")) in RETRY_REASONS or helper.get("stage") == "runner_busy":
+            if entry.get("verb") == WHEEL_VERB:
+                self._settle_wheel(state, entry, result, helper)
+            elif _did_not_run(result, helper):
                 state["last"].pop(entry["cluster"], None)  # nothing ran: try again next cycle
                 if entry.get("verb") == "runner-prune":
                     state.pop("prune_report_mtime", None)  # and on the same report
@@ -306,6 +407,24 @@ class AutoRemediator:
                 self._emit(request_id, text)
                 summary["reported"].append(request_id)
             del state["pending"][request_id]
+
+    @staticmethod
+    def _settle_wheel(
+        state: dict[str, Any],
+        entry: dict[str, Any],
+        result: dict[str, Any],
+        helper: dict[str, Any],
+    ) -> None:
+        """Nothing ran: the commit may be asked for again (after WHEEL_RETRY_SECONDS, since
+        ``last`` stays). It ran, well or not: the commit it really used is spent as well."""
+        commits = state["wheel_commits"]
+        if _did_not_run(result, helper) or result.get("reason") == "cooldown":
+            if entry.get("commit") in commits:
+                commits.remove(entry["commit"])
+            return
+        built = _commit(helper.get("git_commit"))
+        if built is not None and built not in commits:
+            commits.append(built)
 
     def _emit(self, request_id: str, text: str) -> None:
         self.out(text)
@@ -318,9 +437,9 @@ class AutoRemediator:
             self.notify(text)
 
     # -- triggers -> requests
-    def _due(self, state: dict[str, Any], cluster: str) -> bool:
+    def _due(self, state: dict[str, Any], cluster: str, seconds: int = DAY_SECONDS) -> bool:
         last = state["last"].get(cluster)
-        return last is None or self.now().timestamp() - float(last) >= DAY_SECONDS
+        return last is None or self.now().timestamp() - float(last) >= seconds
 
     def _request(
         self,
@@ -405,6 +524,45 @@ class AutoRemediator:
         # releases it again in _collect.
         if not self.dry_run:
             state["prune_report_mtime"] = mtime
+
+    def _trigger_wheel(self, state: dict[str, Any], summary: dict[str, Any]) -> None:
+        if self.stop():
+            return  # nothing is asked for and the commit is not spent
+        if not self._due(state, WHEEL_VERB, WHEEL_RETRY_SECONDS):
+            return
+        waiting = any(e.get("verb") == WHEEL_VERB for e in state["pending"].values())
+        if waiting and not self._due(state, WHEEL_VERB):
+            return  # one at a time; an answer that never comes blocks for a day only
+        try:
+            if not self.drift(self.prometheus):
+                return
+            tree = drifted_tree(self.version)
+        except httpx.HTTPError as exc:
+            summary["errors"].append(f"prometheus (wheel): {type(exc).__name__}")
+            return
+        except (OSError, ValueError) as exc:
+            summary["errors"].append(f"wheel drift: {type(exc).__name__}")
+            return
+        if tree is None:
+            return
+        commit, installed = tree
+        commits = state["wheel_commits"]
+        if commit in commits:
+            return
+        commits.append(commit)
+        del commits[:-WHEEL_COMMITS_KEPT]
+        if not self.dry_run:
+            # Spent on disk before the request exists: a state that cannot be written later
+            # must not turn into one run every half hour.
+            _save_state(self.state_path, state)
+        evidence = (
+            f"{WHEEL_METRIC} == 1: venv の commit {installed[:12]} が本番ツリー {commit[:12]} "
+            "のコードと一致しない"
+        )
+        if not self._request(
+            state, summary, WHEEL_VERB, [], evidence, commit=commit, installed=installed
+        ):
+            commits.remove(commit)  # not queued: ask again next cycle
 
     def _spool(self) -> tuple[Path, ...]:
         return () if self.spool_dir is None else (self.spool_dir,)

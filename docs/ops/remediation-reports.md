@@ -67,6 +67,6 @@ Stop Switch が ON のときは `auto` もすべて承認待ちに格下げす�
 
 ## 自動で出る完了報告
 
-`hardshell-autoremediate.timer`（`hardshell ops auto-remediate`）は、ops queue の `restart-container` と
-`runner-prune` の結果から `CompletionReport` を自動で作る。失敗時は「❌ 自動修復が完了しなかった」通知になる。
+`hardshell-autoremediate.timer`（`hardshell ops auto-remediate`）は、ops queue の `restart-container`・
+`runner-prune`・`install-wheel`（トリガーが依頼したもの）の結果から `CompletionReport` を自動で作る。失敗時は「❌ 自動修復が完了しなかった」通知になる。
 出力先と転記の分担は [`ops-request-queue.md`](ops-request-queue.md) の 4.7 を参照。
