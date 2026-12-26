@@ -8,6 +8,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Auto-remediation runs `install-wheel` when the executor wheel drifts** (2026-12-27, SOC-A,
+  owner-approved): when `hardshell_executor_wheel_code_drift` is 1, `hardshell ops auto-remediate`
+  requests the existing opsd verb and reports the result like the other two actions. At most one
+  run per production commit; a failed run is reported and not repeated until the commit changes.
+  Nothing is requested while the Stop Switch is engaged or unless the production tree is clean on
+  `main`. It does not wait for the alert's 24 hours. No new root path, unit or permission. Only
+  `hardshell-autoremediate.timer` does this, not the event core, whose installer turns that timer
+  off.
 - **`hardshell guardian unpublish / publish`, and `deactivate` now unregisters** (2026-12-24):
   `unpublish` takes the trust page down and keeps the registration; sending goes on and never brings
   the page back. `publish [--slug]` shows it again, also under another name. `deactivate` now asks the

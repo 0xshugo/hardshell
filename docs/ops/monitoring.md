@@ -255,6 +255,9 @@ commit とツリーの HEAD の間で `src/` か `pyproject.toml` に差があ�
 （docs・tests だけの変更は 0）。commit が記録されていない（手で `--source-commit` 無しに入れた、受領書が無い・読めない、
 commit がツリーに無い）ときも 1。理由は `drift_reason`。
 
+1 になると `hardshell-autoremediate.timer` が `install-wheel` を本番 commit ごとに 1 回だけ自動で依頼する
+（[`ops-request-queue.md`](ops-request-queue.md) 4.7）。このアラートは、その実行が失敗したか依頼できなかったときに残る。
+
 ```bash
 jq .executor_wheel /var/lib/hardshell-shared/version.json
 hardshell ops request install-wheel --reason "venv lags the tree" --ref "HardshellExecutorWheelDrift"

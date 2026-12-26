@@ -1382,8 +1382,13 @@ def ops_auto_remediate_command(
     report: Annotated[
         Path, typer.Option("--report", help="Daily report (runner-prune trigger)")
     ] = Path("/var/lib/hardshell-shared/daily-latest.json"),
+    version: Annotated[
+        Path,
+        typer.Option("--version-file", help="Shared version.json (install-wheel trigger)"),
+    ] = Path("/var/lib/hardshell-shared/version.json"),
     prometheus: Annotated[
-        str, typer.Option("--prometheus", help="Prometheus API (AppRestartLoop trigger)")
+        str,
+        typer.Option("--prometheus", help="Prometheus API (AppRestartLoop, wheel drift)"),
     ] = "http://127.0.0.1:9099",
     spool: _SpoolOption = _OPS_SPOOL,
     dry_run: Annotated[
@@ -1393,7 +1398,8 @@ def ops_auto_remediate_command(
     """Request the owner-approved SOC-A verbs when their trigger fires; report results.
 
     AppRestartLoop firing for an allow-listed container -> restart-container; stale runner
-    directories in the daily report -> runner-prune. hardshell-opsd enforces every guard.
+    directories in the daily report -> runner-prune; executor venv behind the clean
+    production tree -> install-wheel, once per commit. hardshell-opsd enforces every guard.
     """
     import os
 
@@ -1404,6 +1410,7 @@ def ops_auto_remediate_command(
         state_dir=state_dir,
         spool_dir=spool,
         report=report,
+        version=version,
         prometheus=prometheus,
         dry_run=dry_run,
         notify=discord_notifier(webhook) if webhook else None,

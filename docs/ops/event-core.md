@@ -110,7 +110,8 @@ opsd の結果が `deferred_resource_guard`・`stop_switch`・`rate_limit_exceed
 Alertmanager の応答が 500 件を超えたら読めなかったものとして扱う（切り詰めた一覧で他のイベントを解消しない）。opsd キューが無い・書けない場合は `queue_unavailable` として
 すぐ `remediation_failed` を通知する（キューは無効のまま出荷されるので、未有効化のホストでも見落とさない）。
 
-`hardshell-autoremediate.timer` は同じ 2 種類を依頼する。イベントコアを有効にするとインストーラがこの timer を無効にする。
+`hardshell-autoremediate.timer` は同じ 2 種類に加えて `install-wheel`（venv のドリフト、[`ops-request-queue.md`](ops-request-queue.md) 4.7）を依頼する。
+イベントコアを有効にするとインストーラがこの timer を無効にする。**`install-wheel` の自動依頼はイベントコアには無い**ので、続けるなら timer を有効に戻す。
 両方が動いても opsd の 24 時間クールダウンで二重実行はされない（2 本目は `cooldown` になる）。
 
 ### 4.3 登録チェック（一回限りの待ちの置き換え）
