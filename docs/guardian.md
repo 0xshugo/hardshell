@@ -534,4 +534,6 @@ sudo -u hardshell-guardian /opt/hardshell/venv/bin/hardshell guardian deactivate
 - 登録の記録（登録・最後の更新・解除の時刻、登録のときに送った名前）
 - 公開をやめているという設定と、取り置いている公開名
 
-契約や支払いの解約は、このコマンドではできません。
+契約や支払いの解約は、このコマンドではできません。解約の方法は、
+[製品ページ](https://aoifuture.com/apps/hardshell/) と
+[規約](https://aoifuture.com/apps/hardshell/terms) にあります。

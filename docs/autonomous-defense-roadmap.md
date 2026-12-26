@@ -66,13 +66,13 @@ Critical separation:
 
 ## 4. Community vs Solo Guardian boundary
 
-[Hardshell Solo Guardian](https://aoifuture.com/apps/hardshell/) is the paid companion for **solo operators running up to 3 VPS nodes**. It is a paid subscription with a 14-day free trial. See the [product page](https://aoifuture.com/apps/hardshell/) for current plans. Community never depends on it: scans and monitored uptime stay fail-open if a subscription expires or the relay is unreachable.
+Hardshell Solo Guardian is the companion for **solo operators running up to 3 VPS nodes**. It is a paid subscription with a 14-day free trial. See the [product page](https://aoifuture.com/apps/hardshell/) for current plans. Community never depends on it: scans and monitored uptime stay fail-open if a subscription expires or the relay is unreachable.
 
 | Community (this repo, MIT, self-hosted) | Solo Guardian (separate product, paid) |
 | --- | --- |
-| Scanners, early warning, CTI enrichment and single-host posture | **Off-host reporting** (planned): the node sends its own posture summary to a server outside the VPS |
-| Event and evidence schemas (O0); signed posture export | **Public posture page** (planned) built from those summaries: self-reported, not a third-party certification |
-| Deterministic local guard (`hardshell guard`, O2) and kill switch | Registration of up to 3 VPS nodes from the CLI (planned) |
+| Scanners, early warning, CTI enrichment and single-host posture | **Off-host reporting**: the node sends its own posture summary to a server outside the VPS |
+| Event and evidence schemas (O0); signed posture export | **Public posture page** built from those summaries: self-reported, not a third-party certification |
+| Deterministic local guard (`hardshell guard`, O2) and kill switch | Registration of up to 3 VPS nodes from the CLI |
 | HCAP models, adapters and the executor (#23) | Remote approval is not available and not part of the first release (#23, #26) |
 | Local scenario runner, E0 fixtures and exportable receipts (#35) | — |
 
