@@ -6,6 +6,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`rsi-upstream` reads issue and PR state again** (2026-12-28): `upstream_fixes_shipped` and
+  `signal_to_release_days` were `unknown (RuntimeError)` since the first Community ops issue
+  (2026-12-17) because gh 2.45 has no `closedByPullRequestsReferences` JSON field. The closing
+  PRs now come from one GraphQL call, and a gap names the failing call and its first stderr line
+  (paths and tokens scrubbed).
+
 ### Added
 
 - **Auto-remediation runs `install-wheel` when the executor wheel drifts** (2026-12-27, SOC-A,
