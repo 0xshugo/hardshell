@@ -41,8 +41,11 @@ ROWS = [
 class Fake:
     """git and gh answers for a repo with tags v0.1.0 (11-29) and v0.2.0 (12-31)."""
 
-    def __init__(self, *, gh_fails: bool = False, tags: str = "v0.2.0\nv0.1.0\n") -> None:
+    def __init__(
+        self, *, gh_fails: bool = False, tags: str = "v0.2.0\nv0.1.0\n", gh_stderr: str = "auth"
+    ) -> None:
         self.gh_fails = gh_fails
+        self.gh_stderr = gh_stderr
         self.tags = tags
         self.calls: list[list[str]] = []
 
@@ -69,8 +72,25 @@ class Fake:
                 )
         if cmd[0] == "gh":
             if self.gh_fails:
-                return subprocess.CompletedProcess(cmd, 1, "", "auth")
+                return subprocess.CompletedProcess(cmd, 1, "", self.gh_stderr)
+            if cmd[1] == "api":
+                # Like gh 2.45: `issue view --json closedByPullRequestsReferences` is not
+                # available, the closing PRs only come from GraphQL.
+                number = cmd[-1].split("=")[1]
+                closed = {
+                    "130": [{"number": 140, "mergeCommit": {"oid": "c130"}}],
+                    "90": [{"number": 95, "mergeCommit": {"oid": "c90"}}],
+                    "131": [],
+                }[number]
+                state = "OPEN" if number == "131" else "CLOSED"
+                data = {"repository": {"issue": {"state": state,
+                        "closedByPullRequestsReferences": {"nodes": closed}}}}  # fmt: skip
+                return ok(json.dumps({"data": data}))
             kind, number = cmd[1], cmd[3]
+            if "closedByPullRequestsReferences" in cmd[-1]:
+                return subprocess.CompletedProcess(
+                    cmd, 1, "", 'Unknown JSON field: "closedByPullRequestsReferences"\n'
+                )
             if (
                 kind == "issue"
                 and "--repo" in cmd
@@ -149,6 +169,25 @@ def test_gh_failure_makes_linked_records_unknown(tmp_path: Path) -> None:
     assert rec["ops_issues_filed"]["total"] == 3
 
 
+def test_gap_says_what_failed(tmp_path: Path) -> None:
+    stderr = "gh: HTTP 401 reading /home/x/.config/gh/hosts.yml token ghp_abc123\nmore"
+    rec = build(tmp_path, fake=Fake(gh_fails=True, gh_stderr=stderr))
+    gap = rec["upstream_fixes_shipped"]["gap"]
+    assert gap.startswith("issue or PR state unreadable: RuntimeError: gh api failed (exit 1)")
+    assert "HTTP 401" in gap and "more" not in gap
+    assert "/home" not in gap and "ghp_" not in gap
+    assert rec["signal_to_release_days"]["gap"] == gap
+    assert "RuntimeError: gh issue failed" in rec["biz_requirements_raised"]["decided"]["gap"]
+
+
+def test_closing_prs_come_from_graphql_not_issue_view(tmp_path: Path) -> None:
+    fake = Fake()
+    rec = build(tmp_path, fake=fake)
+    assert rec["upstream_fixes_shipped"]["shipped"] == 2
+    gh = [c for c in fake.calls if c[0] == "gh" and "--repo" in c and c[1] == "issue"]
+    assert all("closedByPullRequestsReferences" not in c[-1] for c in gh)
+
+
 def test_no_tag_means_shipped_is_unknown(tmp_path: Path) -> None:
     rec = build(tmp_path, fake=Fake(tags=""))
     assert rec["upstream_fixes_shipped"] == {
@@ -174,7 +213,11 @@ def test_never_writes_to_github(tmp_path: Path) -> None:
     build(tmp_path, fake=fake)
     for cmd in fake.calls:
         if cmd[0] == "gh":
-            assert cmd[2] in ("view",), cmd
+            assert cmd[1] in ("api", "issue", "pr"), cmd
+            if cmd[1] == "api":
+                assert cmd[2] == "graphql" and not any("mutation" in a.lower() for a in cmd), cmd
+            else:
+                assert cmd[2] == "view", cmd
         else:
             assert cmd[3] in ("tag", "log", "merge-base"), cmd
 

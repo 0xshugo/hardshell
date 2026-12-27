@@ -47,6 +47,29 @@ def unknown(gap: str) -> dict[str, str]:
     return {"value": "unknown", "gap": gap}
 
 
+def _why(stderr: object) -> str:
+    """First stderr line of a failed call, short and without host paths or token-like words."""
+    line = next((ln.strip() for ln in str(stderr or "").splitlines() if ln.strip()), "no output")
+    line = re.sub(r"(?:/[\w.@+-]+){2,}", "<path>", line)
+    line = re.sub(r"\b(?:gh[pousr]_|github_pat_)\w+", "<token>", line)
+    return line[:120]
+
+
+def _gap(what: str, exc: Exception) -> dict[str, str]:
+    """A gap that says what failed: the error type and its reason, not the type alone."""
+    reason = str(exc) if isinstance(exc, RuntimeError) else ""
+    return unknown(f"{what}: {type(exc).__name__}" + (f": {reason}" if reason else ""))
+
+
+# `gh issue view --json closedByPullRequestsReferences` is missing in older gh (2.45 on the
+# VPS answers "Unknown JSON field"), so the closing PRs come from GraphQL, which has it.
+CLOSING_PRS = (
+    "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name)"
+    "{issue(number:$number){state closedByPullRequestsReferences(first:20){nodes{number "
+    "mergeCommit{oid}}}}}}"
+)
+
+
 class Source:
     def __init__(self, run: Run, root: Path) -> None:
         self.run = run
@@ -55,7 +78,9 @@ class Source:
     def _call(self, cmd: list[str]) -> str:
         done = self.run(cmd, capture_output=True, text=True, timeout=60)
         if done.returncode != 0:
-            raise RuntimeError(f"{cmd[0]} {cmd[1]} failed (exit {done.returncode})")
+            raise RuntimeError(
+                f"{cmd[0]} {cmd[1]} failed (exit {done.returncode}): {_why(done.stderr)}"
+            )
         return done.stdout
 
     def git(self, *args: str) -> str:
@@ -63,6 +88,17 @@ class Source:
 
     def gh_json(self, *args: str) -> Any:
         return json.loads(self._call(["gh", *args]))
+
+    def closing_prs(self, repo: str, number: int) -> tuple[str, list[str]]:
+        """State of an issue and the merge commits of the PRs that closed it."""
+        owner, name = repo.split("/", 1)
+        data = self.gh_json(
+            "api", "graphql", "-f", f"query={CLOSING_PRS}", "-f", f"owner={owner}",
+            "-f", f"name={name}", "-F", f"number={int(number)}",
+        )  # fmt: skip
+        issue = data["data"]["repository"]["issue"]
+        nodes = issue["closedByPullRequestsReferences"]["nodes"]
+        return issue["state"], [n["mergeCommit"]["oid"] for n in nodes if n.get("mergeCommit")]
 
     def tags(self) -> list[tuple[str, datetime]]:
         """Release tags, newest first, with their commit time."""
@@ -125,30 +161,9 @@ def shipped_fixes(
     shipped, days = 0, []
     try:
         for row in community:
-            issue = src.gh_json(
-                "issue",
-                "view",
-                str(row["issue"]["number"]),
-                "--repo",
-                COMMUNITY_REPO,
-                "--json",
-                "state,closedByPullRequestsReferences",
-            )
-            if issue.get("state") != "CLOSED":
+            state, commits = src.closing_prs(COMMUNITY_REPO, row["issue"]["number"])
+            if state != "CLOSED":
                 continue
-            commits = []
-            for ref in issue.get("closedByPullRequestsReferences") or []:
-                pr = src.gh_json(
-                    "pr",
-                    "view",
-                    str(ref["number"]),
-                    "--repo",
-                    COMMUNITY_REPO,
-                    "--json",
-                    "mergeCommit",
-                )
-                if (pr.get("mergeCommit") or {}).get("oid"):
-                    commits.append(pr["mergeCommit"]["oid"])
             if not commits or not all(src.in_tag(c, latest_tag) for c in commits):
                 continue
             shipped += 1
@@ -159,7 +174,7 @@ def shipped_fixes(
             first = datetime.fromisoformat(row["first_seen"]).replace(tzinfo=files.JST)
             days.append(max(0.0, (release_at - first).total_seconds() / 86400))
     except (RuntimeError, ValueError, KeyError, TypeError, StopIteration, OSError) as exc:
-        gap = unknown(f"issue or PR state unreadable: {type(exc).__name__}")
+        gap = _gap("issue or PR state unreadable", exc)
         return gap, gap
     fixes = {"filed": len(community), "shipped": shipped, "latest_tag": latest_tag}
     if not days:
@@ -176,7 +191,7 @@ def unreleased_fix_age(src: Source, tags: list[tuple[str, datetime]], now: datet
         span = f"{tags[0][0]}..origin/main" if tags else "origin/main"
         lines = src.git("log", "--first-parent", "--format=%cI %s", span).splitlines()
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-        return unknown(f"git log unreadable: {type(exc).__name__}")
+        return _gap("git log unreadable", exc)
     fixes = []
     for line in lines:
         stamp, _, subject = line.partition(" ")
@@ -211,7 +226,7 @@ def biz_requirements(src: Source, rows: list[dict] | None) -> dict[str, Any]:
     except (RuntimeError, ValueError, OSError) as exc:
         return {
             "raised": len(numbers),
-            "decided": unknown(f"state unreadable: {type(exc).__name__}"),
+            "decided": _gap("state unreadable", exc),
         }
     return {"raised": len(numbers), "decided": decided}
 
