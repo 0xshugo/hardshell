@@ -462,9 +462,7 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
     # `last -x -n 2 -f wtmp reboot shutdown`: LAST_FIXTURE holds its stdout.
     last = _write(
         tmp_path / "bin" / "last",
-        "#!/usr/bin/env bash\n"
-        '[[ "$*" == *"reboot shutdown" ]] || exit 2\n'
-        'cat "$LAST_FIXTURE"\n',
+        '#!/usr/bin/env bash\n[[ "$*" == *"reboot shutdown" ]] || exit 2\ncat "$LAST_FIXTURE"\n',
         0o755,
     )
     _write(tmp_path / "last.out", LAST_CLEAN)
