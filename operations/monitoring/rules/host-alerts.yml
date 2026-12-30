@@ -242,6 +242,35 @@ groups:
             memory limits and host_memory_available_ratio. OrcaServerOOMKill also fires when it was
             inside orca-server.service. Runbook: docs/ops/monitoring.md#hostoomkill
 
+      # --- reboot detection --------------------------------------------------------------------
+      # host_boot_time_seconds changes on every boot, so "booted less than N ago" is the signal and
+      # needs no for:. HostUnexpectedReboot stays up for 60 min on purpose: event-core's critical
+      # route only notifies after 15 min of firing (docs/ops/event-core.md), so a shorter window
+      # (or a `for:`) would let it resolve unseen, as the 2026-12-30 reboot did.
+      # host_previous_shutdown_clean is absent when wtmp cannot tell, so unknown never alerts.
+      - alert: HostRebooted
+        expr: time() - host_boot_time_seconds < 1800
+        labels:
+          severity: warning
+        annotations:
+          summary: the host booted less than 30 minutes ago
+          description: >-
+            /proc/stat btime is recent, so the host (re)started. Check `uptime -s` and
+            `last -x reboot shutdown | head -4`; HostUnexpectedReboot fires too when there was no
+            clean shutdown. Expect a ContainerDown burst right after boot.
+            Runbook: docs/ops/monitoring.md#hostrebooted
+
+      - alert: HostUnexpectedReboot
+        expr: (time() - host_boot_time_seconds < 3600) and on() (host_previous_shutdown_clean == 0)
+        labels:
+          severity: critical
+        annotations:
+          summary: the host rebooted without a clean shutdown (power loss, panic or reset)
+          description: >-
+            wtmp has no shutdown record before this boot. Read the previous boot's end with
+            `journalctl -b -1 -n 50 --no-pager` (Shugo sudo for the system journal) and the provider
+            console for a host reset. Runbook: docs/ops/monitoring.md#hostunexpectedreboot
+
       - alert: HostMemoryAvailableLow
         expr: host_memory_available_ratio < 0.10
         for: 10m

@@ -628,3 +628,89 @@ tests:
   - eval_time: 55m
     alertname: HostOOMKill
     exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: host_boot_time_seconds{job="host_health"}
+    values: 600x120
+  - series: host_previous_shutdown_clean{job="host_health"}
+    values: '0x120'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: HostRebooted
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: host_health
+      exp_annotations:
+        summary: the host booted less than 30 minutes ago
+        description: '/proc/stat btime is recent, so the host (re)started. Check `uptime -s` and `last
+          -x reboot shutdown | head -4`; HostUnexpectedReboot fires too when there was no clean shutdown.
+          Expect a ContainerDown burst right after boot. Runbook: docs/ops/monitoring.md#hostrebooted'
+  - eval_time: 5m
+    alertname: HostUnexpectedReboot
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        job: host_health
+      exp_annotations:
+        summary: the host rebooted without a clean shutdown (power loss, panic or reset)
+        description: 'wtmp has no shutdown record before this boot. Read the previous boot''s end with
+          `journalctl -b -1 -n 50 --no-pager` (Shugo sudo for the system journal) and the provider console
+          for a host reset. Runbook: docs/ops/monitoring.md#hostunexpectedreboot'
+  - eval_time: 35m
+    alertname: HostRebooted
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: HostUnexpectedReboot
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        job: host_health
+      exp_annotations:
+        summary: the host rebooted without a clean shutdown (power loss, panic or reset)
+        description: 'wtmp has no shutdown record before this boot. Read the previous boot''s end with
+          `journalctl -b -1 -n 50 --no-pager` (Shugo sudo for the system journal) and the provider console
+          for a host reset. Runbook: docs/ops/monitoring.md#hostunexpectedreboot'
+  - eval_time: 75m
+    alertname: HostUnexpectedReboot
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: host_boot_time_seconds{job="host_health"}
+    values: 600x120
+  - series: host_previous_shutdown_clean{job="host_health"}
+    values: 1x120
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: HostRebooted
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: host_health
+      exp_annotations:
+        summary: the host booted less than 30 minutes ago
+        description: '/proc/stat btime is recent, so the host (re)started. Check `uptime -s` and `last
+          -x reboot shutdown | head -4`; HostUnexpectedReboot fires too when there was no clean shutdown.
+          Expect a ContainerDown burst right after boot. Runbook: docs/ops/monitoring.md#hostrebooted'
+  - eval_time: 5m
+    alertname: HostUnexpectedReboot
+    exp_alerts: []
+- interval: 1m
+  input_series:
+  - series: host_boot_time_seconds{job="host_health"}
+    values: 600x120
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: HostRebooted
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        job: host_health
+      exp_annotations:
+        summary: the host booted less than 30 minutes ago
+        description: '/proc/stat btime is recent, so the host (re)started. Check `uptime -s` and `last
+          -x reboot shutdown | head -4`; HostUnexpectedReboot fires too when there was no clean shutdown.
+          Expect a ContainerDown burst right after boot. Runbook: docs/ops/monitoring.md#hostrebooted'
+  - eval_time: 5m
+    alertname: HostUnexpectedReboot
+    exp_alerts: []

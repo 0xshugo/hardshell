@@ -155,6 +155,8 @@ aoi-system の `app_alerts` / `container_alerts` には、どのスクレイプ�
 | OrcaSessionReaperStale | 最終実行から 1 時間超、またはメトリクス欠落 5m | warning |
 | HostRootDiskHigh | / 使用率 > 0.85 10m（warning）、> 0.92 5m（critical） | warning / critical |
 | HostOOMKill | `increase(host_health_oom_kills_total[15m]) > 0`（ホストのどこかで OOM kill） | warning |
+| HostRebooted | `time() - host_boot_time_seconds < 1800`（起動から 30 分間） | warning |
+| HostUnexpectedReboot | 起動から 60 分間、かつ `host_previous_shutdown_clean == 0`（直前の shutdown 記録が無い） | critical |
 | HostMemoryAvailableLow | MemAvailable / MemTotal < 0.10 10m | warning |
 | SystemdUnitInactive | `systemd_unit_active == 0` 5m（service は critical、timer は warning） | critical / warning |
 | PublicListenerNew | 24h 前にはなかった公開 listener（22/80/443 を除く）10m | warning |
@@ -504,6 +506,24 @@ systemctl status orca-session-reaper.timer orca-session-reaper.service
 コンテナの `mem_limit` や unit の MemoryMax による kill の両方を数える（orca-server.service 内なら
 `OrcaServerOOMKill` も出る）。kill されたプロセスは kernel log にしか出ないので Shugo が
 `journalctl -k` で特定する。対応は [`runbook-alerts.md`](runbook-alerts.md#hostoomkill)。
+
+### HostRebooted
+
+`/proc/stat` の btime（`host_boot_time_seconds`）が 30 分以内。正常な再起動でも鳴る（通知は Alertmanager の warning 経路のみ。
+イベントコアの warning 経路は通知しない）。起動直後は全コンテナの `ContainerDown` が一斉に出てから解消する。
+対応は [`runbook-alerts.md`](runbook-alerts.md#hostrebooted)。
+
+### HostUnexpectedReboot
+
+起動から 60 分以内で、wtmp に直前の shutdown 記録が無い（`host_previous_shutdown_clean == 0`）。
+収集器は wtmp（誰でも読める）を `last -x -n 2 reboot shutdown` で読み、先頭の boot の次が `shutdown` なら 1、
+また `reboot` なら 0 を出す。電源断・kernel panic・ハード reset が該当する。
+60 分にしてあるのはイベントコアの critical 経路が 15 分以上 firing で初めて通知するため
+（短いと 2026-12-30 のように誰にも通知されず解消する）。
+**検知できないもの**: systemd が shutdown を記録してから落ちた異常（記録があれば「正常」と読む）、wtmp がローテートされて
+前の記録が無い場合（不明は系列を出さないので鳴らない）、`reboot -f` など記録なしの正常再起動（誤って鳴り得る）、
+起動後に収集器 / Pushgateway が動かない間（先に `HostHealthPushStale`）。
+対応は [`runbook-alerts.md`](runbook-alerts.md#hostunexpectedreboot)。
 
 ### HostMemoryAvailableLow
 

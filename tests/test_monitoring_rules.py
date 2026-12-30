@@ -396,6 +396,21 @@ def _write(path: Path, text: str, mode: int | None = None) -> Path:
     return path
 
 
+# `last -x -n 2 reboot shutdown` (newest first). Clean: a shutdown record sits before this boot.
+# Unclean: another boot record follows (nothing was logged when the previous boot ended).
+LAST_CLEAN = """\
+reboot   system boot  6.8.0-163-generi Wed Dec 30 10:26   still running
+shutdown system down  6.8.0-155-generi Sun Dec 27 05:13 - 05:13  (00:00)
+
+wtmp begins Mon Nov  3 09:05:04 2025
+"""
+LAST_UNCLEAN = """\
+reboot   system boot  6.8.0-163-generi Wed Dec 30 10:26   still running
+reboot   system boot  6.8.0-163-generi Sun Dec 27 05:13   still running
+
+wtmp begins Mon Nov  3 09:05:04 2025
+"""
+
 # `ss -ltnHp` as seen by the unprivileged collector: wildcard and specific binds, loopback,
 # Tailscale (CGNAT + fd7a), RFC1918/ULA/link-local, IPv4 + IPv6 twins of one port, and
 # sockets whose process is unreadable.
@@ -442,6 +457,17 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
     )
     _write(proc / "loadavg", "1.25 0.90 0.70 2/900 12345\n")
     _write(proc / "vmstat", "nr_free_pages 123\noom_kill 2\nnr_dirty 7\n")
+    _write(proc / "stat", "cpu  1 2 3\nbtime 1798593999\nprocesses 10\n")
+    wtmp = _write(tmp_path / "var" / "wtmp", "x")
+    # `last -x -n 2 -f wtmp reboot shutdown`: LAST_FIXTURE holds its stdout.
+    last = _write(
+        tmp_path / "bin" / "last",
+        "#!/usr/bin/env bash\n"
+        '[[ "$*" == *"reboot shutdown" ]] || exit 2\n'
+        'cat "$LAST_FIXTURE"\n',
+        0o755,
+    )
+    _write(tmp_path / "last.out", LAST_CLEAN)
     systemctl = _write(
         tmp_path / "bin" / "systemctl",
         "#!/usr/bin/env bash\n"
@@ -511,6 +537,9 @@ def fixture_env(tmp_path: Path) -> dict[str, str]:
         HOST_HEALTH_CURL=str(curl),
         HOST_HEALTH_DOCKER=str(docker),
         HOST_HEALTH_SS=str(ss),
+        HOST_HEALTH_LAST=str(last),
+        HOST_HEALTH_WTMP=str(wtmp),
+        LAST_FIXTURE=str(tmp_path / "last.out"),
         HOST_HEALTH_PAUSED_UNITS=str(paused),
         # Test seam: the fixture file is owned by the test user, not root.
         HOST_HEALTH_PAUSED_UNITS_SKIP_OWNER_CHECK="1",
@@ -1048,7 +1077,7 @@ def test_collector_reports_its_own_start_time_and_durations(fixture_env: dict[st
     steps = {k for k in s if k.startswith("host_health_step_duration_seconds{")}
     assert 'host_health_step_duration_seconds{step="containers"}' in steps
     assert 'host_health_step_duration_seconds{step="listeners"}' in steps
-    assert len(steps) == 12
+    assert len(steps) == 13
     assert 'host_health_step_duration_seconds{step="vmstat"}' in steps
     assert 'host_health_step_duration_seconds{step="docker_snapshot"}' in steps
     timed_out = {k: v for k, v in s.items() if k.startswith("host_health_step_timed_out{")}
@@ -1304,3 +1333,53 @@ def test_host_health_unit_cpu_quota_leaves_room_for_a_run() -> None:
     (quota,) = re.findall(r"^CPUQuota=(\d+)%$", unit, re.M)
     assert 20 <= int(quota) <= 50
     assert "TimeoutStartSec=30" in unit
+
+
+def test_collector_pushes_boot_time_and_clean_previous_shutdown(
+    fixture_env: dict[str, str],
+) -> None:
+    s = _samples(_run_collector(fixture_env, "--print").stdout)
+    assert s["host_boot_time_seconds"] == 1798593999
+    assert s["host_previous_shutdown_clean"] == 1
+
+
+def test_collector_flags_a_boot_without_a_shutdown_record(
+    fixture_env: dict[str, str], tmp_path: Path
+) -> None:
+    (tmp_path / "last.out").write_text(LAST_UNCLEAN, encoding="utf-8")
+    s = _samples(_run_collector(fixture_env, "--print").stdout)
+    assert s["host_previous_shutdown_clean"] == 0
+    assert s["host_boot_time_seconds"] == 1798593999
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        "",  # last failed or wtmp empty
+        "reboot   system boot  6.8.0 Wed Dec 30 10:26   still running\n\nwtmp begins x\n",
+        "shutdown system down  6.8.0 Sun Dec 27 05:13 - 05:13  (00:00)\n",
+    ],
+)
+def test_collector_leaves_shutdown_signal_out_when_wtmp_cannot_tell(
+    fixture_env: dict[str, str], tmp_path: Path, out: str
+) -> None:
+    (tmp_path / "last.out").write_text(out, encoding="utf-8")
+    result = _run_collector(fixture_env, "--print")
+    s = _samples(result.stdout)
+    assert "host_previous_shutdown_clean" not in s, "unknown must never read as unclean"
+    assert s["host_boot_time_seconds"] == 1798593999
+    assert "host_load1" in s
+
+
+def test_collector_without_last_or_wtmp_still_pushes_boot_time(
+    fixture_env: dict[str, str], tmp_path: Path
+) -> None:
+    fixture_env["HOST_HEALTH_WTMP"] = str(tmp_path / "missing-wtmp")
+    result = _run_collector(fixture_env, "--print")
+    assert "host_previous_shutdown_clean" not in _samples(result.stdout)
+    assert "host_boot_time_seconds" in _samples(result.stdout)
+    assert "wtmp" in result.stderr
+    fixture_env["HOST_HEALTH_LAST"] = "none"
+    assert "host_previous_shutdown_clean" not in _samples(
+        _run_collector(fixture_env, "--print").stdout
+    )
