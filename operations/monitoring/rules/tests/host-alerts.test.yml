@@ -657,10 +657,10 @@ tests:
         description: 'wtmp has no shutdown record before this boot. Read the previous boot''s end with
           `journalctl -b -1 -n 50 --no-pager` (Shugo sudo for the system journal) and the provider console
           for a host reset. Runbook: docs/ops/monitoring.md#hostunexpectedreboot'
-  - eval_time: 35m
+  - eval_time: 45m
     alertname: HostRebooted
     exp_alerts: []
-  - eval_time: 35m
+  - eval_time: 45m
     alertname: HostUnexpectedReboot
     exp_alerts:
     - exp_labels:
