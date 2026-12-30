@@ -115,6 +115,8 @@ curl -s http://127.0.0.1:9093/api/v2/alerts | jq -r '.[] | "\(.labels.alertname)
 | [OrcaSessionReaperStale](#orcasessionreaperstale) | warning | host_health_alerts | Shugo sudo | 0 / 2 |
 | [HostRootDiskHigh](#hostrootdiskhigh) | warning / critical | host_health_alerts | Shugo sudo | 0 / 2 |
 | [HostOOMKill](#hostoomkill) | warning | host_health_alerts | Shugo sudo（kernel log）/ あらもと | 0 / 1–2 |
+| [HostRebooted](#hostrebooted) | warning | host_health_alerts | 観察 | 0 |
+| [HostUnexpectedReboot](#hostunexpectedreboot) | critical | host_health_alerts | Shugo sudo（前回 boot の journal・VPS コンソール） | 0 / 2 |
 | [HostMemoryAvailableLow](#hostmemoryavailablelow) | warning | host_health_alerts | あらもと / Shugo sudo | 0 / 1–2 |
 | [SystemdUnitInactive](#systemdunitinactive) | critical（service）/ warning（timer） | host_health_alerts | Shugo sudo | 0 / 2 |
 | [PublicListenerNew](#publiclistenernew) | warning | host_health_alerts | Shugo sudo（ポートの停止・firewall） | 0 / 2 |
@@ -654,6 +656,34 @@ bot は Orca Item（`Needs you`）で「exporter を足す / 足さない」の�
 - **修正**: kill されたプロセスは `sudo journalctl -k --since -1h | grep -iE 'oom|killed process'` で特定する（Shugo、bot は kernel log を読めない）。allowlist のコンテナなら `mem_limit` の PR → `apply-compose`（あらもと）。それ以外の制限変更は Shugo。
 - **Tier**: 0 / 1–2
 - **誤検知**: なし（カウンタが実際に増えたときだけ鳴る。再起動でのリセットは増加に数えない）。
+
+### HostRebooted
+
+- **意味**: ホストが 30 分以内に起動した（`time() - host_boot_time_seconds < 1800`）。計画した再起動でも鳴る。起動直後は全コンテナの `ContainerDown` が一斉に出て 15 分以内に解消するのが普通。
+- **診断**:
+  ```bash
+  uptime -s
+  last -x -n 4 reboot shutdown
+  pq 'host_previous_shutdown_clean'
+  ```
+- **原因**: 計画した再起動 / kernel 更新、または電源断・panic・ハード reset（その場合は [HostUnexpectedReboot](#hostunexpectedreboot) も出る）。
+- **修正**: なし（観察のみ）。全コンテナと `systemd_unit_active` が戻ったか、`HostHealthPushStale` が出ていないかを見る。
+- **Tier**: 0
+- **誤検知**: 計画した再起動で必ず鳴る（意図どおり）。
+
+### HostUnexpectedReboot
+
+- **意味**: 起動から 60 分以内で、wtmp に直前の shutdown 記録が無い（`host_previous_shutdown_clean == 0`）。電源断・panic・ハード reset の疑い。2026-12-30 10:26 JST の再起動は無警報で 21 時間誰も気付かなかった。
+- **診断**:
+  ```bash
+  last -x -n 4 reboot shutdown
+  pq 'time() - host_boot_time_seconds'
+  docker ps -a --filter status=exited --format '{{.Names}}	{{.Status}}' | head
+  ```
+- **原因**: プロバイダ側のホスト障害・migration、電源断、kernel panic / watchdog reset、OOM 後の hang。前回 boot の末尾は `journalctl -b -1 -n 50 --no-pager` に残る（system journal は Shugo sudo）。
+- **修正**: 原因の特定は Shugo（journal・プロバイダのコンソール/ステータス）。再起動後のサービスは `ContainerDown` / `SystemdUnitInactive` の復旧を確認する。コンテナの復旧は承認済みの経路（`restart-container` かプレイブック）のみ。
+- **Tier**: 0 / 2
+- **誤検知**: systemd が shutdown を記録できなかった正常再起動（`reboot -f`、wtmp の欠損）では鳴る可能性がある。逆に、shutdown 記録を残してから落ちた異常は検知できない（不明な場合は系列ごと出さないので鳴らない）。
 
 ### HostMemoryAvailableLow
 

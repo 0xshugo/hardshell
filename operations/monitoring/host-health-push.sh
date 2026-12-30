@@ -30,6 +30,8 @@
 #   HOST_HEALTH_MAX_CONTAINERS   default 200 (containers beyond this are not reported)
 #   HOST_HEALTH_SS               default ss ("" or "none" disables listener drift metrics)
 #   HOST_HEALTH_MAX_LISTENERS    default 200 (listeners beyond this are not reported)
+#   HOST_HEALTH_LAST             default last ("" or "none" disables the clean-shutdown signal)
+#   HOST_HEALTH_WTMP             default /var/log/wtmp (world-readable; read with `last -x -f`)
 #   HOST_HEALTH_PAUSED_UNITS     default /etc/hardshell/paused-units (root-owned, mode 0644; may be
 #                                absent; ignored with a log line if not root-owned or group/world-writable)
 #   HOST_HEALTH_PAUSED_UNITS_SKIP_OWNER_CHECK  set to 1 ONLY in tests to skip the owner/mode check
@@ -75,6 +77,8 @@ DOCKER="${HOST_HEALTH_DOCKER-docker}"
 MAX_CONTAINERS="${HOST_HEALTH_MAX_CONTAINERS:-200}"
 SS="${HOST_HEALTH_SS-ss}"
 MAX_LISTENERS="${HOST_HEALTH_MAX_LISTENERS:-200}"
+LAST="${HOST_HEALTH_LAST-last}"
+WTMP="${HOST_HEALTH_WTMP:-/var/log/wtmp}"
 PAUSED_UNITS_FILE="${HOST_HEALTH_PAUSED_UNITS:-/etc/hardshell/paused-units}"
 STEP_TIMEOUT="${HOST_HEALTH_STEP_TIMEOUT:-10}"
 BUDGET="${HOST_HEALTH_BUDGET:-22}"
@@ -90,7 +94,7 @@ case "${1:-}" in
   --print) MODE="print" ;;
   "") ;;
   -h|--help)
-    sed -n '2,61p' "$0"
+    sed -n '2,62p' "$0"
     exit 0
     ;;
   *)
@@ -436,6 +440,44 @@ collect_vmstat() {
   emit "host_health_oom_kills_total ${KEYED[vmstat.oom_kill]}"
 }
 
+# Boot time and whether the previous shutdown was clean (HostRebooted / HostUnexpectedReboot).
+# host_boot_time_seconds is /proc/stat btime. host_previous_shutdown_clean reads wtmp (world-
+# readable, no root) with `last -x reboot shutdown`, newest first: the first line is this boot;
+# the next one is "shutdown" when systemd logged a clean shutdown before it (1) or another
+# "reboot" when nothing was logged in between, i.e. power loss / panic / reset (0). It is left
+# out (never guessed) when wtmp has no earlier record, `last` fails, or the first line is not
+# a boot. Limits: a crash that systemd logs as a shutdown, a hard `reboot -f`, and a wtmp that
+# was rotated or truncated all read as "clean" or "unknown", never as a false unclean.
+collect_boot() {
+  local btime="" k v kind first="" second=""
+  while read -r k v; do
+    if [[ "$k" == btime ]]; then btime="$v"; break; fi
+  done < "$PROC_DIR/stat" 2>/dev/null
+  if is_uint "$btime" && (( btime > 0 )); then
+    meta host_boot_time_seconds gauge "Unix time the host booted (/proc/stat btime)"
+    emit "host_boot_time_seconds $btime"
+  else
+    log "cannot read btime from $PROC_DIR/stat; skipping host_boot_time_seconds"
+  fi
+  if [[ -z "$LAST" || "$LAST" == none ]]; then return 0; fi
+  [[ -r "$WTMP" ]] || { log "cannot read $WTMP; skipping host_previous_shutdown_clean"; return 1; }
+  while read -r kind _; do
+    [[ "$kind" == reboot || "$kind" == shutdown ]] || continue
+    if [[ -z "$first" ]]; then first="$kind"; else second="$kind"; break; fi
+  done < <(bounded "$LAST" -x -n 2 -f "$WTMP" reboot shutdown 2>/dev/null)
+  if [[ "$first" != reboot ]]; then
+    log "wtmp has no boot record at the top; skipping host_previous_shutdown_clean"
+    return 1
+  fi
+  case "$second" in
+    shutdown) v=1 ;;
+    reboot) v=0 ;;
+    *) log "no earlier shutdown/boot record in wtmp; skipping host_previous_shutdown_clean"; return 1 ;;
+  esac
+  meta host_previous_shutdown_clean gauge "1 if wtmp logged a shutdown before this boot, 0 if the previous boot has no shutdown record (unclean); absent if unknown"
+  emit "host_previous_shutdown_clean $v"
+}
+
 collect_load() {
   local load1 rest
   { read -r load1 rest < "$PROC_DIR/loadavg"; } 2>/dev/null || load1=""
@@ -741,6 +783,7 @@ emit "host_health_orca_server_cgroup_readable $(( cgroup_ok == 0 ? 1 : 0 ))"
 step memory collect_memory
 step load collect_load
 step vmstat collect_vmstat
+step boot collect_boot
 step paused_units collect_paused_units
 
 wait_stages
