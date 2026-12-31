@@ -1,7 +1,7 @@
 # Hardshell Guardian（有料版）の使い方
 
 > Solo Guardian は、14日間の無料試用が付いた有料の定期契約です。いまのプランは
-> [製品ページ](https://aoifuture.com/apps/hardshell/) を見てください。
+> [製品ページ](https://aoifuture.com/apps/hardshell/?ref=github) を見てください。
 > 以下は、ライセンスキーを受け取った人のための手順です。
 
 有料版でできることは次の3つです。
