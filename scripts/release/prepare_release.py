@@ -15,12 +15,16 @@ current "## [Unreleased]" content; nothing is released when it is empty. --open-
 nothing while the shared ops stop file STOP_FILE exists (always checked; --stop-file or
 HARDSHELL_OPS_STOP_FILE only add another file to check). --write and --open-pr refuse to run
 in a checkout under a production path (the feedback tools' production-tree guard).
+--open-pr commits as the GitHub account `gh` is signed in to (its noreply address), so it needs
+no git user.name/user.email. If a step after creating the release branch fails, the checkout
+is restored (detached at origin/main, local release branch deleted).
 Exit status: 0 done or nothing to release, 2 bad state, 4 halted by the stop switch.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -44,6 +48,7 @@ JST = timezone(timedelta(hours=9))
 TAG_RE = re.compile(r"v([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})")
 UNRELEASED = "## [Unreleased]"
 SECTION_RE = re.compile(r"^## \[", re.M)
+LOGIN_RE = re.compile(r"[A-Za-z0-9-]{1,39}(\[bot\])?")
 PR_REF = re.compile(r"\(#([0-9]{1,7})\)\s*$")
 
 Run = Callable[..., subprocess.CompletedProcess]
@@ -66,11 +71,39 @@ class Plan:
         return f"release/{self.tag}"
 
 
-def git(run: Run, root: Path, *args: str) -> str:
-    done = run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=60)
+def git(run: Run, root: Path, *args: str, config: tuple[str, ...] = ()) -> str:
+    options = [part for setting in config for part in ("-c", setting)]
+    try:
+        done = run(
+            ["git", "-C", str(root), *options, *args], capture_output=True, text=True, timeout=60
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"git {args[0]} failed: {type(exc).__name__}") from exc
     if done.returncode != 0:
         raise RuntimeError(f"git {args[0]} failed: {done.stderr.strip()[:200]}")
     return done.stdout
+
+
+def commit_identity(run: Run) -> tuple[str, str]:
+    """git config for the commit: the `gh` account and its GitHub noreply address."""
+    done = run(["gh", "api", "user"], capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        raise RuntimeError(f"no commit identity: gh api user failed: {done.stderr.strip()[:200]}")
+    try:
+        user = json.loads(done.stdout)
+        login, number = user["login"], user["id"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError("no commit identity: gh api user gave no login and id") from exc
+    if not (isinstance(login, str) and LOGIN_RE.fullmatch(login) and type(number) is int):
+        raise RuntimeError("no commit identity: gh api user gave no usable login and id")
+    return f"user.name={login}", f"user.email={number}+{login}@users.noreply.github.com"
+
+
+def restore_checkout(run: Run, root: Path, branch: str) -> None:
+    """Undo a failed --open-pr: drop its changes and its local branch."""
+    git(run, root, "reset", "--quiet", "--hard")
+    git(run, root, "switch", "--quiet", "--detach", "origin/main")
+    git(run, root, "branch", "--quiet", "-D", branch)
 
 
 def latest_tag(run: Run, root: Path) -> str | None:
@@ -215,11 +248,25 @@ def open_pr(run: Run, root: Path, now: datetime) -> str:
     if not found:
         raise ValueError("origin/main:pyproject.toml has no version")
     branch = f"release/v{next_minor(tag, found.group(1))}"
+    identity = commit_identity(run)  # before anything changes the checkout
     git(run, root, "switch", "--quiet", "-c", branch, "origin/main")
+    try:
+        return publish(run, root, now, identity)
+    except Exception as exc:
+        try:
+            restore_checkout(run, root, branch)
+        except RuntimeError as restore_exc:
+            raise RuntimeError(f"{exc}; restoring the checkout failed: {restore_exc}") from exc
+        raise
+
+
+def publish(run: Run, root: Path, now: datetime, identity: tuple[str, str]) -> str:
+    """Edit, commit, push and open the pull request on the new release branch."""
     plan = make_plan(run, root, now)
     changed = apply(plan, root)
     git(run, root, "add", "--", *(str(p.relative_to(root)) for p in changed))
-    git(run, root, "commit", "--quiet", "-m", f"chore(release): prepare {plan.tag}")
+    message = f"chore(release): prepare {plan.tag}"
+    git(run, root, "commit", "--quiet", "-m", message, config=identity)
     git(run, root, "push", "--quiet", "-u", "origin", plan.branch)
     body = pr_body(plan)
     done = run(
@@ -244,7 +291,10 @@ def open_pr(run: Run, root: Path, now: datetime) -> str:
         timeout=60,
     )
     if done.returncode != 0:
-        raise RuntimeError(f"gh pr create failed: {done.stderr.strip()[:200]}")
+        # The pushed branch is left alone: gh may have opened the PR before failing.
+        raise RuntimeError(
+            f"gh pr create failed ({plan.branch} is already pushed): {done.stderr.strip()[:200]}"
+        )
     return done.stdout.strip()
 
 

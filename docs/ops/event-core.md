@@ -194,7 +194,10 @@ hardshell events check add --kind case-cleared --case <case_id> --after 24h --ev
 | `release-prep` | 毎月 1〜3 日 09:30 | その月の最初の平日だけ `prepare_release.py`（dry-run）→ `--open-pr`。マージ・タグはしない | 31 日 |
 | `review-weekly` | 月曜 09:00 | `review_due`（`weekly_merged_pr_review`）を出すだけ | 7 日 |
 
-- 作業ツリーはジョブ専用のクローン（`/var/lib/hardshell-jobs/checkout`）。実行前に `origin/main` へ fast-forward し、汚れていたら失敗にする。
+- 作業ツリーはジョブ専用のクローン（`/var/lib/hardshell-jobs/checkout`）。実行前に `origin/main` へ fast-forward する。
+  汚れていたり別のブランチにいたら（途中で失敗した実行の残り）、変更と未追跡ファイルを捨てて（`reset --hard`、`clean -fd`。ignore 済みは残す）
+  直し、`checkout heal` の warning ステップに捨てたパスとブランチを記録する。`origin/main` より先のコミットを持たないローカル `release/*` は消す。
+  直せなかったときだけ失敗（exit 2）。
   本番ツリー `/home/shugo/hardshell` は使わない（スクリプト側も拒否する）。クローンは全 task で 1 つなので、同期とスクリプト実行は
   共通のロック（`checkout.state`）の下で 1 つずつ行う（停止後に複数の timer が追いついても重ならない）。
 - データ置き場（`<data>`）は `jobs.env` の `HARDSHELL_JOBS_DATA`（ボットの既存の置き場をそのまま使える）。
