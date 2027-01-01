@@ -231,6 +231,10 @@ python3 -I scripts/release/prepare_release.py --open-pr   # branch release/vX.Y.
   entry of `uv.lock` (CI runs `uv sync --locked`); each must hold the old version exactly once.
 - The PR body lists the merged PRs since the previous tag and the changelog section, and the
   commands the owner runs after merging (`git tag -s`, `gh release create`).
+- `--open-pr` commits as the signed-in `gh` account with its GitHub noreply address (no git
+  `user.name`/`user.email` needed), and stops before creating the branch if `gh api user` gives
+  none. A later failure restores the checkout (detached at `origin/main`, local release branch
+  deleted); a branch already pushed stays on the remote.
 - `--open-pr` needs a clean checkout and does nothing while the shared ops stop file
   exists (always checked; `--stop-file` adds another file to check) (exit 4).
 - `--write` and `--open-pr` refuse to run in a checkout under a production path (the same list

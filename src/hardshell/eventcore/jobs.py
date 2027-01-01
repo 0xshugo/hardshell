@@ -5,8 +5,8 @@ caps, dry-run defaults and Stop Switch check (the filer's 5 per run and 5 per da
 passed and cannot be raised from here). The runner adds:
 
 - the shared Stop Switch before anything runs (exit 4, not a success);
-- a dedicated clone of the public repository, fast-forwarded to ``origin/main`` and refused
-  when it has local changes (never the production tree);
+- a dedicated clone of the public repository, fast-forwarded to ``origin/main``; leftovers of a
+  failed run are discarded with a warning step (never the production tree);
 - a heartbeat per task for ``HardshellScheduleStale`` and, on failure, a ``job_failed``
   notice; after some tasks a ``review_due`` notice that starts the judgement step.
 """
@@ -37,6 +37,7 @@ REPO_ENV = "HARDSHELL_JOBS_REPO"
 STEP_TIMEOUT = 1800
 STDERR_LINES = 40  # lines of a failed step's stderr kept in the journal summary
 STDERR_CHARS = 4000
+DIRTY_PATHS = 40  # dirty paths of the job clone kept in a heal warning
 
 
 def stderr_tail(text: str | None) -> list[str]:
@@ -293,7 +294,13 @@ class JobRunner:
                 return
 
     def _sync_checkout(self, result: JobResult) -> bool:
-        """A dedicated clone at origin/main, clean (never the production tree)."""
+        """A dedicated clone at origin/main, clean (never the production tree).
+
+        Nothing else uses the clone, so what a failed run left in it (changes, untracked files,
+        a branch) is discarded and recorded as a warning step. Ignored files stay (no
+        ``clean -x``): they do not make the tree dirty. Fails only when a git step fails or the
+        tree is still dirty afterwards.
+        """
         if not (self.checkout / ".git").exists():
             self.checkout.parent.mkdir(parents=True, exist_ok=True)
             done = self._call(["git", "clone", "--quiet", self.repo, str(self.checkout)])
@@ -301,17 +308,55 @@ class JobRunner:
                 result.steps.append({"step": "git clone", "exit": done.returncode,
                                      "stderr_tail": stderr_tail(done.stderr)})  # fmt: skip
                 return False
-        for argv in (
-            ["git", "-C", str(self.checkout), "status", "--porcelain"],
-            ["git", "-C", str(self.checkout), "fetch", "--quiet", "origin", "main"],
-            ["git", "-C", str(self.checkout), "switch", "--quiet", "--detach", "origin/main"],
-        ):
-            done = self._call(argv)
-            if done.returncode != 0 or (argv[3] == "status" and done.stdout.strip()):
-                result.steps.append({"step": f"git {argv[3]}", "exit": done.returncode or 1,
-                                     "stderr_tail": stderr_tail(done.stderr)})  # fmt: skip
+        status = self._git(result, "status", "--porcelain")
+        head = self._git(result, "branch", "--show-current") if status else None
+        if status is None or head is None:
+            return False
+        # Names relative to the clone. Not through stderr_tail: its deny list reads
+        # "CHANGELOG.md" as a host name and would withhold the whole list.
+        dirty = [
+            "".join(c if c.isprintable() else " " for c in line[3:])[:200]
+            for line in status.stdout.splitlines()
+        ]
+        branch = head.stdout.strip()  # empty when detached; a fresh clone is on main
+        heal = bool(dirty) or branch not in ("", "main")
+        if heal:
+            result.steps.append({"step": "checkout heal", "exit": 0, "warning": True,
+                                 "branch": branch or "(detached)",
+                                 "dirty": dirty[:DIRTY_PATHS]})  # fmt: skip
+            if not self._git(result, "reset", "--quiet", "--hard"):
+                return False
+            if not self._git(result, "clean", "--quiet", "-fd"):
+                return False
+        if not self._git(result, "fetch", "--quiet", "origin", "main"):
+            return False
+        if not self._git(result, "switch", "--quiet", "--detach", "origin/main"):
+            return False
+        # Local release branches with nothing of their own would block the next release-prep.
+        stale = self._git(result, "for-each-ref", "--merged=origin/main",
+                          "--format=%(refname:short)", "refs/heads/release/")  # fmt: skip
+        if stale is None:
+            return False
+        for name in stale.stdout.split():
+            if not self._git(result, "branch", "--quiet", "-D", name):
+                return False
+        if heal:
+            left = self._git(result, "status", "--porcelain")
+            if left is None:
+                return False
+            if left.stdout.strip():
+                result.steps.append({"step": "git status", "exit": 1, "stderr_tail": []})
                 return False
         return True
+
+    def _git(self, result: JobResult, *args: str) -> subprocess.CompletedProcess | None:
+        """One git command in the clone; a failure is recorded and gives None."""
+        done = self._call(["git", "-C", str(self.checkout), *args])
+        if done.returncode == 0:
+            return done
+        result.steps.append({"step": f"git {args[0]}", "exit": done.returncode,
+                             "stderr_tail": stderr_tail(done.stderr)})  # fmt: skip
+        return None
 
     def _call(self, argv: Sequence[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
         try:

@@ -42,6 +42,8 @@ class FakeRun:
         if argv[:2] == ["git", "clone"]:
             Path(argv[-1], ".git").mkdir(parents=True)
         out = " M x\n" if self.dirty and "status" in argv else ""
+        if "reset" in argv and "reset" not in self.exits:
+            self.dirty = False
         code = next((c for name, c in self.exits.items() if any(name in a for a in argv)), 0)
         return subprocess.CompletedProcess(argv, code, out, self.stderr if code else "")
 
@@ -139,11 +141,72 @@ def test_successful_job_clones_syncs_runs_and_records(tmp_path: Path) -> None:
     assert status["last_success"] == "2026-12-16T00:00:00Z" and status["last_exit_code"] == 0
 
 
-def test_dirty_checkout_is_refused(tmp_path: Path) -> None:
+def test_dirty_checkout_is_healed_with_a_warning(tmp_path: Path) -> None:
     (tmp_path / "jobs" / "checkout" / ".git").mkdir(parents=True)
     run = FakeRun(dirty=True)
     result = runner(tmp_path, run).run_job("evidence-pack")
+    assert result.outcome == "ok" and run.scripts() == ["evidence_pack.py"]
+    warning = result.steps[0]
+    assert warning["step"] == "checkout heal" and warning["warning"] and warning["dirty"] == ["x"]
+    git = [c[3] for c in run.calls if c[0] == "git"]
+    assert git[:6] == ["status", "branch", "reset", "clean", "fetch", "switch"]
+
+
+@pytest.mark.parametrize("step", ["reset", "clean"])
+def test_failed_heal_is_refused(tmp_path: Path, step: str) -> None:
+    (tmp_path / "jobs" / "checkout" / ".git").mkdir(parents=True)
+    run = FakeRun(dirty=True, exits={step: 1})
+    result = runner(tmp_path, run).run_job("evidence-pack")
     assert result.outcome == "checkout" and result.exit_code == 2 and run.scripts() == []
+    assert result.steps[-1]["step"] == f"git {step}"
+
+
+def test_heal_restores_a_real_clone_left_by_a_failed_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key in ("AUTHOR_NAME", "COMMITTER_NAME"):
+        monkeypatch.setenv(f"GIT_{key}", "t")
+    for key in ("AUTHOR_EMAIL", "COMMITTER_EMAIL"):
+        monkeypatch.setenv(f"GIT_{key}", "t@example.invalid")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def g(root: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    g(origin, "init", "-q", "-b", "main")
+    (origin / "CHANGELOG.md").write_text("one\n")
+    (origin / ".gitignore").write_text("ignored\n")
+    g(origin, "add", ".")
+    g(origin, "commit", "-q", "-m", "one")
+    r = jobs.JobRunner(state_dir=tmp_path / "jobs", repo=str(origin))
+    clean = jobs.JobResult("evidence-pack")
+    assert r._sync_checkout(clean) and clean.steps == []  # a fresh clone is not a warning
+
+    clone = r.checkout
+    g(clone, "switch", "-q", "-c", "release/kept")
+    g(clone, "commit", "-q", "--allow-empty", "-m", "work of its own")
+    g(clone, "switch", "-q", "-c", "release/v0.2.0", "origin/main")
+    (clone / "CHANGELOG.md").write_text("two\n")
+    g(clone, "add", "CHANGELOG.md")
+    (clone / "junk").write_text("x")
+    (clone / "ignored").write_text("x")
+
+    result = jobs.JobResult("evidence-pack")
+    assert r._sync_checkout(result)
+    (warning,) = result.steps
+    assert warning["branch"] == "release/v0.2.0"
+    assert warning["dirty"] == ["CHANGELOG.md", "junk"]
+    assert g(clone, "status", "--porcelain") == "" and g(clone, "branch", "--show-current") == ""
+    assert (clone / "CHANGELOG.md").read_text() == "one\n"
+    assert not (clone / "junk").exists() and (clone / "ignored").exists()
+    assert g(clone, "for-each-ref", "--format=%(refname:short)", "refs/heads/release/") == (
+        "release/kept"
+    )
 
 
 def test_stop_switch_runs_nothing(tmp_path: Path) -> None:
